@@ -10,6 +10,7 @@ VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FL
 - **Git**：远端只允许 `main` 与 `dev`；提交只在 `dev`；推送任何分支（含 `dev`）均需用户当次明确同意；推送 `main`、force push、删分支/标签必须当次确认。不建其它分支。
 - **不修改 `1.js`**：网易云接口参考实现，原样保留在仓库根。
 - 提交前检查 `git status`，确认 `.toolchain/`、`.runtime/`、`dist/`、`build/` 未被纳入。
+- **模型许可**：`beat_this_small0.onnx`（MIT）与 `onnxruntime.dll`（MIT）可随插件分发；`skey.onnx` 的模型权重仅限**非商业研究**用途（Deezer `deezer/skey` README 明确 MIT 不适用于权重），不得用于商业分发，商业版须移除该模型（调性自动回退 DSP）或取得 Deezer 授权。
 
 ## 工具链（repo-local，`.toolchain/`）
 
@@ -21,7 +22,7 @@ VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FL
 | MSVC CRT + Windows SDK（`/winsysroot` 布局） | MSVC 14.44.17.14、SDK 10.0.26100 | `.toolchain/xwin/` → `VC/Tools/MSVC/14.44.17.14/{include,lib/x64}`、`Windows Kits/10/{Include,Lib}/10.0.26100/{ucrt,um,shared,winrt}` | `xwin 0.10.0 splat --use-winsysroot-style --preserve-ms-arch-notation --disable-symlinks --arch x86_64` |
 | VST3 SDK（include 根） | master（SDK 3.8.1） | `.toolchain/vst3sdk/` → `public.sdk/source`, `base/…`, `pluginterfaces/…` | steinbergmedia `vst3_public_sdk` + `vst3_base` + `vst3_pluginterfaces`（经 `gh-proxy.org`）。上游已拆仓，`vst3_public_sdk` 只有 `source/`+`samples/`，需重排成 `public.sdk/` 根 |
 | ONNX Runtime（`onnxruntime.dll`，MIT） | 1.22.0 `win-x64` | `.toolchain/onnxruntime/{bin/onnxruntime.dll,include/}` | NuGet `Microsoft.ML.OnnxRuntime`（`bootstrap-toolchain.mjs` 解包） |
-| 分析模型（MIT 权重，ONNX） | `beat_this_small0.onnx` 10.5 MB、`skey.onnx` 0.34 MB | `.toolchain/models/` | HuggingFace `nilsbc/beat-this-onnx`、`musetric/skey-onnx`（sha256 校验） |
+| 分析模型（ONNX） | `beat_this_small0.onnx` 10.5 MB（**MIT 权重**）、`skey.onnx` 0.34 MB（**权重仅限非商业研究**） | `.toolchain/models/` | HuggingFace `nilsbc/beat-this-onnx`、`musetric/skey-onnx`（sha256 校验） |
 
 运行时前提：Windows 自带组件——Direct2D / DirectWrite / WIC（`d2d1.dll` / `dwrite.dll` / `windowscodecs.dll`）与 Media Foundation（`mfplat.dll` / `mfreadwrite.dll`，FLAC/MP3 解码，Win10+ 系统组件）；插件不需要 WebView2 Runtime。**bundle 内附带 `onnxruntime.dll`（MIT，12.4 MB）与两个 ONNX 模型（10.9 MB）**（`Contents/x86_64-win/onnxruntime.dll`、`Contents/Resources/*.onnx`，见 ADR 0008）；`onnxruntime.dll` 由插件运行时 `LoadLibraryExW` 从插件目录动态加载（不链接 import lib、不装系统组件），缺失/失败时回退内置 DSP（见 ADR 0007）。
 
