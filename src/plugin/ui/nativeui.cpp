@@ -1077,6 +1077,35 @@ struct NativeUi::Impl
         scale = EffDpi () / 96.f;
     }
 
+    // Thread-local WH_KEYBOARD hook registry: hosts such as FL Studio run a TranslateAccelerator /
+    // global hotkey pass on the UI thread's message loop before dispatching keyboard messages, which
+    // steals Ctrl+A (and friends) from our focused EDIT controls before their subclass sees WM_KEYDOWN.
+    // The hook runs when the thread retrieves the key message, so swallowing it here keeps the chord
+    // inside the plugin. Owned per UI thread; uninstalled when the last NativeUi on it is destroyed.
+    static LRESULT CALLBACK KeyboardHookProc (int code, WPARAM wp, LPARAM lp);
+    static std::vector<Impl*>& HookOwners ()
+    {
+        thread_local std::vector<Impl*> owners;
+        return owners;
+    }
+    static HHOOK& HookHandle ()
+    {
+        thread_local HHOOK hook = nullptr;
+        return hook;
+    }
+    static bool& HookCtrlDown ()
+    {
+        thread_local bool down = false;
+        return down;
+    }
+    static bool& HookAltDown ()
+    {
+        thread_local bool down = false;
+        return down;
+    }
+    void InstallKeyboardHook ();
+    void UninstallKeyboardHook ();
+
     void ApplyControlMetrics ()
     {
         const int closedSel = static_cast<int> (std::lround (32.f * scale));
@@ -1795,6 +1824,97 @@ int MouseY (LPARAM lp)
 
 } // namespace
 
+LRESULT CALLBACK NativeUi::Impl::KeyboardHookProc (int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HC_ACTION)
+    {
+        const bool keyUp = (lp & 0x80000000LL) != 0;
+        if (wp == VK_CONTROL || wp == VK_LCONTROL || wp == VK_RCONTROL)
+        {
+            HookCtrlDown () = ! keyUp;
+        }
+        else if (wp == VK_MENU || wp == VK_LMENU || wp == VK_RMENU)
+        {
+            HookAltDown () = ! keyUp;
+        }
+        else if (! keyUp)
+        {
+            const bool ctrl = HookCtrlDown () || (GetKeyState (VK_CONTROL) & 0x8000) != 0 ||
+                              (GetAsyncKeyState (VK_CONTROL) & 0x8000) != 0;
+            const bool alt = HookAltDown () || (lp & 0x20000000LL) != 0;
+            if (ctrl && ! alt)
+            {
+                int action = 0;
+                if (wp == 'A')
+                    action = 1;
+                else if (wp == 'C')
+                    action = 2;
+                else if (wp == 'X')
+                    action = 3;
+                else if (wp == 'V')
+                    action = 4;
+                else if (wp == 'Z')
+                    action = 5;
+                if (action != 0)
+                {
+                    const HWND focus = GetFocus ();
+                    for (Impl* self : HookOwners ())
+                    {
+                        if (! self || ! focus || (focus != self->editLink && focus != self->editCookie))
+                            continue;
+                        switch (action)
+                        {
+                        case 1:
+                            SendMessageW (focus, EM_SETSEL, 0, -1);
+                            break;
+                        case 2:
+                            SendMessageW (focus, WM_COPY, 0, 0);
+                            break;
+                        case 3:
+                            SendMessageW (focus, WM_CUT, 0, 0);
+                            break;
+                        case 4:
+                            SendMessageW (focus, WM_PASTE, 0, 0);
+                            break;
+                        default:
+                            SendMessageW (focus, WM_UNDO, 0, 0);
+                            break;
+                        }
+                        // Swallow the key-down so the host's accelerator/hotkey pass never receives it.
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return CallNextHookEx (HookHandle (), code, wp, lp);
+}
+
+void NativeUi::Impl::InstallKeyboardHook ()
+{
+    auto& owners = HookOwners ();
+    if (std::find (owners.begin (), owners.end (), this) == owners.end ())
+        owners.push_back (this);
+    if (! HookHandle ())
+    {
+        HookHandle () = SetWindowsHookExW (WH_KEYBOARD, reinterpret_cast<HOOKPROC> (&Impl::KeyboardHookProc), nullptr,
+                                           GetCurrentThreadId ());
+        Log (std::wstring (L"event=keyboard-hook ok=") + (HookHandle () ? L"1" : L"0") +
+             (HookHandle () ? L"" : L" err=" + std::to_wstring (GetLastError ())));
+    }
+}
+
+void NativeUi::Impl::UninstallKeyboardHook ()
+{
+    auto& owners = HookOwners ();
+    owners.erase (std::remove (owners.begin (), owners.end (), this), owners.end ());
+    if (owners.empty () && HookHandle ())
+    {
+        UnhookWindowsHookEx (HookHandle ());
+        HookHandle () = nullptr;
+    }
+}
+
 bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
 {
     if (hwnd)
@@ -1877,6 +1997,7 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
     initialized = true;
     UpdateChildren ();
     SetTimer (hwnd, kTimerSync, 100, nullptr);
+    InstallKeyboardHook ();
     Log (L"event=native-create size=" + std::to_wstring (widthPx) + L"x" + std::to_wstring (heightPx) +
          L" dpi=" + std::to_wstring (dpi) + L" hwnd=" +
          std::to_wstring (reinterpret_cast<uintptr_t> (hwnd) & 0xFFFFFFFFu));
@@ -1890,6 +2011,7 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
 
 void NativeUi::Impl::Destroy ()
 {
+    UninstallKeyboardHook ();
     cancelFlag = true;
     if (worker.joinable ())
         worker.join ();

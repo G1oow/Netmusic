@@ -43,6 +43,10 @@ constexpr UINT kMsgOpenSettings = WM_APP + 0x60;
 constexpr UINT kMsgSnapshot = WM_APP + 0x62;
 constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
 constexpr UINT kMsgZoom = WM_APP + 0x64;
+constexpr UINT kHostCtrlACommand = 0x7001;
+HWND gHostWnd = nullptr;
+HACCEL gHostAccel = nullptr; // FL-like host accelerator table that would steal Ctrl+A
+int gAccelHits = 0;
 void check (bool ok, const char* what)
 {
     if (! ok)
@@ -96,6 +100,8 @@ bool PumpUntil (const std::function<bool ()>& done, int timeoutMs)
         MSG msg;
         while (PeekMessageW (&msg, nullptr, 0, 0, PM_REMOVE))
         {
+            if (gHostAccel && gHostWnd && TranslateAcceleratorW (gHostWnd, gHostAccel, &msg))
+                continue;
             TranslateMessage (&msg);
             DispatchMessageW (&msg);
         }
@@ -114,7 +120,29 @@ void PumpFor (int ms)
 
 LRESULT CALLBACK HostWndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == WM_COMMAND && LOWORD (wp) == kHostCtrlACommand)
+    {
+        ++gAccelHits;
+        return 0;
+    }
     return DefWindowProcW (hwnd, msg, wp, lp);
+}
+
+// Brings the host window to the foreground so injected keyboard input lands on the plugin EDIT.
+void ForceForeground (HWND target)
+{
+    const HWND fg = GetForegroundWindow ();
+    const DWORD fgThread = fg ? GetWindowThreadProcessId (fg, nullptr) : 0;
+    const DWORD myThread = GetCurrentThreadId ();
+    const bool attach = fgThread != 0 && fgThread != myThread;
+    if (attach)
+        AttachThreadInput (myThread, fgThread, TRUE);
+    BringWindowToTop (target);
+    SetForegroundWindow (target);
+    SetActiveWindow (target);
+    SetFocus (target);
+    if (attach)
+        AttachThreadInput (myThread, fgThread, FALSE);
 }
 
 std::string LastLineFor (const std::string& log, const std::string& key)
@@ -327,6 +355,12 @@ int main ()
     check (hwnd != nullptr, "Win32 host window created");
     if (! hwnd)
         return 7;
+    gHostWnd = hwnd;
+    ACCEL hostAccel[1] {};
+    hostAccel[0].fVirt = FCONTROL | FVIRTKEY;
+    hostAccel[0].key = 'A';
+    hostAccel[0].cmd = kHostCtrlACommand;
+    gHostAccel = CreateAcceleratorTableW (hostAccel, 1);
     ShowWindow (hwnd, SW_SHOW);
     UpdateWindow (hwnd);
 
@@ -424,6 +458,40 @@ int main ()
         SendMessageW (children.linkEdit, EM_GETSEL, reinterpret_cast<WPARAM> (&selStart),
                       reinterpret_cast<LPARAM> (&selEnd));
         check (selStart == 0 && selEnd == 40, "Ctrl+A in the URL EDIT selects the whole link");
+
+        // Regress FL Studio stealing Ctrl+A in its message loop: the host loop runs
+        // TranslateAccelerator on the Ctrl+A chord before dispatching; the plugin's thread
+        // WH_KEYBOARD hook must swallow the chord while the EDIT is focused and select all locally.
+        ForceForeground (gHostWnd);
+        const bool fgOk = GetForegroundWindow () == gHostWnd;
+        check (fgOk, "host window foreground for injected Ctrl+A test");
+        if (fgOk)
+        {
+            SetWindowTextW (children.linkEdit, L"https://music.163.com/song?id=1333340512");
+            SetFocus (children.linkEdit);
+            SendMessageW (children.linkEdit, EM_SETSEL, 0, 0);
+            gAccelHits = 0;
+            PumpFor (60);
+            INPUT inputs[4] {};
+            inputs[0].type = INPUT_KEYBOARD;
+            inputs[0].ki.wVk = VK_CONTROL;
+            inputs[1].type = INPUT_KEYBOARD;
+            inputs[1].ki.wVk = 'A';
+            inputs[2].type = INPUT_KEYBOARD;
+            inputs[2].ki.wVk = 'A';
+            inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+            inputs[3].type = INPUT_KEYBOARD;
+            inputs[3].ki.wVk = VK_CONTROL;
+            inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+            SendInput (4, inputs, sizeof (INPUT));
+            PumpFor (150);
+            DWORD hostStart = 0, hostEnd = 0;
+            SendMessageW (children.linkEdit, EM_GETSEL, reinterpret_cast<WPARAM> (&hostStart),
+                          reinterpret_cast<LPARAM> (&hostEnd));
+            check (hostStart == 0 && hostEnd == 40,
+                   "Ctrl+A selects all while host accelerator table would steal it");
+            check (gAccelHits == 0, "plugin swallows Ctrl+A before host accelerator fires");
+        }
         SetWindowTextW (children.linkEdit, L"");
         PumpFor (20);
     }
