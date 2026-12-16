@@ -1,0 +1,482 @@
+#include "analysis.h"
+
+#include "audio.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace Netmusic::Analysis {
+
+namespace {
+
+constexpr int kSampleRate = 22050;
+constexpr int kFftSize = 1024;     // onset envelope (spectral flux) resolution
+constexpr int kHop = 256;
+constexpr int kChromaSize = 4096;  // longer window so low notes resolve to one semitone
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kMinBpm = 50.0;
+constexpr double kMaxBpm = 200.0;
+// Tempo prior (librosa defaults): log-normal around 120 BPM resolves the half/double ambiguity.
+constexpr double kPriorCenterBpm = 120.0;
+constexpr double kPriorOctaves = 1.0;
+
+const wchar_t* const kTonicNames[12] = {L"C",  L"C#", L"D",  L"D#", L"E",  L"F",
+                                        L"F#", L"G",  L"G#", L"A",  L"A#", L"B"};
+
+// Krumhansl-Kessler key profiles (index 0 = tonic).
+const double kMajorProfile[12] = {6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88};
+const double kMinorProfile[12] = {6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17};
+
+// In-place radix-2 FFT with precomputed bit-reversal and twiddles.
+class Fft
+{
+public:
+    explicit Fft (int n) : n_ (n), rev_ (n), cos_ (n / 2), sin_ (n / 2)
+    {
+        int bits = 0;
+        while ((1 << bits) < n)
+            ++bits;
+        for (int i = 0; i < n; ++i)
+        {
+            int r = 0;
+            for (int b = 0; b < bits; ++b)
+                if (i & (1 << b))
+                    r |= 1 << (bits - 1 - b);
+            rev_[i] = r;
+        }
+        for (int i = 0; i < n / 2; ++i)
+        {
+            const double a = -2.0 * kPi * i / n;
+            cos_[i] = static_cast<float> (std::cos (a));
+            sin_[i] = static_cast<float> (std::sin (a));
+        }
+    }
+
+    void Forward (float* re, float* im) const
+    {
+        for (int i = 0; i < n_; ++i)
+        {
+            const int j = rev_[i];
+            if (j > i)
+            {
+                std::swap (re[i], re[j]);
+                std::swap (im[i], im[j]);
+            }
+        }
+        for (int len = 2; len <= n_; len <<= 1)
+        {
+            const int half = len >> 1;
+            const int step = n_ / len;
+            for (int i = 0; i < n_; i += len)
+            {
+                for (int k = 0; k < half; ++k)
+                {
+                    const float wr = cos_[k * step];
+                    const float wi = sin_[k * step];
+                    const int a = i + k;
+                    const int b = a + half;
+                    const float tr = re[b] * wr - im[b] * wi;
+                    const float ti = re[b] * wi + im[b] * wr;
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
+            }
+        }
+    }
+
+private:
+    int n_;
+    std::vector<int> rev_;
+    std::vector<float> cos_;
+    std::vector<float> sin_;
+};
+
+struct Estimate
+{
+    double bpm = 0.0;
+    int tonic = 0;
+    bool minor = false;
+};
+
+std::vector<float> HannWindow (int size)
+{
+    std::vector<float> w (static_cast<size_t> (size));
+    for (int i = 0; i < size; ++i)
+        w[static_cast<size_t> (i)] = 0.5f * (1.f - static_cast<float> (std::cos (2.0 * kPi * i / (size - 1))));
+    return w;
+}
+
+// Chroma vector from spectral peaks: a long window keeps low notes in one pitch class, and peak
+// picking (with parabolic frequency interpolation) ignores broadband noise such as hi-hats.
+void AccumulateChroma (const std::vector<float>& mono, int rate, double chroma[12])
+{
+    const int total = static_cast<int> (mono.size ());
+    const int frames = (total - kChromaSize) / (kHop * 2) + 1;
+    if (frames <= 0)
+        return;
+    const std::vector<float> window = HannWindow (kChromaSize);
+    Fft fft (kChromaSize);
+    std::vector<float> re (kChromaSize), im (kChromaSize);
+    std::vector<float> mag (kChromaSize / 2 + 2, 0.f);
+    const float binHz = static_cast<float> (rate) / static_cast<float> (kChromaSize);
+    const int kMin = std::max (2, static_cast<int> (std::ceil (80.f / binHz)));
+    const int kMax = std::min (kChromaSize / 2 - 1, static_cast<int> (std::floor (2500.f / binHz)));
+
+    for (int f = 0; f < frames; ++f)
+    {
+        const int start = f * kHop * 2;
+        for (int i = 0; i < kChromaSize; ++i)
+        {
+            re[static_cast<size_t> (i)] = mono[static_cast<size_t> (start + i)] * window[static_cast<size_t> (i)];
+            im[static_cast<size_t> (i)] = 0.f;
+        }
+        fft.Forward (re.data (), im.data ());
+        float frameMax = 0.f;
+        for (int k = 0; k <= kMax + 1; ++k)
+        {
+            const float m = std::sqrt (re[static_cast<size_t> (k)] * re[static_cast<size_t> (k)] +
+                                       im[static_cast<size_t> (k)] * im[static_cast<size_t> (k)]);
+            mag[static_cast<size_t> (k)] = m;
+            if (k >= kMin && k <= kMax && m > frameMax)
+                frameMax = m;
+        }
+        if (frameMax <= 0.f)
+            continue;
+        const float threshold = 0.05f * frameMax;
+        for (int k = kMin; k <= kMax; ++k)
+        {
+            const float b = mag[static_cast<size_t> (k)];
+            if (b <= threshold || b <= mag[static_cast<size_t> (k - 1)] || b < mag[static_cast<size_t> (k + 1)])
+                continue;
+            const float a = mag[static_cast<size_t> (k - 1)];
+            const float c = mag[static_cast<size_t> (k + 1)];
+            const float denom = a - 2.f * b + c;
+            float delta = std::abs (denom) > 1e-9f ? 0.5f * (a - c) / denom : 0.f;
+            delta = std::clamp (delta, -0.5f, 0.5f);
+            const float freq = (static_cast<float> (k) + delta) * binHz;
+            // Pitch class relative to C (A4 = 440 Hz is pitch class 9).
+            const float pc = 12.f * std::log2 (freq / 440.f) + 9.f;
+            const float fl = std::floor (pc);
+            const int p0 = ((static_cast<int> (fl) % 12) + 12) % 12;
+            const float frac = pc - fl;
+            chroma[p0] += b * (1.f - frac);
+            chroma[(p0 + 1) % 12] += b * frac;
+        }
+    }
+}
+
+// Onset-envelope autocorrelation for tempo, chroma + Krumhansl profiles for key.
+bool EstimateTrack (const std::vector<float>& mono, int rate, Estimate& out)
+{
+    const int total = static_cast<int> (mono.size ());
+    if (total < rate)
+        return false;
+    const int frames = (total - kFftSize) / kHop + 1;
+    if (frames < 16)
+        return false;
+
+    const std::vector<float> window = HannWindow (kFftSize);
+    Fft fft (kFftSize);
+    std::vector<float> re (kFftSize), im (kFftSize);
+    std::vector<float> prevLog (kFftSize / 2 + 1, 0.f);
+    std::vector<float> curLog (kFftSize / 2 + 1, 0.f);
+    std::vector<float> onset (static_cast<size_t> (frames), 0.f);
+
+    for (int f = 0; f < frames; ++f)
+    {
+        const int start = f * kHop;
+        for (int i = 0; i < kFftSize; ++i)
+        {
+            re[static_cast<size_t> (i)] = mono[static_cast<size_t> (start + i)] * window[static_cast<size_t> (i)];
+            im[static_cast<size_t> (i)] = 0.f;
+        }
+        fft.Forward (re.data (), im.data ());
+        float flux = 0.f;
+        for (int k = 1; k <= kFftSize / 2; ++k)
+        {
+            const float mag = std::sqrt (re[static_cast<size_t> (k)] * re[static_cast<size_t> (k)] +
+                                         im[static_cast<size_t> (k)] * im[static_cast<size_t> (k)]);
+            const float lm = std::log1p (mag);
+            curLog[static_cast<size_t> (k)] = lm;
+            const float diff = lm - prevLog[static_cast<size_t> (k)];
+            if (diff > 0.f)
+                flux += diff;
+        }
+        onset[static_cast<size_t> (f)] = flux;
+        std::swap (prevLog, curLog);
+    }
+
+    // Tempo: remove the local mean from the onset envelope, autocorrelate, pick the best lag
+    // weighted by a log-normal prior.
+    const double fps = static_cast<double> (rate) / static_cast<double> (kHop);
+    std::vector<double> env (static_cast<size_t> (frames), 0.0);
+    {
+        std::vector<double> prefix (static_cast<size_t> (frames) + 1, 0.0);
+        for (int i = 0; i < frames; ++i)
+            prefix[static_cast<size_t> (i) + 1] = prefix[static_cast<size_t> (i)] + onset[static_cast<size_t> (i)];
+        const int half = std::max (1, static_cast<int> (fps * 0.5));
+        for (int i = 0; i < frames; ++i)
+        {
+            const int a = std::max (0, i - half);
+            const int b = std::min (frames, i + half + 1);
+            const double mean = (prefix[static_cast<size_t> (b)] - prefix[static_cast<size_t> (a)]) /
+                                static_cast<double> (b - a);
+            env[static_cast<size_t> (i)] = std::max (0.0, onset[static_cast<size_t> (i)] - mean);
+        }
+    }
+    const int minLag = std::max (1, static_cast<int> (std::floor (60.0 * fps / kMaxBpm)));
+    const int maxLag = std::min (frames - 1, static_cast<int> (std::ceil (60.0 * fps / kMinBpm)));
+    if (maxLag <= minLag)
+        return false;
+    std::vector<double> acf (static_cast<size_t> (maxLag) + 2, 0.0);
+    for (int lag = 0; lag <= maxLag + 1; ++lag)
+    {
+        double sum = 0.0;
+        const int count = frames - lag;
+        for (int i = 0; i < count; ++i)
+            sum += env[static_cast<size_t> (i)] * env[static_cast<size_t> (i + lag)];
+        acf[static_cast<size_t> (lag)] = count > 0 ? sum / static_cast<double> (count) : 0.0;
+    }
+    int bestLag = minLag;
+    double bestScore = -1.0;
+    for (int lag = minLag; lag <= maxLag; ++lag)
+    {
+        const double bpm = 60.0 * fps / static_cast<double> (lag);
+        const double z = std::log2 (bpm / kPriorCenterBpm) / kPriorOctaves;
+        const double prior = std::exp (-0.5 * z * z);
+        const double score = acf[static_cast<size_t> (lag)] * (0.1 + 0.9 * prior);
+        if (score > bestScore)
+        {
+            bestScore = score;
+            bestLag = lag;
+        }
+    }
+    double delta = 0.0;
+    {
+        const double a = acf[static_cast<size_t> (bestLag - 1)];
+        const double b = acf[static_cast<size_t> (bestLag)];
+        const double c = acf[static_cast<size_t> (bestLag + 1)];
+        const double denom = a - 2.0 * b + c;
+        if (std::abs (denom) > 1e-12)
+            delta = std::clamp (0.5 * (a - c) / denom, -0.5, 0.5);
+    }
+    const double refinedLag = static_cast<double> (bestLag) + delta;
+    if (refinedLag <= 0.0)
+        return false;
+    out.bpm = 60.0 * fps / refinedLag;
+    // Fold into the 85-185 BPM window so half/double octave picks stay in a usable FL range.
+    while (out.bpm > 0.0 && out.bpm < 85.0)
+        out.bpm *= 2.0;
+    while (out.bpm > 185.0)
+        out.bpm *= 0.5;
+
+    // Key: Pearson correlation of the chroma vector with each rotated key profile.
+    double chroma[12] = {};
+    AccumulateChroma (mono, rate, chroma);
+    double chromaMean = 0.0;
+    for (double v : chroma)
+        chromaMean += v;
+    chromaMean /= 12.0;
+    double bestCorr = -2.0;
+    for (int tonic = 0; tonic < 12; ++tonic)
+    {
+        for (int mode = 0; mode < 2; ++mode)
+        {
+            const double* profile = mode == 0 ? kMajorProfile : kMinorProfile;
+            double profileMean = 0.0;
+            for (int i = 0; i < 12; ++i)
+                profileMean += profile[i];
+            profileMean /= 12.0;
+            double num = 0.0, dc = 0.0, dp = 0.0;
+            for (int i = 0; i < 12; ++i)
+            {
+                const double c = chroma[(tonic + i) % 12] - chromaMean;
+                const double p = profile[i] - profileMean;
+                num += c * p;
+                dc += c * c;
+                dp += p * p;
+            }
+            const double corr = (dc > 0.0 && dp > 0.0) ? num / std::sqrt (dc * dp) : 0.0;
+            if (corr > bestCorr)
+            {
+                bestCorr = corr;
+                out.tonic = tonic;
+                out.minor = mode == 1;
+            }
+        }
+    }
+    return true;
+}
+
+//--- sidecar cache (<audio file name>.analysis.txt next to the audio) --------------------------
+
+bool ReadAllText (const std::filesystem::path& p, std::string& out)
+{
+    std::ifstream in (p, std::ios::binary);
+    if (! in)
+        return false;
+    std::ostringstream ss;
+    ss << in.rdbuf ();
+    out = ss.str ();
+    return ! out.empty ();
+}
+
+bool WriteAllAtomic (const std::filesystem::path& p, const std::string& data)
+{
+    std::error_code ec;
+    if (p.has_parent_path ())
+        std::filesystem::create_directories (p.parent_path (), ec);
+    std::filesystem::path tmp = p;
+    tmp += L".tmp";
+    {
+        std::ofstream out (tmp, std::ios::binary | std::ios::trunc);
+        if (! out)
+            return false;
+        out.write (data.data (), static_cast<std::streamsize> (data.size ()));
+        if (! out)
+            return false;
+    }
+    return MoveFileExW (tmp.c_str (), p.c_str (), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
+std::filesystem::path CachePath (const std::wstring& audioPath)
+{
+    const std::filesystem::path audio (audioPath);
+    return audio.parent_path () / (audio.filename ().wstring () + L".analysis.txt");
+}
+
+bool LoadCache (const std::wstring& audioPath, Result& out)
+{
+    std::string raw;
+    if (! ReadAllText (CachePath (audioPath), raw))
+        return false;
+    std::error_code ec;
+    const uint64_t size = std::filesystem::file_size (audioPath, ec);
+    if (ec)
+        return false;
+    int version = 0;
+    uint64_t cachedSize = 0;
+    double bpm = 0.0;
+    int bpmInt = 0;
+    int tonic = -1;
+    int minor = 0;
+    std::istringstream in (raw);
+    std::string line;
+    while (std::getline (in, line))
+    {
+        const size_t eq = line.find ('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string key = line.substr (0, eq);
+        const std::string value = line.substr (eq + 1);
+        if (key == "version")
+            version = std::atoi (value.c_str ());
+        else if (key == "size")
+            cachedSize = std::strtoull (value.c_str (), nullptr, 10);
+        else if (key == "bpm")
+            bpm = std::atof (value.c_str ());
+        else if (key == "bpmInt")
+            bpmInt = std::atoi (value.c_str ());
+        else if (key == "tonic")
+            tonic = std::atoi (value.c_str ());
+        else if (key == "minor")
+            minor = std::atoi (value.c_str ());
+    }
+    if (version != 1 || cachedSize != size || bpm <= 0.0 || bpmInt <= 0 || tonic < 0 || tonic > 11)
+        return false;
+    out.ok = true;
+    out.bpm = bpm;
+    out.bpmInt = bpmInt;
+    out.tonic = tonic;
+    out.minor = minor != 0;
+    out.keyName = KeyName (out.tonic, out.minor);
+    out.cached = true;
+    return true;
+}
+
+void SaveCache (const std::wstring& audioPath, const Result& r)
+{
+    std::error_code ec;
+    const uint64_t size = std::filesystem::file_size (audioPath, ec);
+    if (ec)
+        return;
+    char buf[256];
+    std::string body;
+    std::snprintf (buf, sizeof buf, "version=1\nsize=%llu\n", static_cast<unsigned long long> (size));
+    body += buf;
+    std::snprintf (buf, sizeof buf, "bpm=%.2f\nbpmInt=%d\ntonic=%d\nminor=%d\n", r.bpm, r.bpmInt, r.tonic,
+                   r.minor ? 1 : 0);
+    body += buf;
+    WriteAllAtomic (CachePath (audioPath), body);
+}
+
+} // namespace
+
+std::wstring KeyName (int tonic, bool minor)
+{
+    if (tonic < 0 || tonic > 11)
+        return {};
+    return std::wstring (kTonicNames[tonic]) + (minor ? L" 小调" : L" 大调");
+}
+
+Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic<bool>* cancel)
+{
+    Result result;
+    if (audioPath.empty ())
+    {
+        result.error = L"尚未解析曲目";
+        return result;
+    }
+    if (! force && LoadCache (audioPath, result))
+        return result;
+
+    Audio::Pcm pcm;
+    std::wstring decodeError;
+    if (! Audio::DecodeMono (audioPath, kSampleRate, pcm, decodeError, cancel))
+    {
+        result.ok = false;
+        result.cached = false;
+        result.error = decodeError.empty () ? std::wstring (L"音频解码失败") : decodeError;
+        return result;
+    }
+    if (cancel && cancel->load ())
+    {
+        result.error = L"已取消";
+        return result;
+    }
+
+    Estimate est;
+    if (! EstimateTrack (pcm.mono, pcm.sampleRate, est))
+    {
+        result.error = L"音频过短或过于安静，无法估计 BPM 与调性";
+        return result;
+    }
+
+    result.ok = true;
+    result.bpm = est.bpm;
+    result.bpmInt = std::max (1, static_cast<int> (std::lround (est.bpm)));
+    result.tonic = est.tonic;
+    result.minor = est.minor;
+    result.keyName = KeyName (result.tonic, result.minor);
+    result.cached = false;
+    SaveCache (audioPath, result);
+    return result;
+}
+
+} // namespace Netmusic::Analysis

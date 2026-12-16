@@ -13,6 +13,7 @@
 
 #include "drag.h"
 #include "fonts.h"
+#include "../testwav/testwav.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -43,6 +44,8 @@ constexpr UINT kMsgOpenSettings = WM_APP + 0x60;
 constexpr UINT kMsgSnapshot = WM_APP + 0x62;
 constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
 constexpr UINT kMsgZoom = WM_APP + 0x64;
+constexpr UINT kMsgPage = WM_APP + 0x66;
+constexpr UINT kMsgBeatTest = WM_APP + 0x67;
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -680,6 +683,85 @@ int main ()
         const std::string cfgBytes = ReadFileBytes (repoRoot / L".runtime" / L"config.json");
         check (cfgBytes.find ("\"zoom\": 110") == std::string::npos,
                "zoom test hook does not persist into config.json");
+    }
+
+    // Beat page: topbar tab switch, local BPM/key analysis of a synthetic WAV and the copy-BPM
+    // button (clipboard text + log). The synthetic track is 120 BPM in C major.
+    if (children.host)
+    {
+        const std::filesystem::path beatDir = repoRoot / L".runtime" / L"cache" / L"_editortest_beat";
+        const std::filesystem::path beatWav = beatDir / L"beat-120-c-major.wav";
+        std::filesystem::remove_all (beatDir, ec);
+        check (TestWav::Write (beatWav, 120.0, 0, false, 16.0), "synthetic 120 BPM C major WAV generated");
+        const std::wstring beatPath = beatWav.wstring ();
+        SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (beatPath.c_str ()));
+        PumpFor (80);
+        const std::string pageLog = readLog ();
+        check (LastLineFor (pageLog, "event=page value=1").find ("value=1") != std::string::npos,
+               "topbar tab switches to the beat page (event=page value=1)");
+        const std::string beatPageLine = LastLineFor (pageLog, "event=beat-page");
+        const std::string copyRectText = FieldOf (beatPageLine, "copy=");
+        check (! copyRectText.empty (), "beat page logs the copy-button rect");
+        const bool analyzed = PumpUntil (
+            [&] () { return readLog ().find ("event=analysis ok=1") != std::string::npos; }, 10000);
+        check (analyzed, "local BPM/key analysis finishes for the synthetic track");
+        const std::string analysisLine = LastLineFor (readLog (), "event=analysis ok=1");
+        check (FieldOf (analysisLine, "bpmInt=") == "120", "analysis detects 120 BPM");
+        check (FieldOf (analysisLine, "tonic=") == "0" && FieldOf (analysisLine, "minor=") == "0",
+               "analysis detects C major");
+        std::printf ("[editortest] analysis: %s\n", analysisLine.c_str ());
+        ChildInfo beatChildren = CollectChildren (children.host);
+        check (beatChildren.visibleLinkEdits == 0, "URL EDIT hidden on the beat page");
+
+        // Beat page snapshot (restore the idle snapshot file afterwards).
+        if (snapSize > 1000)
+        {
+            const std::string idlePng = ReadFileBytes (snapshotPath);
+            SendMessageW (children.host, kMsgSnapshot, 0, 0);
+            const std::string beatPng = ReadFileBytes (snapshotPath);
+            const std::filesystem::path beatPngPath = repoRoot / L"build" / L"native-ui-beat.png";
+            WriteTextFile (beatPngPath, beatPng);
+            WriteTextFile (snapshotPath, idlePng);
+            check (beatPng.size () > 1000, "beat page snapshot rendered to PNG");
+            std::printf ("[editortest] beat snapshot: %s (%zu bytes)\n",
+                         WideToUtf8 (beatPngPath.wstring ()).c_str (), beatPng.size ());
+        }
+
+        // Click the copy button at the logged pixel rect and check the clipboard text.
+        int rx = 0, ry = 0, rw = 0, rh = 0;
+        if (std::sscanf (copyRectText.c_str (), "%d,%d,%d,%d", &rx, &ry, &rw, &rh) == 4)
+        {
+            const LPARAM copyPoint = MAKELPARAM (rx + rw / 2, ry + rh / 2);
+            SendMessageW (children.host, WM_LBUTTONDOWN, MK_LBUTTON, copyPoint);
+            SendMessageW (children.host, WM_LBUTTONUP, 0, copyPoint);
+            PumpFor (60);
+        }
+        const std::string copyLine = LastLineFor (readLog (), "event=copy-bpm");
+        check (copyLine.find ("ok=1") != std::string::npos && FieldOf (copyLine, "value=") == "120",
+               "copy BPM button logs ok=1 value=120");
+        std::wstring clipText;
+        if (IsClipboardFormatAvailable (CF_UNICODETEXT) && OpenClipboard (nullptr))
+        {
+            if (HANDLE hData = GetClipboardData (CF_UNICODETEXT))
+            {
+                if (const wchar_t* ptr = static_cast<const wchar_t*> (GlobalLock (hData)))
+                {
+                    clipText = ptr;
+                    GlobalUnlock (hData);
+                }
+            }
+            CloseClipboard ();
+        }
+        check (clipText == L"120", "clipboard holds the BPM text after clicking copy");
+        std::printf ("[editortest] clipboard BPM: %s\n", WideToUtf8 (clipText).c_str ());
+
+        SendMessageW (children.host, kMsgPage, 0, 0);
+        PumpFor (60);
+        ChildInfo backChildren = CollectChildren (children.host);
+        check (backChildren.visibleLinkEdits == 1, "URL EDIT visible again on the parse page");
+        SendMessageW (children.host, kMsgBeatTest, 0, 0);
+        PumpFor (40);
+        std::filesystem::remove_all (beatDir, ec);
     }
 
     // OLE drag data object: CF_HDROP must expose the cached audio absolute path.

@@ -1,5 +1,6 @@
 #include "nativeui.h"
 
+#include "analysis.h"
 #include "drag.h"
 #include "fetch.h"
 #include "fonts.h"
@@ -43,6 +44,8 @@ constexpr UINT kMsgSnapshot = WM_APP + 0x62;
 constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
 constexpr UINT kMsgZoom = WM_APP + 0x64;
 constexpr UINT kMsgLinkEnter = WM_APP + 0x65;
+constexpr UINT kMsgPage = WM_APP + 0x66;      // test hook: wp = page index (0 = parse, 1 = beat)
+constexpr UINT kMsgBeatTest = WM_APP + 0x67;  // test hook: wp=1 -> track from lp (audio path) + analyze
 constexpr UINT_PTR kTimerDrawer = 1;
 constexpr UINT_PTR kTimerProgress = 2;
 constexpr UINT_PTR kTimerSync = 3;
@@ -285,6 +288,35 @@ std::wstring ReadClipboardText (HWND owner)
     }
     CloseClipboard ();
     return out;
+}
+
+bool WriteClipboardText (HWND owner, const std::wstring& text)
+{
+    if (! OpenClipboard (owner))
+        return false;
+    EmptyClipboard ();
+    const size_t bytes = (text.size () + 1) * sizeof (wchar_t);
+    bool ok = false;
+    HGLOBAL hMem = GlobalAlloc (GMEM_MOVEABLE, bytes);
+    if (hMem)
+    {
+        void* dst = GlobalLock (hMem);
+        if (dst)
+        {
+            std::memcpy (dst, text.c_str (), bytes);
+            GlobalUnlock (hMem);
+            if (SetClipboardData (CF_UNICODETEXT, hMem))
+                ok = true;
+            else
+                GlobalFree (hMem);
+        }
+        else
+        {
+            GlobalFree (hMem);
+        }
+    }
+    CloseClipboard ();
+    return ok;
 }
 
 std::wstring SanitizeSingleLine (const std::wstring& s)
@@ -851,6 +883,7 @@ enum class WKind
     Progress,
     Result,
     Cover,
+    Analysis,
 };
 
 struct WorkerMsg
@@ -865,6 +898,23 @@ struct WorkerMsg
     int coverW = 0;
     int coverH = 0;
     std::vector<uint32_t> pixels;
+    // WKind::Analysis payload
+    bool analysisOk = false;
+    double bpm = 0.0;
+    int bpmInt = 0;
+    int tonic = -1;
+    bool minor = false;
+    bool cached = false;
+    std::wstring keyName;
+    std::wstring analysisError;
+};
+
+enum class BeatState
+{
+    None,
+    Running,
+    Done,
+    Failed,
 };
 
 } // namespace
@@ -887,6 +937,10 @@ enum Widget
     WCookieBox,
     WSave,
     WClearCache,
+    WTabParse,
+    WTabBeat,
+    WBeatCopy,
+    WBeatRetry,
 };
 
 struct NativeUi::Impl
@@ -997,6 +1051,18 @@ struct NativeUi::Impl
     int hover = WNone;
     int active = WNone;
     bool trackingMouse = false;
+    // beat page state
+    int page = 0; // 0 = 解析 (parse), 1 = 节拍 (beat)
+    BeatState beatState = BeatState::None;
+    double beatBpm = 0.0;
+    int beatBpmInt = 0;
+    std::wstring beatKey;
+    std::wstring beatError;
+    uint64_t beatToken = 0;
+    std::atomic<uint64_t> beatTokenLatest {0};
+    std::thread beatThread;
+    std::atomic<bool> beatCancel {false};
+    double copyBpmUntilSec = 0.0;
 
     std::wstring cookieHint;
     std::wstring qualityHint;
@@ -1008,6 +1074,8 @@ struct NativeUi::Impl
     D2D1_RECT_F rZoomOut {};
     D2D1_RECT_F rZoomValue {};
     D2D1_RECT_F rZoomIn {};
+    D2D1_RECT_F rTabParse {};
+    D2D1_RECT_F rTabBeat {};
     D2D1_RECT_F rLinkBox {};
     D2D1_RECT_F rLinkEdit {};
     RECT linkFmtRectPx {0, 0, 0, 0}; // link EDIT formatting rect (px): margins + vertical centring
@@ -1034,6 +1102,19 @@ struct NativeUi::Impl
     D2D1_RECT_F rFooter {};
     D2D1_RECT_F rFooterStatus {};
     D2D1_RECT_F rFooterDir {};
+    // beat page layout (DIPs)
+    D2D1_RECT_F rBeatPanel {};
+    D2D1_RECT_F rBeatIndex {};
+    D2D1_RECT_F rBeatSide {};
+    D2D1_RECT_F rBeatTrack {};
+    D2D1_RECT_F rBeatBpm {};
+    D2D1_RECT_F rBeatBpmUnit {};
+    D2D1_RECT_F rBeatKeyLabel {};
+    D2D1_RECT_F rBeatKeyValue {};
+    D2D1_RECT_F rBeatStatus {};
+    D2D1_RECT_F rBeatHint {};
+    D2D1_RECT_F rBeatCopyBtn {};
+    D2D1_RECT_F rBeatRetryBtn {};
     // drawer layout (DIPs, base coordinates = fully open, unscrolled)
     float drawerWidth = 342.f;
     D2D1_RECT_F rDrawerHeader {};
@@ -1247,29 +1328,53 @@ struct NativeUi::Impl
         rZoomOut = {rZoomValue.left - 2.f - zoomBtnW, (topH - zoomBtnH) / 2.f, rZoomValue.left - 2.f,
                     (topH + zoomBtnH) / 2.f};
 
+        // Page tabs: 解析 | 节拍, sitting between the brand divider and the version label.
+        {
+            IDWriteTextFormat* fTab = gfx.Format (11.5f, 600, 4 | 8);
+            const float brandX = 16.f;
+            const float brandW = gfx.Measure (L"NETMUSIC", gfx.Format (14.5f, 800, 8), 200.f).width;
+            const float divX = brandX + brandW + 12.f;
+            const float tabH = 28.f;
+            auto tabWidth = [&] (const wchar_t* label) {
+                return std::max (58.f, gfx.Measure (label, fTab, 200.f).width + 28.f);
+            };
+            const float tabY = (topH - tabH) / 2.f;
+            rTabParse = {divX + 12.f, tabY, divX + 12.f + tabWidth (L"解析"), tabY + tabH};
+            rTabBeat = {rTabParse.right + 6.f, tabY, rTabParse.right + 6.f + tabWidth (L"节拍"), tabY + tabH};
+        }
+
         const float searchTop = topH + 14.f;
         const float rowH = 38.f;
-        IDWriteTextFormat* fPrimary = gfx.Format (12.5f, 700, 4 | 8);
-        float parseW = gfx.Measure (L"解析", fPrimary, 200.f).width + 44.f;
-        if (parseW < 78.f)
-            parseW = 78.f;
-        IDWriteTextFormat* fPaste = gfx.Format (11.5f, 600, 4 | 8);
-        float pasteW = gfx.Measure (L"粘贴", fPaste, 200.f).width + 32.f;
-        if (pasteW < 62.f)
-            pasteW = 62.f;
-        rParseBtn = {W - pad - parseW, searchTop, W - pad, searchTop + rowH};
-        rPasteBtn = {rParseBtn.left - 6.f - pasteW, searchTop, rParseBtn.left - 6.f, searchTop + rowH};
-        rLinkBox = {pad, searchTop, rPasteBtn.left - 6.f, searchTop + rowH};
-        if (rLinkBox.right - rLinkBox.left < 110.f)
-            rLinkBox.right = rLinkBox.left + 110.f;
-        const float prefixW = 40.f;
-        // Native EDIT fills almost the whole box so the click target is the full URL field; the
-        // D2D box hit test (WLinkBox) still covers the prefix strip and the remaining padding.
-        rLinkEdit = {rLinkBox.left + prefixW + 2.f, rLinkBox.top + 4.f, rLinkBox.right - 30.f, rLinkBox.bottom - 4.f};
-        rClearBtn = {rLinkBox.right - 28.f, searchTop + (rowH - 24.f) / 2.f, rLinkBox.right - 6.f,
-                     searchTop + (rowH + 24.f) / 2.f};
         float y = searchTop + rowH + 12.f;
-        if (busy)
+        if (page == 0)
+        {
+            IDWriteTextFormat* fPrimary = gfx.Format (12.5f, 700, 4 | 8);
+            float parseW = gfx.Measure (L"解析", fPrimary, 200.f).width + 44.f;
+            if (parseW < 78.f)
+                parseW = 78.f;
+            IDWriteTextFormat* fPaste = gfx.Format (11.5f, 600, 4 | 8);
+            float pasteW = gfx.Measure (L"粘贴", fPaste, 200.f).width + 32.f;
+            if (pasteW < 62.f)
+                pasteW = 62.f;
+            rParseBtn = {W - pad - parseW, searchTop, W - pad, searchTop + rowH};
+            rPasteBtn = {rParseBtn.left - 6.f - pasteW, searchTop, rParseBtn.left - 6.f, searchTop + rowH};
+            rLinkBox = {pad, searchTop, rPasteBtn.left - 6.f, searchTop + rowH};
+            if (rLinkBox.right - rLinkBox.left < 110.f)
+                rLinkBox.right = rLinkBox.left + 110.f;
+            const float prefixW = 40.f;
+            // Native EDIT fills almost the whole box so the click target is the full URL field; the
+            // D2D box hit test (WLinkBox) still covers the prefix strip and the remaining padding.
+            rLinkEdit = {rLinkBox.left + prefixW + 2.f, rLinkBox.top + 4.f, rLinkBox.right - 30.f, rLinkBox.bottom - 4.f};
+            rClearBtn = {rLinkBox.right - 28.f, searchTop + (rowH - 24.f) / 2.f, rLinkBox.right - 6.f,
+                         searchTop + (rowH + 24.f) / 2.f};
+        }
+        else
+        {
+            // Beat page has no search row: content starts right under the topbar.
+            rParseBtn = rPasteBtn = rLinkBox = rLinkEdit = rClearBtn = D2D1_RECT_F {};
+            y = topH + 14.f;
+        }
+        if (page == 0 && busy)
         {
             const float stripH = 52.f;
             rStatusStrip = {pad, y, W - pad, y + stripH};
@@ -1324,7 +1429,39 @@ struct NativeUi::Impl
         if (avail < 120.f)
             avail = 120.f;
 
-        if (hasTrack)
+        if (page == 1)
+        {
+            // --- 节拍页 (beat page): one deck with the BPM / key readout and the copy action ---
+            rCard = rCover = rTitle = rArtists = rAlbum = rMeta = rNote = D2D1_RECT_F {};
+            rEmptyPanel = rEmptyTitle = rEmptySub = rDropZone = D2D1_RECT_F {};
+            float panelBottom = contentBottom;
+            if (panelBottom < contentTop + 232.f)
+                panelBottom = contentTop + 232.f;
+            rBeatPanel = {pad, contentTop, W - pad, panelBottom};
+            const float bx0 = rBeatPanel.left + 20.f;
+            const float bx1 = rBeatPanel.right - 20.f;
+            rBeatIndex = {bx0, contentTop + 14.f, bx0 + 220.f, contentTop + 30.f};
+            rBeatSide = {bx1 - 200.f, contentTop + 14.f, bx1, contentTop + 30.f};
+            rBeatTrack = {bx0, contentTop + 34.f, bx1, contentTop + 54.f};
+            const float bpmTop = contentTop + 66.f;
+            rBeatBpm = {bx0, bpmTop, bx0 + 220.f, bpmTop + 58.f};
+            rBeatBpmUnit = {bx0 + 226.f, bpmTop + 32.f, bx0 + 280.f, bpmTop + 50.f};
+            const float keyX = std::min (bx0 + 320.f, bx1 - 150.f);
+            rBeatKeyLabel = {keyX, bpmTop + 10.f, bx1, bpmTop + 26.f};
+            rBeatKeyValue = {keyX, bpmTop + 26.f, bx1, bpmTop + 56.f};
+            rBeatStatus = {bx0, bpmTop + 68.f, bx1, bpmTop + 86.f};
+            rBeatHint = {bx0, bpmTop + 90.f, bx1, bpmTop + 108.f};
+            const float btnH = 34.f;
+            const float btnBottom = panelBottom - 20.f;
+            const float btnTop = btnBottom - btnH;
+            const float copyW =
+                std::max (132.f, gfx.Measure (L"已复制 BPM", gfx.Format (12.5f, 700, 4 | 8), 200.f).width + 44.f);
+            rBeatCopyBtn = {bx0, btnTop, bx0 + copyW, btnBottom};
+            const float retryW =
+                std::max (96.f, gfx.Measure (L"重新分析", gfx.Format (11.5f, 600, 4 | 8), 200.f).width + 32.f);
+            rBeatRetryBtn = {rBeatCopyBtn.right + 10.f, btnTop, rBeatCopyBtn.right + 10.f + retryW, btnBottom};
+        }
+        else if (hasTrack)
         {
             rEmptyPanel = D2D1_RECT_F {};
             rEmptyTitle = D2D1_RECT_F {};
@@ -1380,7 +1517,7 @@ struct NativeUi::Impl
             rEmptySub = {tx, rEmptyTitle.bottom + 6.f, tr, rEmptyTitle.bottom + 42.f};
             rDropZone = {pad, rEmptyPanel.bottom + 12.f, W - pad, contentBottom};
         }
-        if (rDropZone.bottom < rDropZone.top + 72.f)
+        if (page == 0 && rDropZone.bottom < rDropZone.top + 72.f)
             rDropZone.bottom = rDropZone.top + 72.f;
 
         // drawer (fully open base coordinates)
@@ -1580,7 +1717,7 @@ struct NativeUi::Impl
         if (! hwnd || ! initialized)
             return;
         EnsureLayout ();
-        const bool linkVisible = ! settingsOpen && ! animating && drawerAnim <= 0.001f;
+        const bool linkVisible = page == 0 && ! settingsOpen && ! animating && drawerAnim <= 0.001f;
         if (editLink)
         {
             if (! linkVisible)
@@ -1746,25 +1883,40 @@ struct NativeUi::Impl
                 return WCookieBox;
             return WNone;
         }
+        if (InRect (rTabParse, x, y) && page != 0)
+            return WTabParse;
+        if (InRect (rTabBeat, x, y) && page != 1)
+            return WTabBeat;
         if (InRect (rZoomOut, x, y) && config.zoom > kZoomMin)
             return WZoomOut;
         if (InRect (rZoomIn, x, y) && config.zoom < kZoomMax)
             return WZoomIn;
         if (InRect (rSettingsBtn, x, y))
             return WSettings;
-        if (InRect (rParseBtn, x, y) && ! busy)
-            return WParse;
-        if (InRect (rPasteBtn, x, y))
-            return WPaste;
-        if (InRect (rClearBtn, x, y) && LinkHasText ())
-            return WClear;
-        if (InRect (rLinkBox, x, y))
-            return WLinkBox;
-        if (busy && InRect (rCancelBtn, x, y) && ! cancelPending)
-            return WCancel;
+        if (page == 0)
+        {
+            if (InRect (rParseBtn, x, y) && ! busy)
+                return WParse;
+            if (InRect (rPasteBtn, x, y))
+                return WPaste;
+            if (InRect (rClearBtn, x, y) && LinkHasText ())
+                return WClear;
+            if (InRect (rLinkBox, x, y))
+                return WLinkBox;
+            if (busy && InRect (rCancelBtn, x, y) && ! cancelPending)
+                return WCancel;
+        }
+        else
+        {
+            if (InRect (rBeatCopyBtn, x, y) && beatState == BeatState::Done)
+                return WBeatCopy;
+            if (InRect (rBeatRetryBtn, x, y) && hasTrack && ! trFilePath.empty () &&
+                beatState != BeatState::Running)
+                return WBeatRetry;
+        }
         if (bannerVisible && InRect (rBannerClose, x, y))
             return WBannerClose;
-        if (hasTrack && ! trFilePath.empty () && ! dragging && InRect (rDropZone, x, y))
+        if (page == 0 && hasTrack && ! trFilePath.empty () && ! dragging && InRect (rDropZone, x, y))
             return WDrop;
         return WNone;
     }
@@ -1812,6 +1964,11 @@ struct NativeUi::Impl
     void UpdateHover (float x, float y);
     void OnLButtonDown (float x, float y);
     void OnLButtonUp (float x, float y);
+    void SwitchPage (int newPage);
+    void StartAnalysis (bool force);
+    void CopyBpmAction ();
+    std::wstring BpmText () const;
+    void LogBeatPage ();
     void OnMouseMove (float x, float y);
     void OnMouseLeave ();
     void OnMouseWheel (int delta);
@@ -1835,6 +1992,7 @@ struct NativeUi::Impl
     void RenderFooter (ID2D1RenderTarget* rt);
     void RenderDrawer (ID2D1RenderTarget* rt);
     void WriteSnapshot ();
+    void RenderBeat (ID2D1RenderTarget* rt);
 };
 
 namespace {
@@ -2084,6 +2242,9 @@ void NativeUi::Impl::Destroy ()
         worker.join ();
     if (coverThread.joinable ())
         coverThread.join ();
+    beatCancel = true;
+    if (beatThread.joinable ())
+        beatThread.join ();
     if (hwnd)
     {
         KillTimer (hwnd, kTimerDrawer);
@@ -2319,6 +2480,7 @@ void NativeUi::Impl::OnFetchResult (Fetch::Result&& r)
         footerStatus = L"解析完成 · 可将音频拖入 FL Studio";
         SyncDropTimer ();
         StartCover ();
+        StartAnalysis (false);
         InvalidateUi ();
         return;
     }
@@ -2430,8 +2592,148 @@ void NativeUi::Impl::OnWorker (WorkerMsg* msg)
                 InvalidateRect (hwnd, nullptr, FALSE);
         }
         break;
+    case WKind::Analysis:
+        if (msg->token == beatToken)
+        {
+            beatState = msg->analysisOk ? BeatState::Done : BeatState::Failed;
+            beatBpm = msg->bpm;
+            beatBpmInt = msg->bpmInt;
+            beatKey = msg->keyName;
+            beatError = msg->analysisError;
+            wchar_t buf[320];
+            if (msg->analysisOk)
+                std::swprintf (buf, 320,
+                               L"event=analysis ok=1 bpm=%.2f bpmInt=%d tonic=%d minor=%d cached=%d key=%ls",
+                               msg->bpm, msg->bpmInt, msg->tonic, msg->minor ? 1 : 0, msg->cached ? 1 : 0,
+                               msg->keyName.c_str ());
+            else
+                std::swprintf (buf, 320, L"event=analysis ok=0 error=%ls", msg->analysisError.c_str ());
+            Log (buf);
+            if (hwnd)
+                InvalidateRect (hwnd, nullptr, FALSE);
+        }
+        break;
     }
     delete msg;
+}
+
+std::wstring NativeUi::Impl::BpmText () const
+{
+    if (beatState != BeatState::Done || beatBpmInt <= 0)
+        return {};
+    return std::to_wstring (beatBpmInt);
+}
+
+void NativeUi::Impl::LogBeatPage ()
+{
+    if (! hwnd)
+        return;
+    const D2D1_RECT_F& r = rBeatCopyBtn;
+    wchar_t buf[160];
+    std::swprintf (buf, 160, L"event=beat-page copy=%d,%d,%d,%d", static_cast<int> (std::lround (r.left * scale)),
+                   static_cast<int> (std::lround (r.top * scale)),
+                   static_cast<int> (std::lround ((r.right - r.left) * scale)),
+                   static_cast<int> (std::lround ((r.bottom - r.top) * scale)));
+    Log (buf);
+}
+
+void NativeUi::Impl::SwitchPage (int newPage)
+{
+    if (newPage < 0)
+        newPage = 0;
+    if (newPage > 1)
+        newPage = 1;
+    if (page == newPage)
+        return;
+    page = newPage;
+    hover = WNone;
+    active = WNone;
+    Log (std::wstring (L"event=page value=") + std::to_wstring (page));
+    layoutDirty = true;
+    EnsureLayout ();
+    UpdateChildren ();
+    if (hwnd)
+        InvalidateRect (hwnd, nullptr, FALSE);
+    if (page == 1)
+    {
+        LogBeatPage ();
+        if (hasTrack && ! trFilePath.empty () && beatState == BeatState::None)
+            StartAnalysis (false);
+    }
+}
+
+void NativeUi::Impl::StartAnalysis (bool force)
+{
+    if (! hasTrack || trFilePath.empty ())
+    {
+        beatState = BeatState::None;
+        beatBpm = 0.0;
+        beatBpmInt = 0;
+        beatKey.clear ();
+        beatError.clear ();
+        if (hwnd)
+            InvalidateRect (hwnd, nullptr, FALSE);
+        return;
+    }
+    beatCancel = true;
+    if (beatThread.joinable ())
+        beatThread.join ();
+    beatCancel = false;
+    beatToken++;
+    const uint64_t token = beatToken;
+    beatTokenLatest = token;
+    beatState = BeatState::Running;
+    beatBpm = 0.0;
+    beatBpmInt = 0;
+    beatKey.clear ();
+    beatError.clear ();
+    const std::wstring path = trFilePath;
+    Log (std::wstring (L"event=analysis-start") + (force ? L" force=1" : L""));
+    beatThread = std::thread ([this, path, force, token] () {
+        Analysis::Result r = Analysis::AnalyzeFile (path, force, &beatCancel);
+        if (beatTokenLatest.load () != token)
+            return;
+        WorkerMsg* m = new WorkerMsg ();
+        m->kind = WKind::Analysis;
+        m->token = token;
+        m->analysisOk = r.ok;
+        m->bpm = r.bpm;
+        m->bpmInt = r.bpmInt;
+        m->tonic = r.tonic;
+        m->minor = r.minor;
+        m->cached = r.cached;
+        m->keyName = r.keyName;
+        m->analysisError = r.error;
+        if (! PostMessageW (hwnd, kMsgWorker, 0, reinterpret_cast<LPARAM> (m)))
+            delete m;
+    });
+    InvalidateUi ();
+}
+
+void NativeUi::Impl::CopyBpmAction ()
+{
+    const std::wstring text = BpmText ();
+    if (text.empty ())
+    {
+        ShowBanner (1, beatState == BeatState::Running ? L"BPM 分析中，请稍候"
+                                                       : L"尚无 BPM 结果 · 请先在「解析」页解析曲目");
+        Log (L"event=copy-bpm ok=0 reason=none");
+        return;
+    }
+    if (WriteClipboardText (hwnd, text))
+    {
+        copyBpmUntilSec = NowSeconds () + 1.2;
+        footerStatus = L"已复制 BPM " + text + L" · 在 FL Studio 速度显示处双击后 Ctrl+V 粘贴";
+        Log (L"event=copy-bpm ok=1 value=" + text);
+    }
+    else
+    {
+        ShowBanner (0, L"写入剪贴板失败");
+        footerStatus = L"复制 BPM 失败";
+        Log (L"event=copy-bpm ok=0 reason=clipboard");
+    }
+    if (hwnd)
+        InvalidateRect (hwnd, nullptr, FALSE);
 }
 
 void NativeUi::Impl::PasteLinkAction ()
@@ -2873,6 +3175,18 @@ void NativeUi::Impl::OnLButtonUp (float x, float y)
     case WClearCache:
         ClearCacheAction ();
         break;
+    case WTabParse:
+        SwitchPage (0);
+        break;
+    case WTabBeat:
+        SwitchPage (1);
+        break;
+    case WBeatCopy:
+        CopyBpmAction ();
+        break;
+    case WBeatRetry:
+        StartAnalysis (true);
+        break;
     default:
         break;
     }
@@ -3136,6 +3450,12 @@ void NativeUi::Impl::OnTimer (UINT_PTR id)
             const int ph = rc.bottom - rc.top;
             if (pw > 0 && ph > 0 && (pw != pxW || ph != pxH))
                 SetWindowPos (hwnd, nullptr, 0, 0, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (copyBpmUntilSec > 0.0 && NowSeconds () >= copyBpmUntilSec)
+        {
+            copyBpmUntilSec = 0.0;
+            if (hwnd)
+                InvalidateRect (hwnd, nullptr, FALSE);
         }
     }
 }
@@ -3491,6 +3811,50 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case kMsgZoom: // test hook: delta zoom steps without persisting to config.json
         self->ApplyZoom (static_cast<int> (wp) * kZoomStep, false);
         return 0;
+    case kMsgPage: // test hook: switch page without a click
+        self->SwitchPage (static_cast<int> (wp));
+        return 0;
+    case kMsgBeatTest: // test hook: wp=1 sets a track from lp (audio path) and analyzes it
+        if (wp)
+        {
+            self->hasTrack = true;
+            self->trFilePath = lp ? reinterpret_cast<const wchar_t*> (lp) : std::wstring ();
+            self->trTitle = L"节拍测试曲目";
+            self->trArtists = L"editortest";
+            self->trAlbum.clear ();
+            self->trType = L"wav";
+            self->trBr = 0;
+            self->trDurationMs = 0;
+            self->trFileSize = 0;
+            self->trUrlSize = 0;
+            self->trCached = true;
+            self->trDowngraded = false;
+            self->trQualityNote.clear ();
+            self->footerStatus = L"解析完成 · 可将音频拖入 FL Studio";
+        }
+        else
+        {
+            self->hasTrack = false;
+            self->trFilePath.clear ();
+            self->footerStatus = L"就绪";
+        }
+        self->beatCancel = true;
+        if (self->beatThread.joinable ())
+            self->beatThread.join ();
+        self->beatCancel = false;
+        self->beatToken++;
+        self->beatTokenLatest = self->beatToken;
+        self->beatState = BeatState::None;
+        self->beatBpm = 0.0;
+        self->beatBpmInt = 0;
+        self->beatKey.clear ();
+        self->beatError.clear ();
+        self->SyncDropTimer ();
+        self->SwitchPage (wp ? 1 : 0);
+        if (wp && self->beatState == BeatState::None)
+            self->StartAnalysis (false);
+        self->InvalidateUi ();
+        return 0;
     default:
         break;
     }
@@ -3512,10 +3876,31 @@ void NativeUi::Impl::RenderTopbar (ID2D1RenderTarget* rt)
     const float divX = brandX + brandW + 12.f;
     FillRect (rt, D2D1_RECT_F {divX, 18.f, divX + 1.f, 30.f}, Pal::BorderStrong);
 
+    auto drawTab = [&] (const D2D1_RECT_F& rect, const wchar_t* label, int widget, bool activeTab) {
+        const bool hov = hover == widget;
+        if (activeTab)
+        {
+            FillRound (rt, rect, 2.f, Pal::Surface);
+            StrokeRound (rt, rect, 2.f, Pal::BorderStrong, 1.f);
+            FillRect (rt, D2D1_RECT_F {rect.left + 6.f, rect.bottom - 2.f, rect.right - 6.f, rect.bottom},
+                      Pal::Accent);
+        }
+        else if (hov)
+        {
+            FillRound (rt, rect, 2.f, Pal::Elevated);
+        }
+        const D2D1_COLOR_F fg = activeTab ? Pal::TextPrimary : (hov ? Pal::TextPrimary : Pal::TextSecondary);
+        DrawUiText (rt, label, rect, gfx.Format (11.5f, 600, 4 | 8), fg);
+    };
+    drawTab (rTabParse, L"解析", WTabParse, page == 0);
+    drawTab (rTabBeat, L"节拍", WTabBeat, page == 1);
+
     IDWriteTextFormat* fVer = gfx.Format (10.f, 400, 8 | 32);
     const std::wstring verText = L"VST3 // 0.1.0";
     const float verW = gfx.Measure (verText, fVer, 140.f).width;
-    DrawUiText (rt, verText, D2D1_RECT_F {divX + 10.f, 0.f, divX + 10.f + verW + 4.f, 48.f}, fVer, Pal::TextTertiary);
+    const float verX = rTabBeat.right + 12.f;
+    if (verX + verW + 4.f <= rZoomOut.left - 8.f)
+        DrawUiText (rt, verText, D2D1_RECT_F {verX, 0.f, verX + verW + 4.f, 48.f}, fVer, Pal::TextTertiary);
 
     const bool authed = ! config.cookie.empty ();
     FillRect (rt, rAuthPill, Pal::Surface);
@@ -4068,20 +4453,124 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
                 closeHover ? Pal::TextPrimary : Pal::TextSecondary);
 }
 
+void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
+{
+    FillRect (rt, rBeatPanel, Pal::Surface);
+    StrokeRect (rt, rBeatPanel, Pal::Border, 1.f);
+    DrawCornerTicks (rt, rBeatPanel, 7.f, Pal::BorderStrong, 1.f);
+    FillRect (rt, D2D1_RECT_F {rBeatPanel.left, rBeatPanel.top, rBeatPanel.left + 2.f, rBeatPanel.bottom},
+              Pal::Accent);
+
+    DrawUiText (rt, L"02 // BEAT & KEY", rBeatIndex, gfx.Format (10.f, 700, 8 | 32), Pal::Accent);
+    DrawUiText (rt, L"LOCAL ANALYSIS", rBeatSide, gfx.Format (9.5f, 400, 8 | 16 | 32), Pal::TextTertiary);
+
+    std::wstring trackLine = L"尚未解析曲目";
+    if (hasTrack)
+    {
+        trackLine = trTitle.empty () ? std::wstring (L"未知曲目") : trTitle;
+        if (! trArtists.empty ())
+            trackLine += L" — " + trArtists;
+    }
+    DrawUiText (rt, trackLine, rBeatTrack, gfx.Format (12.f, 400, 2 | 8),
+                hasTrack ? Pal::TextSecondary : Pal::TextTertiary);
+    FillRect (rt,
+              D2D1_RECT_F {rBeatPanel.left + 20.f, rBeatTrack.bottom + 5.f, rBeatPanel.right - 20.f,
+                           rBeatTrack.bottom + 6.f},
+              Pal::Border);
+
+    const bool done = beatState == BeatState::Done && beatBpmInt > 0;
+    const std::wstring bpmText = done ? std::to_wstring (beatBpmInt) : std::wstring (L"--");
+    DrawUiText (rt, bpmText, rBeatBpm, gfx.Format (46.f, 800, 8 | 32), done ? Pal::TextPrimary : Pal::TextTertiary);
+    DrawUiText (rt, L"BPM", rBeatBpmUnit, gfx.Format (11.f, 700, 8 | 32), Pal::TextTertiary);
+    DrawUiText (rt, L"KEY // 调性", rBeatKeyLabel, gfx.Format (9.5f, 700, 8 | 32), Pal::TextTertiary);
+    const std::wstring keyText = done && ! beatKey.empty () ? beatKey : std::wstring (L"--");
+    DrawUiText (rt, keyText, rBeatKeyValue, gfx.Format (20.f, 700, 8), done ? Pal::TextPrimary : Pal::TextTertiary);
+
+    std::wstring statusText;
+    D2D1_COLOR_F statusColor = Pal::TextTertiary;
+    if (! hasTrack || trFilePath.empty ())
+    {
+        statusText = L"尚未解析曲目 · 先在「解析」页粘贴分享链接";
+    }
+    else if (beatState == BeatState::Running)
+    {
+        statusText = L"本地分析中…（解码音频 + 估计 BPM / 调性）";
+        statusColor = Pal::TextSecondary;
+    }
+    else if (beatState == BeatState::Done)
+    {
+        statusText = L"分析完成 · 本地 DSP 估计，半速/倍速可能有两种解读，请与曲目核对";
+        statusColor = Pal::Success;
+    }
+    else if (beatState == BeatState::Failed)
+    {
+        statusText = L"分析失败：" + (beatError.empty () ? std::wstring (L"未知错误") : beatError);
+        statusColor = Pal::Danger;
+    }
+    else
+    {
+        statusText = L"等待分析";
+    }
+    DrawUiText (rt, statusText, rBeatStatus, gfx.Format (11.5f, 400, 2 | 8), statusColor);
+    DrawUiText (rt, L"按钮把取整 BPM 写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。", rBeatHint,
+                gfx.Format (10.5f, 400, 2 | 8), Pal::TextTertiary);
+
+    const bool copyEnabled = done;
+    const bool copyHovered = copyEnabled && hover == WBeatCopy;
+    const bool copyPressed = copyEnabled && active == WBeatCopy;
+    const bool copied = copyBpmUntilSec > 0.0 && NowSeconds () < copyBpmUntilSec;
+    D2D1_RECT_F cr = rBeatCopyBtn;
+    if (copyPressed)
+    {
+        cr.top += 1.f;
+        cr.bottom += 1.f;
+    }
+    FillRound (rt, cr, 2.f, ! copyEnabled ? Hex (0x2D1B1A) : (copyHovered ? Pal::AccentStrong : Pal::Accent));
+    if (! copyEnabled)
+        StrokeRound (rt, cr, 2.f, Hex (0x4A2826), 1.f);
+    DrawUiText (rt, copied ? L"已复制 BPM" : L"复制 BPM", cr, gfx.Format (12.5f, 700, 4 | 8),
+                ! copyEnabled ? Hex (0x8F6865) : Pal::OnAccent);
+
+    const bool retryEnabled = hasTrack && ! trFilePath.empty () && beatState != BeatState::Running;
+    const bool retryHovered = retryEnabled && hover == WBeatRetry;
+    const bool retryPressed = retryEnabled && active == WBeatRetry;
+    D2D1_RECT_F rr = rBeatRetryBtn;
+    if (retryPressed)
+    {
+        rr.top += 1.f;
+        rr.bottom += 1.f;
+    }
+    FillRound (rt, rr, 2.f, retryHovered ? Pal::Elevated : Pal::Bg);
+    StrokeRound (rt, rr, 2.f, retryHovered ? Pal::TextPrimary : Pal::BorderStrong, 1.f);
+    DrawUiText (rt, beatState == BeatState::Running ? L"分析中…" : L"重新分析", rr, gfx.Format (11.5f, 600, 4 | 8),
+                retryEnabled ? (retryHovered ? Pal::TextPrimary : Pal::TextSecondary)
+                             : WithAlpha (Pal::TextSecondary, 0.45f));
+}
+
 void NativeUi::Impl::Render (ID2D1RenderTarget* rt)
 {
     FillRect (rt, D2D1_RECT_F {0.f, 0.f, W, H}, Pal::Bg);
     RenderTopbar (rt);
-    RenderSearch (rt);
-    if (busy)
-        RenderStatus (rt);
+    if (page == 0)
+    {
+        RenderSearch (rt);
+        if (busy)
+            RenderStatus (rt);
+    }
     if (bannerVisible)
         RenderBanner (rt);
-    if (hasTrack)
-        RenderCard (rt);
+    if (page == 0)
+    {
+        if (hasTrack)
+            RenderCard (rt);
+        else
+            RenderEmpty (rt);
+        RenderDropZone (rt);
+    }
     else
-        RenderEmpty (rt);
-    RenderDropZone (rt);
+    {
+        RenderBeat (rt);
+    }
     RenderFooter (rt);
     if (drawerAnim > 0.001f)
         RenderDrawer (rt);

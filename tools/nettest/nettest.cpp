@@ -1,10 +1,13 @@
 // Console test harness for the Netease backend: build\nettest.exe <command> [args...]
+#include "analysis.h"
+
 #include "fetch.h"
 #include "http.h"
 #include "netease.h"
 #include "runtime.h"
 #include "text.h"
 #include "weapi.h"
+#include "../testwav/testwav.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -223,6 +226,52 @@ int CmdCrypto (int argc, wchar_t** argv)
     return 1;
 }
 
+int CmdAnalyze (int argc, wchar_t** argv)
+{
+    if (argc < 3)
+    {
+        Print (L"error", L"usage: nettest analyze <audioPath> [--force]");
+        return 2;
+    }
+    const std::wstring path = argv[2];
+    const bool force = argc > 3 && std::wstring (argv[3]) == L"--force";
+    const ULONGLONG t0 = GetTickCount64 ();
+    const Analysis::Result r = Analysis::AnalyzeFile (path, force, nullptr);
+    Print (L"ok", r.ok ? L"true" : L"false");
+    if (! r.ok)
+    {
+        Print (L"error", r.error);
+        return 1;
+    }
+    wchar_t buf[64];
+    std::swprintf (buf, 64, L"%.2f", r.bpm);
+    Print (L"bpm", buf);
+    Print (L"bpmInt", std::to_wstring (r.bpmInt));
+    Print (L"tonic", std::to_wstring (r.tonic));
+    Print (L"minor", r.minor ? L"true" : L"false");
+    Print (L"key", r.keyName);
+    Print (L"cached", r.cached ? L"true" : L"false");
+    Print (L"elapsedMs", std::to_wstring (GetTickCount64 () - t0));
+    return 0;
+}
+
+int CmdBeatGen (int argc, wchar_t** argv)
+{
+    // nettest beatgen <out.wav> <bpm> <tonic 0..11> <major|minor> [seconds]
+    if (argc < 6)
+    {
+        Print (L"error", L"usage: nettest beatgen <out.wav> <bpm> <tonic> <major|minor> [seconds]");
+        return 2;
+    }
+    const double bpm = std::wcstod (argv[3], nullptr);
+    const int tonic = static_cast<int> (std::wcstol (argv[4], nullptr, 10));
+    const bool minor = std::wstring (argv[5]) == L"minor";
+    const double seconds = argc > 6 ? std::wcstod (argv[6], nullptr) : 24.0;
+    const bool ok = TestWav::Write (std::filesystem::path (argv[2]), bpm, tonic, minor, seconds);
+    Print (L"ok", ok ? L"true" : L"false");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main ()
@@ -232,7 +281,7 @@ int main ()
     wchar_t** argv = CommandLineToArgvW (GetCommandLineW (), &argc);
     if (! argv || argc < 2)
     {
-        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache|rsa|aes ...");
+        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache|rsa|aes|analyze|beatgen ...");
         if (argv)
             LocalFree (argv);
         return 2;
@@ -257,6 +306,10 @@ int main ()
         rc = CmdClearCache ();
     else if (cmd == L"rsa" || cmd == L"aes")
         rc = CmdCrypto (argc, argv);
+    else if (cmd == L"analyze")
+        rc = CmdAnalyze (argc, argv);
+    else if (cmd == L"beatgen")
+        rc = CmdBeatGen (argc, argv);
     else
     {
         Print (L"error", L"unknown command: " + cmd);

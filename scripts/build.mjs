@@ -69,6 +69,7 @@ const systemLibs = [
   'kernel32.lib', 'user32.lib', 'gdi32.lib', 'ole32.lib', 'oleaut32.lib', 'advapi32.lib',
   'shell32.lib', 'shlwapi.lib', 'winhttp.lib', 'crypt32.lib', 'bcrypt.lib', 'version.lib',
   'd2d1.lib', 'dwrite.lib', 'windowscodecs.lib', 'winmm.lib',
+  'mfplat.lib', 'mfreadwrite.lib', 'mfuuid.lib', 'propsys.lib',
 ];
 
 //--- sources ---------------------------------------------------------------
@@ -100,10 +101,9 @@ const sdkSources = [
   'pluginterfaces/base/coreiids.cpp',
 ].map((p) => path.join(vst3Sdk, p));
 
-const netSources = ['json', 'text', 'weapi', 'http', 'runtime', 'netease', 'fetch'].map((n) =>
+const netSources = ['json', 'text', 'weapi', 'http', 'runtime', 'netease', 'fetch', 'audio', 'analysis'].map((n) =>
   path.join(repo, 'src', 'plugin', 'net', `${n}.cpp`),
 );
-
 const uiSources = ['fonts', 'drag', 'nativeui', 'editor'].map((n) =>
   path.join(repo, 'src', 'plugin', 'ui', `${n}.cpp`),
 );
