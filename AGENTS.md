@@ -1,13 +1,13 @@
 # AGENTS.md — Netmusic VST
 
 VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FLAC / 320k MP3，原格式，不转 WAV）→ 展示曲目信息 → 从「拖拽区」把音频拖进 FL Studio 轨道。
-领域术语见 [CONTEXT.md](CONTEXT.md)，架构与范围决策见 [docs/adr/](docs/adr/)。
+领域术语见 [CONTEXT.md](CONTEXT.md)，架构与范围决策见 [docs/adr/](docs/adr/)，前端视觉/交互规范见 [docs/frontend-design.md](docs/frontend-design.md)。
 
 ## 硬约束
 
 - **依赖与工具链只允许装在仓库目录内**：全部放 `/.toolchain/`（已 gitignore）。禁止 winget / VS 安装器 / 全局 npm 等写入系统目录（本机也无管理员权限）。
 - **运行时数据只放 `/.runtime/`**（已 gitignore）：`config.json`（含**明文**登录态 `MUSIC_U`）、`cache/<songId>/<歌手 - 标题>.<ext>`、`logs/plugin.log`（编辑器诊断日志，追加写入）。找不到仓库标记时回退 `%LOCALAPPDATA%\NetmusicVST\`。
-- **Git**：远端只允许 `main` 与 `dev`；提交只在 `dev`；项目前期允许未经逐次确认自动推送 `dev`（见 ADR 0005）。推送 `main`、force push、删分支/标签必须当次确认。不建其它分支。
+- **Git**：远端只允许 `main` 与 `dev`；提交只在 `dev`；推送任何分支（含 `dev`）均需用户当次明确同意；推送 `main`、force push、删分支/标签必须当次确认。不建其它分支。
 - **不修改 `1.js`**：网易云接口参考实现，原样保留在仓库根。
 - 提交前检查 `git status`，确认 `.toolchain/`、`.runtime/`、`dist/`、`build/` 未被纳入。
 
@@ -30,7 +30,7 @@ node scripts/bootstrap-toolchain.mjs   # 幂等：缺什么下什么
 node scripts/build.mjs [--force]       # build/obj/*.obj → dist/Netmusic.vst3 + build/{probe,nettest,editortest}.exe
 build\probe.exe                        # 冒烟宿主：导出符号→工厂→类信息→createInstance→总线→接口→process 直通
 build\nettest.exe <cmd>                # 后端：parse/detail/url/fetch/config/clear-cache/rsa/aes
-build\editortest.exe                   # 编辑器宿主：createView("editor")→attached(HWND)→原生 UI 渲染/布局/字体/控件/设置抽屉/快照 + CF_HDROP
+build\editortest.exe                   # 编辑器宿主：createView("editor")→attached(HWND)→原生 UI 渲染/布局/字体/控件/设置抽屉/快照 + CF_HDROP + URL 聚焦/全选/退格/删除/回车 + 单击复制 + 缩放
 ```
 
 - 产物：`dist/Netmusic.vst3/Contents/x86_64-win/Netmusic.vst3`（纯原生 UI，无外部运行时依赖）。`dist/` 与 `build/` 均不入库。
@@ -39,13 +39,13 @@ build\editortest.exe                   # 编辑器宿主：createView("editor")�
 
 编译/链接要点（`scripts/build.mjs`）：
 - 编译：`clang-cl /c /std:c++20 /EHsc /MT /O2 /utf-8`，`/imsvc` 指向 xwin 的 MSVC + ucrt/um/shared/winrt；`/I .toolchain/vst3sdk`；`/DRELEASE=1`（`base/source/fdebug.h` 强制要求 DEVELOPMENT/RELEASE/NDEBUG 之一）。
-- 链接：`lld-link /DLL /OPT:REF /OPT:ICF /NOIMPLIB`，`/LIBPATH` 指向 xwin 的 `lib/x64`、`ucrt/x64`、`um/x64`；系统库含 `d2d1.lib`、`dwrite.lib`、`windowscodecs.lib`（原生 UI）与 `ole32/oleaut32`（拖拽）等。
+- 链接：`lld-link /DLL /OPT:REF /OPT:ICF /NOIMPLIB`，`/LIBPATH` 指向 xwin 的 `lib/x64`、`ucrt/x64`、`um/x64`；系统库含 `d2d1.lib`、`dwrite.lib`、`windowscodecs.lib`（原生 UI）、`winmm.lib`（抽屉动画高精度计时 `timeBeginPeriod`）与 `ole32/oleaut32`（拖拽）等。
 - 必编 SDK 源：`public.sdk/source/main/{dllmain,pluginfactory}.cpp`、`public.sdk/source/vst/{vstsinglecomponenteffect,vstcomponentbase,vstparameters,vstbus,vstinitiids}.cpp`、`public.sdk/source/common/{pluginview,commoniids}.cpp`、`base/source/{fobject,fstring,baseiids,fdebug,fbuffer,timer,updatehandler,fstreamer,fdynlib}.cpp`、`base/thread/source/{fcondition,flock}.cpp`、`pluginterfaces/base/{funknown,conststringtable,ustring,coreiids}.cpp`。
 - **不要单独编 `vsteditcontroller.cpp`**：它被 `vstsinglecomponenteffect.cpp` 直接 `#include`（重复符号）。
 - **`GetPluginFactory` 必须 `extern "C"` 导出**：SDK 的 `BEGIN_FACTORY_DEF` 宏不带 C 链接，而宿主导入的是未修饰的符号名（SDK 自带 `module_win32.cpp` 即 `GetProcAddress("GetPluginFactory")`）。`InitDll`/`ExitDll` 由 `dllmain.cpp` 的 `extern "C"` 导出。
 - `IPlugFactory` 新 SDK 里 `getClassInfo2` 在 `IPluginFactory2`（需 queryInterface）；`IPlugView` 没有 `platformType()`，用 `isPlatformTypeSupported(kPlatformTypeHWND)`。
-- 编辑视图：`src/plugin/ui/editor.cpp`（`EditorView : CPluginView`，`createView("view"|"editor"|nullptr)`，接受 FL 的 `"editor"` 请求；`attached` 中 `CoInitializeEx(STA)` 后创建 `src/plugin/ui/nativeui.cpp` 的原生子窗口 `NetmusicNativeHost`；`onSize` 转发 `NativeUi::Resize`；另有定时器把子窗口客户区贴合父窗口尺寸，兼容 FL 不调用 `onSize` 的情况）。`NativeUi` 用 Direct2D `ID2D1HwndRenderTarget` 绘制（AMOLED 令牌色值在 `Pal::*`）、DirectWrite 排版（按 `config.font` 切换字体族，CJK 走系统 fallback）、WIC 解码封面（后台线程 WinHTTP 下载 + WIC→BGRA，主线程建 `ID2D1Bitmap`，圆角 `PushLayer` 裁剪）。文本输入是原生 `EDIT`（链接单行、Cookie 多行）与 owner-draw `COMBOBOX`（音质/字体），子类化拦截 Enter/Esc 与下拉展开；fetch 在工作线程跑 `Fetch::Run` 后 `PostMessageW` 回 UI 线程；拖拽直接调用 `Drag::DoDragFiles`。诊断日志默认写 `.runtime\logs\plugin.log`（`NETMUSIC_BRIDGE_LOG` 可覆盖）。
-- OLE 拖拽源在 `src/plugin/ui/drag.cpp`：`HdropDataObject : IDataObject`（`CF_HDROP` + `Preferred DropEffect=COPY`，`EnumFormatEtc` 支持）与 `IDropSource`，`DoDragFiles()` 在 UI 线程跑 `DoDragDrop`。仅允许拖拽 `.runtime\cache\` 下的文件。
+- 编辑视图：`src/plugin/ui/editor.cpp`（`EditorView : CPluginView`，`createView("view"|"editor"|nullptr)`，接受 FL 的 `"editor"` 请求；`attached` 中 `CoInitializeEx(STA)` 后创建 `src/plugin/ui/nativeui.cpp` 的原生子窗口 `NetmusicNativeHost`；`onSize` 转发 `NativeUi::Resize`；另有定时器把子窗口客户区贴合父窗口尺寸，兼容 FL 不调用 `onSize` 的情况）。`NativeUi` 用 Direct2D `ID2D1HwndRenderTarget` 绘制（工业黑胶配色令牌在 `Pal::*`、规范见 [docs/frontend-design.md](docs/frontend-design.md)）、DirectWrite 排版（按 `config.font` 切换字体族，CJK 走系统 fallback）、WIC 解码封面（后台线程 WinHTTP 下载 + WIC→BGRA，主线程建 `ID2D1Bitmap`，方形裁切）。文本输入是原生 `EDIT`（链接框用 `ES_MULTILINE | ES_AUTOHSCROLL` 模拟单行、`EM_SETRECTNP` 垂直居中并由子类 `WM_PAINT` 用同一格式矩形自绘占位文案，覆盖 URL 框内大部分面积；Cookie 多行）与 owner-draw `COMBOBOX`（音质/字体），子类化拦截 Enter/Esc/Ctrl+A 等快捷键（Ctrl+A 另有 `WM_CHAR 0x01` 兜底、链接框双击全选），并以线程级 `WH_KEYBOARD` 钩子（`KeyboardHookProc`，安装结果记 `event=keyboard-hook`）在宿主 `TranslateAccelerator`/全局热键处理前吞掉聚焦 EDIT 上的 `Ctrl+A/C/X/V/Z` 并回放 `Enter`（`kMsgLinkEnter` → `StartResolve`）/`Backspace`（`WM_CHAR '\b'`）/`Delete`（`WM_KEYDOWN VK_DELETE`）、整框点击定位与下拉展开；顶栏 `− / 百分比 / +` 缩放步进器写入 `config.zoom`（`80–150`，步进 10）并统一缩放布局/鼠标换算/原生控件/字体/D2D DPI；fetch 在工作线程跑 `Fetch::Run` 后 `PostMessageW` 回 UI 线程；拖拽区单击把缓存音频以 `CF_HDROP` 复制到剪贴板（`Drag::CopyFilesToClipboard`），按住移动超过 `SM_CXDRAG/SM_CYDRAG` 才调用 `Drag::DoDragFiles`。诊断日志默认写 `.runtime\logs\plugin.log`（`NETMUSIC_BRIDGE_LOG` 可覆盖）。
+- OLE 拖拽源在 `src/plugin/ui/drag.cpp`：`HdropDataObject : IDataObject`（`CF_HDROP` + `Preferred DropEffect=COPY`，`EnumFormatEtc` 支持）与 `IDropSource`，`DoDragFiles()` 在 UI 线程跑 `DoDragDrop`；`CopyFilesToClipboard()` 以同样的 `CF_HDROP` + `Preferred DropEffect=COPY` 写入剪贴板。仅允许拖拽/复制 `.runtime\cache\` 下的文件。
 - 字体列表 `src/plugin/ui/fonts.cpp`：`EnumFontFamiliesExW`（`DEFAULT_CHARSET`，过滤 `@` 竖排名，排序去重）。
 
 ## 身份信息（勿改）
@@ -60,6 +60,7 @@ build\editortest.exe                   # 编辑器宿主：createView("editor")�
 CONTEXT.md            术语表（只放领域术语）
 AGENTS.md             本文件
 docs/adr/             架构与范围决策（0001 技术栈、0002 工具链、0003 运行时数据、0004 MVP 范围、0005 分支与推送、0006 原生 UI）
+docs/frontend-design.md  前端设计规范（设计令牌、排版、布局尺寸、组件、动效与交互规范）
 scripts/              bootstrap-toolchain.mjs（工具链安装）、build.mjs（插件 + probe/nettest/editortest 构建）
 src/plugin/           插件 C++ 源码：netmusic.h/.cpp（处理器+控制器）、netmusicentry.cpp（工厂）、
                       ui/{nativeui,editor,fonts,drag}.{h,cpp}、net/{json,text,weapi,http,runtime,netease,fetch}.{h,cpp}

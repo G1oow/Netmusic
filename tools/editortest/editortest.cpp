@@ -40,7 +40,16 @@ namespace {
 
 int gFailures = 0;
 constexpr UINT kMsgOpenSettings = WM_APP + 0x60;
-
+constexpr UINT kMsgSnapshot = WM_APP + 0x62;
+constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
+constexpr UINT kMsgZoom = WM_APP + 0x64;
+constexpr UINT kHostCtrlACommand = 0x7001;
+constexpr UINT kHostBackCommand = 0x7002;
+constexpr UINT kHostDeleteCommand = 0x7003;
+constexpr UINT kHostEnterCommand = 0x7004;
+HWND gHostWnd = nullptr;
+HACCEL gHostAccel = nullptr; // FL-like host accelerator table that would steal Ctrl+A
+int gAccelHits = 0;
 void check (bool ok, const char* what)
 {
     if (! ok)
@@ -94,6 +103,8 @@ bool PumpUntil (const std::function<bool ()>& done, int timeoutMs)
         MSG msg;
         while (PeekMessageW (&msg, nullptr, 0, 0, PM_REMOVE))
         {
+            if (gHostAccel && gHostWnd && TranslateAcceleratorW (gHostWnd, gHostAccel, &msg))
+                continue;
             TranslateMessage (&msg);
             DispatchMessageW (&msg);
         }
@@ -112,7 +123,29 @@ void PumpFor (int ms)
 
 LRESULT CALLBACK HostWndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == WM_COMMAND && LOWORD (wp) >= kHostCtrlACommand && LOWORD (wp) <= kHostEnterCommand)
+    {
+        ++gAccelHits;
+        return 0;
+    }
     return DefWindowProcW (hwnd, msg, wp, lp);
+}
+
+// Brings the host window to the foreground so injected keyboard input lands on the plugin EDIT.
+void ForceForeground (HWND target)
+{
+    const HWND fg = GetForegroundWindow ();
+    const DWORD fgThread = fg ? GetWindowThreadProcessId (fg, nullptr) : 0;
+    const DWORD myThread = GetCurrentThreadId ();
+    const bool attach = fgThread != 0 && fgThread != myThread;
+    if (attach)
+        AttachThreadInput (myThread, fgThread, TRUE);
+    BringWindowToTop (target);
+    SetForegroundWindow (target);
+    SetActiveWindow (target);
+    SetFocus (target);
+    if (attach)
+        AttachThreadInput (myThread, fgThread, FALSE);
 }
 
 std::string LastLineFor (const std::string& log, const std::string& key)
@@ -155,12 +188,14 @@ long long NumberFieldOf (const std::string& line, const std::string& key)
 struct ChildInfo
 {
     HWND host = nullptr;
+    HWND linkEdit = nullptr;
+    HWND cookieEdit = nullptr;
     int edits = 0;
     int combos = 0;
     int visibleEdits = 0;
     int visibleCombos = 0;
-    int visibleMultiEdits = 0;
-    int visibleSingleEdits = 0;
+    int visibleLinkEdits = 0;
+    int visibleCookieEdits = 0;
 };
 
 BOOL CALLBACK EnumChildrenProc (HWND child, LPARAM lp)
@@ -173,14 +208,20 @@ BOOL CALLBACK EnumChildrenProc (HWND child, LPARAM lp)
     if (std::wcscmp (cls, L"Edit") == 0)
     {
         ++info->edits;
+        // The link EDIT is deliberately created multiline (single-line-looking, EM_SETRECTNP centred),
+        // so identify the two EDIT controls by their dialog IDs instead of the multiline style.
+        const int id = GetDlgCtrlID (child);
+        if (id == 101)
+            info->linkEdit = child;
+        else if (id == 104)
+            info->cookieEdit = child;
         if (IsWindowVisible (child))
         {
             ++info->visibleEdits;
-            const LONG_PTR style = GetWindowLongPtrW (child, GWL_STYLE);
-            if (style & ES_MULTILINE)
-                ++info->visibleMultiEdits;
-            else
-                ++info->visibleSingleEdits;
+            if (child == info->linkEdit || id == 101)
+                ++info->visibleLinkEdits;
+            if (child == info->cookieEdit || id == 104)
+                ++info->visibleCookieEdits;
         }
     }
     else if (std::wcscmp (cls, L"ComboBox") == 0)
@@ -319,6 +360,21 @@ int main ()
     check (hwnd != nullptr, "Win32 host window created");
     if (! hwnd)
         return 7;
+    gHostWnd = hwnd;
+    ACCEL hostAccel[4] {};
+    hostAccel[0].fVirt = FCONTROL | FVIRTKEY;
+    hostAccel[0].key = 'A';
+    hostAccel[0].cmd = kHostCtrlACommand;
+    hostAccel[1].fVirt = FVIRTKEY;
+    hostAccel[1].key = VK_BACK;
+    hostAccel[1].cmd = kHostBackCommand;
+    hostAccel[2].fVirt = FVIRTKEY;
+    hostAccel[2].key = VK_DELETE;
+    hostAccel[2].cmd = kHostDeleteCommand;
+    hostAccel[3].fVirt = FVIRTKEY;
+    hostAccel[3].key = VK_RETURN;
+    hostAccel[3].cmd = kHostEnterCommand;
+    gHostAccel = CreateAcceleratorTableW (hostAccel, 4);
     ShowWindow (hwnd, SW_SHOW);
     UpdateWindow (hwnd);
 
@@ -374,7 +430,7 @@ int main ()
     check (children.host != nullptr, "native UI child window present");
     check (children.edits == 2, "two native EDIT controls exist");
     check (children.combos == 2, "two native ComboBox controls exist");
-    check (children.visibleSingleEdits == 1 && children.visibleMultiEdits == 0,
+    check (children.visibleLinkEdits == 1 && children.visibleCookieEdits == 0,
            "link EDIT visible, cookie EDIT hidden while settings closed");
 
     if (children.host)
@@ -382,13 +438,145 @@ int main ()
         SendMessageW (children.host, kMsgOpenSettings, 1, 0);
         PumpFor (500);
         children = CollectChildren (hwnd);
-        check (children.visibleMultiEdits == 1 && children.visibleSingleEdits == 0,
+        check (children.visibleCookieEdits == 1 && children.visibleLinkEdits == 0,
                "settings drawer shows the cookie EDIT control");
         SendMessageW (children.host, kMsgOpenSettings, 0, 0);
         PumpFor (500);
         children = CollectChildren (hwnd);
-        check (children.visibleSingleEdits == 1 && children.visibleMultiEdits == 0,
+        check (children.visibleLinkEdits == 1 && children.visibleCookieEdits == 0,
                "closing settings restores the link EDIT");
+    }
+
+    // URL input: the native EDIT fills the box interior (large click target), and clicks on the
+    // remaining prefix/padding are handled by the box hit test which focuses + places the caret.
+    if (children.host && children.linkEdit)
+    {
+        RECT linkRc {};
+        GetWindowRect (children.linkEdit, &linkRc);
+        const int linkW = static_cast<int> (linkRc.right - linkRc.left);
+        const int linkH = static_cast<int> (linkRc.bottom - linkRc.top);
+        check (linkH >= 28 && linkW >= 400, "URL EDIT fills the box (native hit target >= 28px tall)");
+        std::printf ("[editortest] link EDIT rect: %dx%d px\n", linkW, linkH);
+
+        const LONG_PTR linkStyle = GetWindowLongPtrW (children.linkEdit, GWL_STYLE);
+        check ((linkStyle & ES_MULTILINE) != 0 && (linkStyle & ES_AUTOHSCROLL) != 0 &&
+                   (linkStyle & ES_WANTRETURN) == 0,
+               "URL EDIT uses single-line-looking multiline style (no wrap / no return)");
+        RECT fmtRect {};
+        SendMessageW (children.linkEdit, EM_GETRECT, 0, reinterpret_cast<LPARAM> (&fmtRect));
+        check (fmtRect.left >= 6 && fmtRect.top >= 3,
+               "URL EDIT formatting rect adds left margin + vertical centring");
+        std::printf ("[editortest] link EDIT fmt: left=%ld top=%ld right=%ld bottom=%ld\n", fmtRect.left,
+                     fmtRect.top, fmtRect.right, fmtRect.bottom);
+        SetWindowTextW (children.linkEdit,
+                        L"https://music.163.com/song?id=1333340512&userid=1234567890&from=plugin&extra=abcdefghijklmnopqrstuvwxyz");
+        const long long lineCount =
+            static_cast<long long> (SendMessageW (children.linkEdit, EM_GETLINECOUNT, 0, 0));
+        check (lineCount == 1, "long URL stays on a single line (no wrapping)");
+        SetWindowTextW (children.linkEdit, L"");
+        PumpFor (20);
+
+        SetFocus (children.host);
+        const LPARAM padPoint = MAKELPARAM (30, 80); // URL prefix strip, outside the EDIT
+        SendMessageW (children.host, WM_LBUTTONDOWN, MK_LBUTTON, padPoint);
+        SendMessageW (children.host, WM_LBUTTONUP, 0, padPoint);
+        PumpFor (30);
+        check (GetFocus () == children.linkEdit, "clicking URL box prefix/padding focuses the link EDIT");
+
+        SetWindowTextW (children.linkEdit, L"https://music.163.com/song?id=1333340512");
+        SendMessageW (children.linkEdit, EM_SETSEL, 0, 0);
+        SendMessageW (children.linkEdit, WM_CHAR, 0x01, 0); // translated Ctrl+A fallback
+        DWORD selStart = 0, selEnd = 0;
+        SendMessageW (children.linkEdit, EM_GETSEL, reinterpret_cast<WPARAM> (&selStart),
+                      reinterpret_cast<LPARAM> (&selEnd));
+        check (selStart == 0 && selEnd == 40, "Ctrl+A in the URL EDIT selects the whole link");
+
+        // Regress FL Studio stealing Ctrl+A in its message loop: the host loop runs
+        // TranslateAccelerator on the Ctrl+A chord before dispatching; the plugin's thread
+        // WH_KEYBOARD hook must swallow the chord while the EDIT is focused and select all locally.
+        ForceForeground (gHostWnd);
+        const bool fgOk = GetForegroundWindow () == gHostWnd;
+        check (fgOk, "host window foreground for injected Ctrl+A test");
+        if (fgOk)
+        {
+            SetWindowTextW (children.linkEdit, L"https://music.163.com/song?id=1333340512");
+            SetFocus (children.linkEdit);
+            SendMessageW (children.linkEdit, EM_SETSEL, 0, 0);
+            gAccelHits = 0;
+            PumpFor (60);
+            INPUT inputs[4] {};
+            inputs[0].type = INPUT_KEYBOARD;
+            inputs[0].ki.wVk = VK_CONTROL;
+            inputs[1].type = INPUT_KEYBOARD;
+            inputs[1].ki.wVk = 'A';
+            inputs[2].type = INPUT_KEYBOARD;
+            inputs[2].ki.wVk = 'A';
+            inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+            inputs[3].type = INPUT_KEYBOARD;
+            inputs[3].ki.wVk = VK_CONTROL;
+            inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+            SendInput (4, inputs, sizeof (INPUT));
+            PumpFor (150);
+            DWORD hostStart = 0, hostEnd = 0;
+            SendMessageW (children.linkEdit, EM_GETSEL, reinterpret_cast<WPARAM> (&hostStart),
+                          reinterpret_cast<LPARAM> (&hostEnd));
+            check (hostStart == 0 && hostEnd == 40,
+                   "Ctrl+A selects all while host accelerator table would steal it");
+            check (gAccelHits == 0, "plugin swallows Ctrl+A before host accelerator fires");
+
+            auto sendKey = [&] (WORD vk) {
+                INPUT ev[2] {};
+                ev[0].type = INPUT_KEYBOARD;
+                ev[0].ki.wVk = vk;
+                ev[1].type = INPUT_KEYBOARD;
+                ev[1].ki.wVk = vk;
+                ev[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput (2, ev, sizeof (INPUT));
+            };
+            auto editText = [&] () {
+                return WideToUtf8 ([&] () {
+                    const int n = GetWindowTextLengthW (children.linkEdit);
+                    std::wstring t (static_cast<size_t> (n) + 1, L'\0');
+                    const int got = GetWindowTextW (children.linkEdit, t.data (), n + 1);
+                    t.resize (static_cast<size_t> (got));
+                    return t;
+                } ());
+            };
+
+            // Backspace / Delete / Enter would also be stolen by the host accelerator table; the
+            // thread WH_KEYBOARD hook replays them on the focused EDIT locally.
+            SetWindowTextW (children.linkEdit, L"abcd");
+            SetFocus (children.linkEdit);
+            SendMessageW (children.linkEdit, EM_SETSEL, 4, 4);
+            gAccelHits = 0;
+            PumpFor (40);
+            sendKey (VK_BACK);
+            PumpFor (120);
+            check (editText () == "abc", "Backspace deletes text while host accelerator table would steal it");
+            check (gAccelHits == 0, "plugin swallows Backspace before host accelerator fires");
+
+            SendMessageW (children.linkEdit, EM_SETSEL, 0, 0);
+            gAccelHits = 0;
+            PumpFor (40);
+            sendKey (VK_DELETE);
+            PumpFor (120);
+            check (editText () == "bc", "Delete removes the character at the caret");
+            check (gAccelHits == 0, "plugin swallows Delete before host accelerator fires");
+
+            SetWindowTextW (children.linkEdit, L"not-a-link");
+            SetFocus (children.linkEdit);
+            gAccelHits = 0;
+            PumpFor (40);
+            sendKey (VK_RETURN);
+            const bool resolved = PumpUntil (
+                [&] () { return readLog ().find ("event=fetchResult ok=0") != std::string::npos; }, 5000);
+            check (resolved, "Enter in the URL EDIT triggers resolve");
+            check (gAccelHits == 0, "plugin swallows Enter before host accelerator fires");
+            SendMessageW (children.linkEdit, WM_KEYDOWN, VK_ESCAPE, 0); // hide the resolve banner again
+            PumpFor (40);
+        }
+        SetWindowTextW (children.linkEdit, L"");
+        PumpFor (20);
     }
 
     std::error_code snapEc;
@@ -400,6 +588,99 @@ int main ()
     check (snapSize > 1000, "native UI snapshot PNG is non-trivial");
     std::printf ("[editortest] snapshot: %s (%llu bytes)\n", WideToUtf8 (snapshotPath.wstring ()).c_str (),
                  static_cast<unsigned long long> (snapSize));
+
+    if (children.host && snapSize > 1000)
+    {
+        const std::string idlePng = ReadFileBytes (snapshotPath);
+        SendMessageW (children.host, kMsgPreviewTrack, 1, 0);
+        PumpFor (40);
+        SendMessageW (children.host, kMsgSnapshot, 0, 0);
+        const std::string activePng1 = ReadFileBytes (snapshotPath);
+        PumpFor (260);
+        SendMessageW (children.host, kMsgSnapshot, 0, 0);
+        const std::string activePng2 = ReadFileBytes (snapshotPath);
+        const std::filesystem::path activePath = repoRoot / L"build" / L"native-ui-active.png";
+        WriteTextFile (activePath, activePng2);
+        WriteTextFile (snapshotPath, idlePng);
+        SendMessageW (children.host, kMsgPreviewTrack, 0, 0);
+        PumpFor (40);
+        check (activePng1.size () > 1000 && activePng2.size () > 1000,
+               "active drop-zone snapshots rendered to PNG");
+        check (activePng1 != activePng2,
+               "active drop-zone diagonal stripes scroll across frames");
+        std::printf ("[editortest] active snapshot: %s (%zu bytes)\n", WideToUtf8 (activePath.wstring ()).c_str (),
+                     activePng2.size ());
+    }
+
+    // Drop zone single click copies the cached audio file to the clipboard (CF_HDROP) instead of
+    // starting an OLE drag; a press-and-move past SM_CXDRAG/SM_CYDRAG still enters drag mode.
+    if (children.host)
+    {
+        const std::filesystem::path previewDir = repoRoot / L".runtime" / L"cache" / L"186016";
+        const std::filesystem::path previewFile = previewDir / L"周杰伦 - 晴天.flac";
+        const bool previewExisted = std::filesystem::exists (previewFile, ec);
+        if (! previewExisted)
+            WriteTextFile (previewFile, "netmusic editortest dummy preview flac");
+        SendMessageW (children.host, kMsgPreviewTrack, 1, 0);
+        PumpFor (60);
+        const LPARAM dropPoint = MAKELPARAM (392, 393); // 784x561 layout: center of the drop zone
+        SendMessageW (children.host, WM_LBUTTONDOWN, MK_LBUTTON, dropPoint);
+        SendMessageW (children.host, WM_LBUTTONUP, 0, dropPoint);
+        PumpFor (60);
+        const std::string clickLog = readLog ();
+        const std::string copyLine = LastLineFor (clickLog, "event=copy-file");
+        check (copyLine.find ("ok=1") != std::string::npos,
+               "single click on drop zone copies the audio file to clipboard");
+        check (clickLog.find ("event=drag-start") == std::string::npos,
+               "single click does not start an OLE drag");
+        bool clipboardOk = false;
+        std::wstring clipPath;
+        if (IsClipboardFormatAvailable (CF_HDROP) && OpenClipboard (nullptr))
+        {
+            if (HDROP drop = static_cast<HDROP> (GetClipboardData (CF_HDROP)))
+            {
+                wchar_t buf[MAX_PATH * 4] {};
+                if (DragQueryFileW (drop, 0, buf, static_cast<UINT> (std::size (buf))) > 0)
+                    clipPath = buf;
+                clipboardOk = DragQueryFileW (drop, 0xFFFFFFFF, nullptr, 0) == 1;
+            }
+            CloseClipboard ();
+        }
+        const std::wstring expectedPath = std::filesystem::weakly_canonical (previewFile, ec).wstring ();
+        check (clipboardOk && _wcsicmp (clipPath.c_str (), expectedPath.c_str ()) == 0,
+               "clipboard CF_HDROP exposes the cached audio absolute path");
+        std::printf ("[editortest] clipboard CF_HDROP: %s\n", WideToUtf8 (clipPath).c_str ());
+        SendMessageW (children.host, kMsgPreviewTrack, 0, 0);
+        PumpFor (40);
+        if (! previewExisted)
+        {
+            std::filesystem::remove (previewFile, ec);
+            std::filesystem::remove (previewDir, ec);
+        }
+    }
+
+    // UI zoom stepper: +10% rescales layout and native controls; restored without persisting.
+    if (children.host && children.linkEdit)
+    {
+        SendMessageW (children.host, kMsgZoom, 1, 0);
+        PumpFor (80);
+        const std::string zoomLine = LastLineFor (readLog (), "event=zoom value=110");
+        check (! zoomLine.empty (), "zoom +10% logs event=zoom value=110");
+        RECT linkRc {};
+        GetWindowRect (children.linkEdit, &linkRc);
+        const int zoomedH = static_cast<int> (linkRc.bottom - linkRc.top);
+        check (zoomedH >= 32, "zoom 110% scales native controls (URL EDIT taller)");
+        check (zoomLine.find ("layout=713x510") != std::string::npos, "zoom 110% rescales layout (713x510 DIP)");
+        std::printf ("[editortest] zoom 110%%: %s\n", zoomLine.c_str ());
+        SendMessageW (children.host, kMsgZoom, -1, 0);
+        PumpFor (80);
+        const std::string backLine = LastLineFor (readLog (), "event=zoom value=100");
+        check (backLine.find ("layout=784x561") != std::string::npos,
+               "zoom restored to 100% (layout back to 784x561 DIP)");
+        const std::string cfgBytes = ReadFileBytes (repoRoot / L".runtime" / L"config.json");
+        check (cfgBytes.find ("\"zoom\": 110") == std::string::npos,
+               "zoom test hook does not persist into config.json");
+    }
 
     // OLE drag data object: CF_HDROP must expose the cached audio absolute path.
     const std::filesystem::path cacheRoot = repoRoot / L".runtime" / L"cache";

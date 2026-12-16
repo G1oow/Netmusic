@@ -150,6 +150,12 @@ Config Config::Load ()
     }
     if (const auto* v = root.find ("font"))
         cfg.font = Text::Trim (Text::ToWide (v->str ()));
+    if (const auto* v = root.find ("zoom"))
+    {
+        const int z = static_cast<int> (v->integer (100));
+        if (z >= kZoomMin && z <= kZoomMax)
+            cfg.zoom = z;
+    }
     return cfg;
 }
 
@@ -158,7 +164,8 @@ bool Config::Save (std::wstring* error) const
     std::string body = "{\n";
     body += "  \"cookie\": " + Json::Quote (Text::ToUtf8 (cookie)) + ",\n";
     body += "  \"quality\": " + Json::Quote (Text::ToUtf8 (quality)) + ",\n";
-    body += "  \"font\": " + Json::Quote (Text::ToUtf8 (font)) + "\n";
+    body += "  \"font\": " + Json::Quote (Text::ToUtf8 (font)) + ",\n";
+    body += "  \"zoom\": " + std::to_string (zoom) + "\n";
     body += "}\n";
     if (! WriteAllAtomic (Runtime::ConfigPath (), body))
     {

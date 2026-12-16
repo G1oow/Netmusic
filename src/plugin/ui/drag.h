@@ -17,4 +17,8 @@ IDataObject* CreateDataObject (const std::vector<std::wstring>& paths);
 // UI thread; blocks in the OLE drag loop until the user drops or cancels.
 HRESULT DoDragFiles (const std::vector<std::wstring>& paths, DWORD* effect = nullptr);
 
+// Copies the given absolute file paths to the clipboard as CF_HDROP (plus
+// Preferred DropEffect = COPY), so the host/Explorer can paste them like copied files.
+bool CopyFilesToClipboard (const std::vector<std::wstring>& paths, HWND owner = nullptr);
+
 } // namespace Netmusic::Drag
