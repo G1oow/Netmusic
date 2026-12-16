@@ -2619,9 +2619,11 @@ void NativeUi::Impl::OnWorker (WorkerMsg* msg)
 
 std::wstring NativeUi::Impl::BpmText () const
 {
-    if (beatState != BeatState::Done || beatBpmInt <= 0)
+    if (beatState != BeatState::Done || beatBpm <= 0.0)
         return {};
-    return std::to_wstring (beatBpmInt);
+    wchar_t buf[32];
+    std::swprintf (buf, 32, L"%.1f", beatBpm);
+    return buf;
 }
 
 void NativeUi::Impl::LogBeatPage ()
@@ -4478,8 +4480,9 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
                            rBeatTrack.bottom + 6.f},
               Pal::Border);
 
-    const bool done = beatState == BeatState::Done && beatBpmInt > 0;
-    const std::wstring bpmText = done ? std::to_wstring (beatBpmInt) : std::wstring (L"--");
+    const std::wstring bpmValue = BpmText ();
+    const bool done = ! bpmValue.empty ();
+    const std::wstring bpmText = done ? bpmValue : std::wstring (L"--");
     DrawUiText (rt, bpmText, rBeatBpm, gfx.Format (46.f, 800, 8 | 32), done ? Pal::TextPrimary : Pal::TextTertiary);
     DrawUiText (rt, L"BPM", rBeatBpmUnit, gfx.Format (11.f, 700, 8 | 32), Pal::TextTertiary);
     DrawUiText (rt, L"KEY // 调性", rBeatKeyLabel, gfx.Format (9.5f, 700, 8 | 32), Pal::TextTertiary);

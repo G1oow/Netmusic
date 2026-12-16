@@ -176,11 +176,11 @@
 
 - 进入方式：顶栏页签切换（`SwitchPage(1)`，日志 `event=page value=1`）。节拍页**不显示**搜索行、状态条、曲目卡与拖拽区；URL 原生 `EDIT` 隐藏（`UpdateChildren` 仅在 `page == 0` 显示链接框），`焦点` 回到宿主窗口。横幅（Banner）与页脚在节拍页照常显示。
 - 面板 `rBeatPanel`：`{pad, contentTop, W-pad, contentBottom}`，最小高 `232`；`Surface` 底 + `Border` 1px 边框 + 左侧 2px 朱红竖条 + 7px 角标。
-- 面板内自上而下：`02 // BEAT & KEY`（左）/ `LOCAL ANALYSIS`（右）→ 曲目标题行（`标题 — 歌手`，单行省略）→ 1px 分隔线 → 大号等宽 BPM 数值（`46px / 800`，无结果时 `--`）+ `BPM` 单位标注 → 右侧 `KEY // 调性` 标签与调性值（`20px / 700`，如 `C 大调`、`F# 小调`）→ 状态行（未解析 / 本地分析中… / 分析完成 · 本地 DSP 估计，半速/倍速可能有两种解读，请与曲目核对 / 分析失败：<原因>，颜色分别 `TextTertiary` / `TextSecondary` / `Success` / `Danger`）→ 提示行（`按钮把取整 BPM 写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。`）。
+- 面板内自上而下：`02 // BEAT & KEY`（左）/ `LOCAL ANALYSIS`（右）→ 曲目标题行（`标题 — 歌手`，单行省略）→ 1px 分隔线 → 大号等宽 BPM 数值（`46px / 800`，1 位小数如 `120.1`，无结果时 `--`）+ `BPM` 单位标注 → 右侧 `KEY // 调性` 标签与调性值（`20px / 700`，如 `C 大调`、`F# 小调`）→ 状态行（未解析 / 本地分析中… / 分析完成 · 本地 DSP 估计，半速/倍速可能有两种解读，请与曲目核对 / 分析失败：<原因>，颜色分别 `TextTertiary` / `TextSecondary` / `Success` / `Danger`）→ 提示行（`按钮把 BPM（1 位小数）写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。`）。
 - 按钮行贴面板底部（距底 20）：主按钮 `复制 BPM`（`Accent` 底 + `OnAccent` 字，宽 ≥132，无结果时禁用态沿用解析按钮的暗朱红 `#2D1B1A`/`#8F6865`/`#4A2826`；点击后 1.2s 内文案变为 `已复制 BPM`）+ 次级按钮 `重新分析`（宽 ≥96，分析中显示 `分析中…` 且不可点）。
 - 调性名称：12 个音名（`C, C#, D, D#, E, F, F#, G, G#, A, A#, B`）+ ` 大调` / ` 小调`。
 - 数据来源：本地 DSP 分析缓存音频（见 ADR 0007）。分析在后台线程运行，成功/失败写入日志 `event=analysis ok=1 bpm=<原始两位小数> bpmInt=<取整> tonic=<0-11> minor=<0|1> cached=<0|1> key=<名称>` / `event=analysis ok=0 error=<原因>`；分析结果旁挂缓存文件 `<音频文件名>.analysis.txt`（与音频同目录，`ClearCache` 一并清除），尺寸变化时自动失效重算。
-- BPM 取整后展示与复制（`bpmInt`），估计值折叠进 `85–185` BPM 区间以消除半速/倍速歧义；调性由 4096 点 FFT 峰值 chroma + Krumhansl-Kessler 调性轮廓相关度选出。
+- BPM 保留 1 位小数展示与复制（`%.1f`，如 `120.1`；缓存与日志另存两位小数原始值 `bpm` 与取整值 `bpmInt`），估计值折叠进 `85–185` BPM 区间以消除半速/倍速歧义；调性由 4096 点 FFT 峰值 chroma + Krumhansl-Kessler 调性轮廓相关度选出。
 
 ---
 
@@ -280,7 +280,7 @@
 ### 7.5 节拍页交互
 
 - 页签点击：`WTabParse` / `WTabBeat` 在 `WM_LBUTTONUP` 时调用 `SwitchPage()`；切页清空 `hover` / `active`，重算布局并同步子窗口可见性。切到节拍页且已有曲目、尚未分析时自动开始分析。
-- `复制 BPM`（`WBeatCopy`）：仅当 `beatState == Done` 时可命中；`CopyBpmAction()` 把 `bpmInt`（纯数字，如 `120`）以 `CF_UNICODETEXT` 写入剪贴板，页脚提示 `已复制 BPM <n> · 在 FL Studio 速度显示处双击后 Ctrl+V 粘贴`，日志 `event=copy-bpm ok=1 value=<n>`；无结果时横幅提示 `尚无 BPM 结果 · 请先在「解析」页解析曲目`（分析中提示 `BPM 分析中，请稍候`），日志 `event=copy-bpm ok=0 reason=none`；剪贴板失败时错误横幅 + `event=copy-bpm ok=0 reason=clipboard`。
+- `复制 BPM`（`WBeatCopy`）：仅当 `beatState == Done` 时可命中；`CopyBpmAction()` 把 1 位小数的 BPM 文本（如 `120.1`）以 `CF_UNICODETEXT` 写入剪贴板，页脚提示 `已复制 BPM <n> · 在 FL Studio 速度显示处双击后 Ctrl+V 粘贴`，日志 `event=copy-bpm ok=1 value=<n>`；无结果时横幅提示 `尚无 BPM 结果 · 请先在「解析」页解析曲目`（分析中提示 `BPM 分析中，请稍候`），日志 `event=copy-bpm ok=0 reason=none`；剪贴板失败时错误横幅 + `event=copy-bpm ok=0 reason=clipboard`。
 - `重新分析`（`WBeatRetry`）：`StartAnalysis(true)` 跳过旁挂缓存强制重算，日志 `event=analysis-start force=1`。
 - 解析成功（`OnFetchResult` 成功分支）后自动触发一次分析（`event=analysis-start`）；切换曲目/重新解析时递增 `beatToken`，旧线程结果按 token 丢弃，取消标志在解码循环内检查。
 - 不做宿主窗口自动化：VST3 没有写宿主 tempo 的接口，插件只把 BPM 放入剪贴板，由用户在 FL Studio 速度显示处双击粘贴。
@@ -298,7 +298,7 @@
   - 验证原生 `EDIT`/`ComboBox` 数量与抽屉开关可见性、`CF_HDROP` 数据对象（`Drag::CreateDataObject` 与单击复制后的剪贴板 `CF_HDROP`）；
   - URL 框：原生 `EDIT` 高度 ≥ 28 px 且 `ES_MULTILINE | ES_AUTOHSCROLL`、无 `ES_WANTRETURN`；`EM_GETRECT().left ≥ 6`、`top ≥ 3`（垂直居中 + 左右边距）；长链接 `EM_GETLINECOUNT == 1`（不换行）；点击前缀/边距（宿主 `WLinkBox` 命中）后 `GetFocus() == editLink`；`WM_CHAR 0x01` 触发全选；宿主窗口挂 `Ctrl+A`/`Backspace`/`Delete`/`Enter` 加速键时用 `SendInput` 注入，断言全选与退格/删除生效、Enter 触发 `event=fetchResult`，且加速键回调命中 0 次（验证线程 `WH_KEYBOARD` 钩子先于宿主抢占）；
   - 单击拖拽区中心：日志出现 `event=copy-file ok=1`，不出现 `event=drag-start`，剪贴板 `CF_HDROP` 暴露缓存路径；
-  - 节拍页（`build/editortest.exe`）：`kMsgBeatTest`（`WM_APP+0x67`，`wp=1` + `lp=音频绝对路径`）设置曲目、切页并启动分析；断言 `event=page value=1`、`event=beat-page copy=<x>,<y>,<w>,<h>`、`event=analysis ok=1 bpmInt=120 tonic=0 minor=0 key=C 大调`（合成 120 BPM C 大调 WAV，见 `tools/testwav/testwav.h`）；节拍页 URL `EDIT` 隐藏（`visibleLinkEdits == 0`）；写出 `build/native-ui-beat.png`；按日志像素矩形点击复制按钮后断言 `event=copy-bpm ok=1 value=120` 且剪贴板 `CF_UNICODETEXT == "120"`；`kMsgPage 0` 切回解析页后 URL `EDIT` 恢复可见；
+  - 节拍页（`build/editortest.exe`）：`kMsgBeatTest`（`WM_APP+0x67`，`wp=1` + `lp=音频绝对路径`）设置曲目、切页并启动分析；断言 `event=page value=1`、`event=beat-page copy=<x>,<y>,<w>,<h>`、`event=analysis ok=1 bpmInt=120 tonic=0 minor=0 key=C 大调`（合成 120 BPM C 大调 WAV，见 `tools/testwav/testwav.h`）；节拍页 URL `EDIT` 隐藏（`visibleLinkEdits == 0`）；写出 `build/native-ui-beat.png`；按日志像素矩形点击复制按钮后断言 `event=copy-bpm ok=1 value=120.1` 且剪贴板 `CF_UNICODETEXT == "120.1"`（BPM 保留 1 位小数）；`kMsgPage 0` 切回解析页后 URL `EDIT` 恢复可见；
   - `kMsgZoom`（±1 步 = ±10%，不写 config）：`event=zoom value=110 layout=713x510 px=784x561`，EDIT 高度随缩放变化；`-1` 步恢复 `layout=784x561`。
 
 ---
