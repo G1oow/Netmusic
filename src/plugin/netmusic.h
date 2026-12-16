@@ -6,7 +6,7 @@
 namespace Netmusic {
 
 // Audio pass-through effect: the plugin never alters audio, it only hosts the
-// WebView2 UI that resolves Netease share links and exposes a drag source.
+// native UI that resolves Netease share links and exposes a drag source.
 class Plugin final : public Steinberg::Vst::SingleComponentEffect
 {
 public:

@@ -5,7 +5,6 @@
 //   - LLVM 23.1.7 win64 (clang-cl/lld-link): NJU GitHub-release mirror (fast in CN; ~18 MB/s)
 //   - xwin 0.10.0 (MSVC CRT + Windows SDK, /winsysroot layout): GitHub releases; packages via Microsoft CDN
 //   - VST3 SDK (public.sdk + pluginterfaces + base): steinbergmedia repos via gh-proxy.org
-//   - WebView2 SDK 1.0.4402.50: nuget flat container
 // Usage: node scripts/bootstrap-toolchain.mjs
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -23,8 +22,6 @@ const LLVM_URL = 'https://mirrors.nju.edu.cn/github-release/llvm/llvm-project/LL
 const XWIN_URL = 'https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-pc-windows-msvc.tar.gz';
 const GH_PROXY = 'https://gh-proxy.org/';
 const VST3_REPOS = { vst3_public_sdk: 'vst3sdk/public.sdk', vst3_base: 'vst3sdk/base', vst3_pluginterfaces: 'vst3sdk/pluginterfaces' };
-const WV2_VERSION = '1.0.4402.50';
-const WV2_URL = `https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/${WV2_VERSION}/microsoft.web.webview2.${WV2_VERSION}.nupkg`;
 
 function run(exe, args) {
   const r = spawnSync(exe, args, { cwd: repo, stdio: 'inherit' });
@@ -88,18 +85,5 @@ if (!fs.existsSync(path.join(sdkRoot, 'public.sdk', 'source'))) {
     fs.renameSync(inner, dest);
   }
 } else console.log('[toolchain] VST3 SDK already present');
-
-// 4) WebView2 SDK -------------------------------------------------------------
-if (!fs.existsSync(path.join(tc, 'webview2', 'build', 'native', 'include', 'WebView2.h'))) {
-  console.log('[toolchain] WebView2 SDK');
-  const nupkg = path.join(cache, 'webview2.nupkg');
-  download(WV2_URL, nupkg);
-  const dest = path.join(tc, 'webview2');
-  fs.rmSync(dest, { recursive: true, force: true });
-  fs.mkdirSync(dest, { recursive: true });
-  fs.copyFileSync(nupkg, path.join(dest, 'package.zip'));
-  extract(path.join(dest, 'package.zip'), dest);
-  fs.rmSync(path.join(dest, 'package.zip'));
-} else console.log('[toolchain] WebView2 SDK already present');
 
 console.log('[toolchain] done — run: node scripts/build.mjs');

@@ -20,7 +20,6 @@ const vcRoot = path.join(xwin, 'VC', 'Tools', 'MSVC');
 const winSdkIncludeRoot = path.join(xwin, 'Windows Kits', '10', 'Include');
 const winSdkLibRoot = path.join(xwin, 'Windows Kits', '10', 'Lib');
 const vst3Sdk = path.join(tc, 'vst3sdk');
-const webview2 = path.join(tc, 'webview2');
 
 for (const [label, p] of [
   ['clang-cl', clangCl],
@@ -28,7 +27,6 @@ for (const [label, p] of [
   ['xwin', vcRoot],
   ['xwin Windows SDK', winSdkIncludeRoot],
   ['vst3sdk', vst3Sdk],
-  ['webview2', webview2],
 ]) {
   if (!fs.existsSync(p)) {
     console.error(`[build] missing ${label} at ${p}\n        run: node scripts/bootstrap-toolchain.mjs`);
@@ -60,7 +58,6 @@ const projectIncludeFlags = [
   `/I${path.join(repo, 'src', 'plugin')}`,
   `/I${path.join(repo, 'src', 'plugin', 'ui')}`,
   `/I${path.join(repo, 'src', 'plugin', 'net')}`,
-  `/I${path.join(webview2, 'build', 'native', 'include')}`,
 ];
 const compileFlags = [
   '/nologo', '/c', '/std:c++20', '/EHsc', '/MT', '/O2', '/utf-8',
@@ -71,6 +68,7 @@ const compileFlags = [
 const systemLibs = [
   'kernel32.lib', 'user32.lib', 'gdi32.lib', 'ole32.lib', 'oleaut32.lib', 'advapi32.lib',
   'shell32.lib', 'shlwapi.lib', 'winhttp.lib', 'crypt32.lib', 'bcrypt.lib', 'version.lib',
+  'd2d1.lib', 'dwrite.lib', 'windowscodecs.lib',
 ];
 
 //--- sources ---------------------------------------------------------------
@@ -106,7 +104,7 @@ const netSources = ['json', 'text', 'weapi', 'http', 'runtime', 'netease', 'fetc
   path.join(repo, 'src', 'plugin', 'net', `${n}.cpp`),
 );
 
-const uiSources = ['fonts', 'drag', 'webview', 'editor'].map((n) =>
+const uiSources = ['fonts', 'drag', 'nativeui', 'editor'].map((n) =>
   path.join(repo, 'src', 'plugin', 'ui', `${n}.cpp`),
 );
 
@@ -142,6 +140,18 @@ function run(exe, args, { quiet = false } = {}) {
   });
 }
 
+function newestHeaderMtime (dir) {
+  let newest = 0;
+  if (! fs.existsSync (dir)) return newest;
+  for (const entry of fs.readdirSync (dir, { withFileTypes: true })) {
+    const p = path.join (dir, entry.name);
+    if (entry.isDirectory ()) newest = Math.max (newest, newestHeaderMtime (p));
+    else if (/\.(h|hpp)$/i.test (entry.name)) newest = Math.max (newest, fs.statSync (p).mtimeMs);
+  }
+  return newest;
+}
+const headersMtime = newestHeaderMtime (path.join (repo, 'src', 'plugin'));
+
 function objPathFor(src) {
   const name = rel(src).replace(/[\\/.:]/g, '_') + '.obj';
   return path.join(buildDir, name);
@@ -149,7 +159,7 @@ function objPathFor(src) {
 
 async function compileSource(src, force) {
   const obj = objPathFor(src);
-  if (!force && fs.existsSync(obj) && fs.statSync(obj).mtimeMs >= fs.statSync(src).mtimeMs) {
+  if (! force && fs.existsSync (obj) && fs.statSync (obj).mtimeMs >= fs.statSync (src).mtimeMs && fs.statSync (obj).mtimeMs >= headersMtime) {
     return obj;
   }
   const args = [...compileFlags, ...sysIncludeFlags, ...projectIncludeFlags, `/Fo${obj}`, src];
@@ -193,27 +203,13 @@ const objs = await pool(sources, async (src) => {
 process.stdout.write('\n');
 
 const linkArgs = [
-  '/nologo', '/DLL', '/MACHINE:X64', '/OPT:REF', '/OPT:ICF',
+  '/nologo', '/DLL', '/MACHINE:X64', '/OPT:REF', '/OPT:ICF', '/NOIMPLIB',
   `/OUT:${pluginOut}`,
   `/LIBPATH:${msvcLib}`, `/LIBPATH:${ucrtLib}`, `/LIBPATH:${umLib}`,
   ...objs, ...systemLibs,
 ];
 await run(lldLink, linkArgs, { quiet: true });
 
-// WebView2Loader.dll must ship next to the plugin binary (used by the editor later).
-const wv2Loader = path.join(webview2, 'build', 'native', 'x64', 'WebView2Loader.dll');
-if (fs.existsSync(wv2Loader)) fs.copyFileSync(wv2Loader, path.join(binDir, 'WebView2Loader.dll'));
-
-// UI assets ship inside the bundle: src/ui -> Contents/Resources/ui.
-const uiSrcDir = path.join(repo, 'src', 'ui');
-const uiOutDir = path.join(bundleDir, 'Contents', 'Resources', 'ui');
-if (fs.existsSync(uiSrcDir)) {
-  fs.rmSync(uiOutDir, { recursive: true, force: true });
-  fs.mkdirSync(uiOutDir, { recursive: true });
-  const uiFiles = fs.readdirSync(uiSrcDir).filter((name) => fs.statSync(path.join(uiSrcDir, name)).isFile());
-  for (const name of uiFiles) fs.copyFileSync(path.join(uiSrcDir, name), path.join(uiOutDir, name));
-  console.log(`[build] ok  ${rel(uiOutDir)}  (${uiFiles.length} files)`);
-}
 
 //--- probe (smoke-test host) ------------------------------------------------
 const probeSrc = path.join(repo, 'tools', 'probe', 'probe.cpp');
@@ -252,7 +248,7 @@ await run(
 );
 console.log(`[build] ok  ${rel(nettestOut)}`);
 
-//--- editortest (Win32 host for the editor view + WebView2 bridge) ---------
+//--- editortest (Win32 host for the native editor view) ---------------------
 const editortestSrc = path.join(repo, 'tools', 'editortest', 'editortest.cpp');
 const editortestOut = path.join(repo, 'build', 'editortest.exe');
 const editortestObjs = await Promise.all(

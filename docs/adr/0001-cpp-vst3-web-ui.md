@@ -1,6 +1,6 @@
 # 插件本体用 C++ 原生 VST3，界面用 Web 技术（WebView2）承载
 
-<!-- status: accepted -->
+<!-- status: superseded by 0006 (UI 层改用原生 Direct2D/DirectWrite 自绘；C++ VST3 技术栈决策仍有效) -->
 
 我们需要一个能被 FL Studio 加载的 VST3 插件，负责解析网易云分享链接、下载音频、展示曲目信息并支持把音频拖入宿主轨道。插件本体是原生 x64 DLL（VST3 的 C++ COM 风格 ABI），这决定了它必须用能产出 MSVC 兼容 ABI 的语言实现；因此选择 **C++ 实现 VST3 外壳与网络/缓存/加解密后端，界面用 TypeScript/CSS/HTML 渲染在嵌入式 WebView2 中**。Web 界面可以直接沿用既定的 AMOLED `:root` 设计 token，并能在浏览器里预览；后端与界面之间通过窄接口的宿主桥通信。
 

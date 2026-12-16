@@ -1,5 +1,4 @@
-// IPlugView implementation: hosts the WebView2 UI inside a child HWND and bridges the
-// JSON protocol between the page and the plugin backend.
+// IPlugView implementation: hosts the native Direct2D/DirectWrite UI in a child HWND.
 #pragma once
 
 #ifndef NOMINMAX
@@ -9,18 +8,12 @@
 
 #include "public.sdk/source/common/pluginview.h"
 
-#include <atomic>
-#include <cstdint>
 #include <memory>
 #include <string>
-#include <thread>
-#include <vector>
 
 namespace Netmusic {
 
-class WebViewHost;
-struct Config;
-namespace Json { struct Value; }
+class NativeUi;
 
 class EditorView final : public Steinberg::CPluginView
 {
@@ -45,35 +38,13 @@ public:
     Steinberg::tresult PLUGIN_API setFrame (Steinberg::IPlugFrame* frame) SMTG_OVERRIDE;
 
 private:
-    static LRESULT CALLBACK ChildWndProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-
-    void HandleMessage (const std::wstring& json);
-    void OnWorkerEvent (const std::wstring& json);
-    void PostJson (const std::wstring& json);
-    void PostJsonUtf8 (const std::string& utf8);
-    void SendSettings ();
-    void HandleResolve (const Json::Value& msg, int64_t id);
-    void HandleBeginDrag (const std::wstring& path, int64_t id);
-    void RunFetch (std::wstring text, Config config, int64_t id);
-    void PostWorkerEvent (const std::wstring& json);
-    void DrainWorkerMessages ();
-    const std::vector<std::wstring>& FontList ();
-    std::wstring UiFolder () const;
     void Log (const std::wstring& line);
 
-    std::shared_ptr<WebViewHost> webview_;
-    HWND childWnd_ = nullptr;
+    std::unique_ptr<NativeUi> ui_;
     std::wstring logPath_;
-    std::vector<std::wstring> fonts_;
-    bool fontsLoaded_ = false;
-    bool readyReceived_ = false;
-    bool settingsSent_ = false;
-    bool settingsAckReceived_ = false;
-    std::thread worker_;
-    std::atomic<bool> cancel_ {false};
-    std::atomic<bool> workerDone_ {true};
-    bool fetchRunning_ = false;
-    int64_t fetchRequestId_ = -1;
+    bool comInitialized_ = false;
+    int lastWidth_ = -1;
+    int lastHeight_ = -1;
 };
 
 } // namespace Netmusic

@@ -1,6 +1,7 @@
 // Editor host test: loads the plugin bundle, creates the editor view, attaches it to a
-// real HWND, verifies the WebView2 ready -> settings -> settingsAck round-trip through
-// the bridge log, enumerates installed fonts and checks the CF_HDROP drag data object.
+// real HWND, verifies the native UI renders and lays out (logs + snapshot), checks the
+// native EDIT / ComboBox controls, enumerates installed fonts and tests the CF_HDROP
+// drag data object.
 #include "pluginterfaces/base/fplatform.h"
 #include "pluginterfaces/base/funknown.h"
 #include "pluginterfaces/base/ipluginbase.h"
@@ -23,6 +24,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -37,6 +39,7 @@ using namespace Steinberg::Vst;
 namespace {
 
 int gFailures = 0;
+constexpr UINT kMsgOpenSettings = WM_APP + 0x60;
 
 void check (bool ok, const char* what)
 {
@@ -112,41 +115,6 @@ LRESULT CALLBACK HostWndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW (hwnd, msg, wp, lp);
 }
 
-std::string FixtureHtml ()
-{
-    return R"HTML(<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>Netmusic editortest fixture</title></head>
-<body style="margin:0;background:#000;color:#F4F2FF;font:14px system-ui">
-<div id="root">fixture</div>
-<script>
-(function () {
-  var wv = window.chrome && window.chrome.webview;
-  if (!wv) { document.getElementById('root').textContent = 'no webview bridge'; return; }
-  wv.addEventListener('message', function (ev) {
-    var m = ev.data;
-    if (!m || typeof m !== 'object') return;
-    if (m.type === 'settings') {
-      var p = m.payload || {};
-      wv.postMessage({
-        type: 'settingsAck',
-        ok: true,
-        payload: {
-          quality: p.quality || '',
-          font: p.font || '',
-          fontCount: (p.fonts || []).length,
-          version: p.version || ''
-        }
-      });
-    }
-  });
-  wv.postMessage({ type: 'ready' });
-  wv.postMessage({ type: 'layout', payload: { width: window.innerWidth, height: window.innerHeight } });
-})();
-</script>
-</body></html>
-)HTML";
-}
-
 std::string LastLineFor (const std::string& log, const std::string& key)
 {
     std::string found;
@@ -184,6 +152,53 @@ long long NumberFieldOf (const std::string& line, const std::string& key)
     return std::atoll (value.c_str ());
 }
 
+struct ChildInfo
+{
+    HWND host = nullptr;
+    int edits = 0;
+    int combos = 0;
+    int visibleEdits = 0;
+    int visibleCombos = 0;
+    int visibleMultiEdits = 0;
+    int visibleSingleEdits = 0;
+};
+
+BOOL CALLBACK EnumChildrenProc (HWND child, LPARAM lp)
+{
+    auto* info = reinterpret_cast<ChildInfo*> (lp);
+    wchar_t cls[128] {};
+    GetClassNameW (child, cls, 128);
+    if (std::wcscmp (cls, L"NetmusicNativeHost") == 0)
+        info->host = child;
+    if (std::wcscmp (cls, L"Edit") == 0)
+    {
+        ++info->edits;
+        if (IsWindowVisible (child))
+        {
+            ++info->visibleEdits;
+            const LONG_PTR style = GetWindowLongPtrW (child, GWL_STYLE);
+            if (style & ES_MULTILINE)
+                ++info->visibleMultiEdits;
+            else
+                ++info->visibleSingleEdits;
+        }
+    }
+    else if (std::wcscmp (cls, L"ComboBox") == 0)
+    {
+        ++info->combos;
+        if (IsWindowVisible (child))
+            ++info->visibleCombos;
+    }
+    return TRUE;
+}
+
+ChildInfo CollectChildren (HWND root)
+{
+    ChildInfo info;
+    EnumChildWindows (root, EnumChildrenProc, reinterpret_cast<LPARAM> (&info));
+    return info;
+}
+
 } // namespace
 
 int main ()
@@ -204,30 +219,14 @@ int main ()
     pluginPath = std::filesystem::absolute (pluginPath);
     std::printf ("[editortest] plugin: %s\n", WideToUtf8 (pluginPath.wstring ()).c_str ());
 
-    // UI: use the bundled page when present, otherwise a tiny fixture implementing the handshake.
-    const std::filesystem::path bundleUi =
-        pluginPath.parent_path ().parent_path () / L"Resources" / L"ui" / L"index.html";
-    bool fixtureMode = false;
-    std::error_code ec;
-    if (std::filesystem::exists (bundleUi, ec))
-    {
-        SetEnvironmentVariableW (L"NETMUSIC_UI_DIR", nullptr);
-        std::printf ("[editortest] ui: bundled %s\n", WideToUtf8 (bundleUi.wstring ()).c_str ());
-    }
-    else
-    {
-        fixtureMode = true;
-        const std::filesystem::path fixtureDir = repoRoot / L"build" / L"editortest-ui";
-        std::filesystem::remove_all (fixtureDir, ec);
-        WriteTextFile (fixtureDir / L"index.html", FixtureHtml ());
-        SetEnvironmentVariableW (L"NETMUSIC_UI_DIR", fixtureDir.c_str ());
-        std::printf ("[editortest] ui: fixture %s\n",
-                     WideToUtf8 ((fixtureDir / L"index.html").wstring ()).c_str ());
-    }
-
     const std::filesystem::path logPath = repoRoot / L"build" / L"editortest-bridge.log";
+    std::error_code ec;
     std::filesystem::remove (logPath, ec);
     SetEnvironmentVariableW (L"NETMUSIC_BRIDGE_LOG", logPath.wstring ().c_str ());
+
+    const std::filesystem::path snapshotPath = repoRoot / L"build" / L"native-ui-snapshot.png";
+    std::filesystem::remove (snapshotPath, ec);
+    SetEnvironmentVariableW (L"NETMUSIC_SNAPSHOT", snapshotPath.wstring ().c_str ());
 
     if (FAILED (OleInitialize (nullptr)))
     {
@@ -287,8 +286,8 @@ int main ()
     if (! ctrl)
         return 5;
 
-    IPlugView* view = ctrl->createView ("view");
-    check (view != nullptr, "IEditController::createView(\"view\")");
+    IPlugView* view = ctrl->createView ("editor");
+    check (view != nullptr, "IEditController::createView(\"editor\")");
     if (! view)
         return 6;
     check (view->isPlatformTypeSupported (kPlatformTypeHWND) == kResultTrue,
@@ -332,25 +331,31 @@ int main ()
     check (view->onSize (&hostRect) == kResultOk, "view->onSize()");
 
     auto readLog = [&] () { return ReadFileBytes (logPath); };
-    const bool handshake = PumpUntil (
+    const bool rendered = PumpUntil (
         [&] () {
             const std::string log = readLog ();
-            return log.find ("event=settings-out") != std::string::npos &&
-                   log.find ("event=settingsAck") != std::string::npos &&
-                   log.find ("event=layout") != std::string::npos;
+            return log.find ("event=native-ready") != std::string::npos &&
+                   log.find ("event=layout") != std::string::npos &&
+                   log.find ("event=fonts") != std::string::npos;
         },
-        30000);
-    check (handshake, "WebView2 page ready -> settings -> settingsAck round-trip");
+        20000);
+    check (rendered, "native UI rendered (native-ready + layout + fonts logged)");
 
     const std::string log = readLog ();
     std::printf ("[editortest] bridge log:\n%s\n", log.empty () ? "(empty)\n" : log.c_str ());
-    const std::string readyLine = LastLineFor (log, "event=ready");
-    const std::string settingsLine = LastLineFor (log, "event=settings-out");
-    const std::string ackLine = LastLineFor (log, "event=settingsAck");
-    check (! readyLine.empty (), "page sent ready message to host");
-    check (! settingsLine.empty (), "host sent settings message to page");
-    check (! ackLine.empty () && ackLine.find ("ok=1") != std::string::npos,
-           "page acknowledged settings (JS -> native round-trip)");
+    const std::string createLine = LastLineFor (log, "event=native-create");
+    const std::string readyLine = LastLineFor (log, "event=native-ready");
+    const std::string layoutLine = LastLineFor (log, "event=layout");
+    const std::string fontsLine = LastLineFor (log, "event=fonts");
+    const std::string controlsLine = LastLineFor (log, "event=controls");
+    const std::string snapshotLine = LastLineFor (log, "event=snapshot");
+    check (! createLine.empty (), "native window created");
+    check (! readyLine.empty (), "first frame rendered (native-ready)");
+
+    const long long layoutWidth = NumberFieldOf (layoutLine, "width=");
+    const long long layoutHeight = NumberFieldOf (layoutLine, "height=");
+    check (layoutWidth > 0 && layoutHeight > 0, "layout has positive width/height");
+    std::printf ("[editortest] layout: %lldx%lld\n", layoutWidth, layoutHeight);
 
     const std::vector<std::wstring> fonts = Netmusic::Fonts::List ();
     check (! fonts.empty (), "EnumFontFamiliesExW returned font families");
@@ -360,23 +365,41 @@ int main ()
                                               WideToUtf8 (fonts[fonts.size () / 2]) + ", " +
                                               WideToUtf8 (fonts.back ());
     std::printf ("[editortest] fonts: %zu (%s)\n", fonts.size (), sampleFonts.c_str ());
+    check (NumberFieldOf (fontsLine, "count=") == static_cast<long long> (fonts.size ()),
+           "native UI enumerates the same font list");
+    check (controlsLine.find ("edit=2") != std::string::npos && controlsLine.find ("combo=2") != std::string::npos,
+           "native controls created (2 Edit + 2 ComboBox)");
 
-    const long long outCount = NumberFieldOf (settingsLine, "fontCount=");
-    const long long ackCount = NumberFieldOf (ackLine, "fontCount=");
-    check (outCount == static_cast<long long> (fonts.size ()),
-           "settings payload carries the enumerated font list");
-    check (ackCount == static_cast<long long> (fonts.size ()),
-           "page echoed font list size back in settingsAck");
-    const std::string qualityOut = FieldOf (settingsLine, "quality=");
-    const std::string qualityAck = FieldOf (ackLine, "quality=");
-    check (! qualityOut.empty () && qualityOut == qualityAck, "page echoed quality setting");
+    ChildInfo children = CollectChildren (hwnd);
+    check (children.host != nullptr, "native UI child window present");
+    check (children.edits == 2, "two native EDIT controls exist");
+    check (children.combos == 2, "two native ComboBox controls exist");
+    check (children.visibleSingleEdits == 1 && children.visibleMultiEdits == 0,
+           "link EDIT visible, cookie EDIT hidden while settings closed");
 
-    const std::string layoutLine = LastLineFor (log, "event=layout");
-    check (! layoutLine.empty (), "page reported layout size to host");
-    const long long layoutWidth = NumberFieldOf (layoutLine, "width=");
-    const long long layoutHeight = NumberFieldOf (layoutLine, "height=");
-    check (layoutWidth > 0 && layoutHeight > 0, "layout report has positive width/height");
-    std::printf ("[editortest] layout: %lldx%lld\n", layoutWidth, layoutHeight);
+    if (children.host)
+    {
+        SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+        PumpFor (500);
+        children = CollectChildren (hwnd);
+        check (children.visibleMultiEdits == 1 && children.visibleSingleEdits == 0,
+               "settings drawer shows the cookie EDIT control");
+        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+        PumpFor (500);
+        children = CollectChildren (hwnd);
+        check (children.visibleSingleEdits == 1 && children.visibleMultiEdits == 0,
+               "closing settings restores the link EDIT");
+    }
+
+    std::error_code snapEc;
+    const auto snapSize = std::filesystem::exists (snapshotPath, snapEc)
+                              ? std::filesystem::file_size (snapshotPath, snapEc)
+                              : 0;
+    check (! snapshotLine.empty () && snapshotLine.find ("ok=1") != std::string::npos,
+           "native UI snapshot rendered to PNG");
+    check (snapSize > 1000, "native UI snapshot PNG is non-trivial");
+    std::printf ("[editortest] snapshot: %s (%llu bytes)\n", WideToUtf8 (snapshotPath.wstring ()).c_str (),
+                 static_cast<unsigned long long> (snapSize));
 
     // OLE drag data object: CF_HDROP must expose the cached audio absolute path.
     const std::filesystem::path cacheRoot = repoRoot / L".runtime" / L"cache";
@@ -453,7 +476,7 @@ int main ()
     OleUninitialize ();
 
     if (gFailures == 0)
-        std::printf ("[editortest] SUCCESS%s\n", fixtureMode ? " (fixture UI)" : " (bundled UI)");
+        std::printf ("[editortest] SUCCESS (native UI)\n");
     else
         std::printf ("[editortest] %d check(s) FAILED\n", gFailures);
     return gFailures == 0 ? 0 : 1;

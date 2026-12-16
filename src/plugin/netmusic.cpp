@@ -85,7 +85,9 @@ tresult PLUGIN_API Plugin::process (ProcessData& data)
 
 IPlugView* PLUGIN_API Plugin::createView (FIDString name)
 {
-    if (name && std::strcmp (name, "view") != 0)
+    // Hosts request the default editor with nullptr, ViewType::kEditor ("editor") or our
+    // own "view" name; accept all of them so FL Studio's Fruity Wrapper can embed the UI.
+    if (name && *name && std::strcmp (name, "view") != 0 && std::strcmp (name, "editor") != 0)
         return nullptr;
     return new EditorView ();
 }

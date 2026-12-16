@@ -6,7 +6,7 @@ VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FL
 ## 硬约束
 
 - **依赖与工具链只允许装在仓库目录内**：全部放 `/.toolchain/`（已 gitignore）。禁止 winget / VS 安装器 / 全局 npm 等写入系统目录（本机也无管理员权限）。
-- **运行时数据只放 `/.runtime/`**（已 gitignore）：`config.json`（含**明文**登录态 `MUSIC_U`）、`cache/<songId>/<歌手 - 标题>.<ext>`。找不到仓库标记时回退 `%LOCALAPPDATA%\NetmusicVST\`。
+- **运行时数据只放 `/.runtime/`**（已 gitignore）：`config.json`（含**明文**登录态 `MUSIC_U`）、`cache/<songId>/<歌手 - 标题>.<ext>`、`logs/plugin.log`（编辑器诊断日志，追加写入）。找不到仓库标记时回退 `%LOCALAPPDATA%\NetmusicVST\`。
 - **Git**：远端只允许 `main` 与 `dev`；提交只在 `dev`；项目前期允许未经逐次确认自动推送 `dev`（见 ADR 0005）。推送 `main`、force push、删分支/标签必须当次确认。不建其它分支。
 - **不修改 `1.js`**：网易云接口参考实现，原样保留在仓库根。
 - 提交前检查 `git status`，确认 `.toolchain/`、`.runtime/`、`dist/`、`build/` 未被纳入。
@@ -20,9 +20,8 @@ VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FL
 | LLVM（`clang-cl.exe` / `lld-link.exe` / `llvm-readobj` 等） | 23.1.7 `x86_64-pc-windows-msvc` | `.toolchain/llvm/` | 南京大学 github-release 镜像（GitHub 直连约 40 KB/s，镜像约 18 MB/s） |
 | MSVC CRT + Windows SDK（`/winsysroot` 布局） | MSVC 14.44.17.14、SDK 10.0.26100 | `.toolchain/xwin/` → `VC/Tools/MSVC/14.44.17.14/{include,lib/x64}`、`Windows Kits/10/{Include,Lib}/10.0.26100/{ucrt,um,shared,winrt}` | `xwin 0.10.0 splat --use-winsysroot-style --preserve-ms-arch-notation --disable-symlinks --arch x86_64` |
 | VST3 SDK（include 根） | master（SDK 3.8.1） | `.toolchain/vst3sdk/` → `public.sdk/source`, `base/…`, `pluginterfaces/…` | steinbergmedia `vst3_public_sdk` + `vst3_base` + `vst3_pluginterfaces`（经 `gh-proxy.org`）。上游已拆仓，`vst3_public_sdk` 只有 `source/`+`samples/`，需重排成 `public.sdk/` 根 |
-| WebView2 SDK | 1.0.4402.50 | `.toolchain/webview2/build/native/{include/WebView2.h, x64/WebView2Loader.dll}` | NuGet flat container |
 
-运行时前提：系统已安装 WebView2 Runtime（本机 EdgeWebView2 159）。凡插件运行时需要的 DLL（如 `WebView2Loader.dll`）由构建复制进 bundle，不依赖系统目录。
+运行时前提：仅依赖 Windows 自带的 Direct2D / DirectWrite / WIC（`d2d1.dll` / `dwrite.dll` / `windowscodecs.dll`，Win10+ 系统组件）。插件不需要 WebView2 Runtime，也不向 bundle 复制任何第三方 DLL。
 
 ## 构建 / 验证
 
@@ -31,21 +30,21 @@ node scripts/bootstrap-toolchain.mjs   # 幂等：缺什么下什么
 node scripts/build.mjs [--force]       # build/obj/*.obj → dist/Netmusic.vst3 + build/{probe,nettest,editortest}.exe
 build\probe.exe                        # 冒烟宿主：导出符号→工厂→类信息→createInstance→总线→接口→process 直通
 build\nettest.exe <cmd>                # 后端：parse/detail/url/fetch/config/clear-cache/rsa/aes
-build\editortest.exe                   # 编辑器宿主：createView→attached(HWND)→WebView2 ready/settings/settingsAck/layout 往返→字体枚举→CF_HDROP
+build\editortest.exe                   # 编辑器宿主：createView("editor")→attached(HWND)→原生 UI 渲染/布局/字体/控件/设置抽屉/快照 + CF_HDROP
 ```
 
-- 产物：`dist/Netmusic.vst3/Contents/x86_64-win/Netmusic.vst3`（+ `WebView2Loader.dll`）、`Contents/Resources/ui/`（前端构建后打包）。`dist/` 与 `build/` 均不入库。
-- `editortest.exe` 优先加载 `Contents\Resources\ui\index.html`（bundled UI 模式，验证真实页面 ready/settings/settingsAck/layout）；该文件不存在时自动写一个临时握手 fixture 到 `build/editortest-ui/`（通过 `NETMUSIC_UI_DIR` 覆盖 UI 目录）。桥事件日志写到 `build/editortest-bridge.log`（由插件读取 `NETMUSIC_BRIDGE_LOG` 环境变量，仅测试时设置）。
-- 在 FL 里加载：FL Plugin Manager 添加自定义 VST3 搜索路径 `<repo>\dist`（一次性）。
+- 产物：`dist/Netmusic.vst3/Contents/x86_64-win/Netmusic.vst3`（纯原生 UI，无外部运行时依赖）。`dist/` 与 `build/` 均不入库。
+- `editortest.exe` 设置 `NETMUSIC_BRIDGE_LOG=build\editortest-bridge.log`（插件把 `attached/com/native-create/layout/fonts/controls/native-ready/open-settings/saveSettings/clearCache/fetchResult/drag-*/snapshot` 等事件写入该日志）与 `NETMUSIC_SNAPSHOT=build\native-ui-snapshot.png`（首帧后用 WIC 写出 PNG），并验证原生 EDIT/ComboBox 控件、设置抽屉开关、字体数量、快照非空与 CF_HDROP。
+- 在 FL 里加载：FL Plugin Manager 添加自定义 VST3 搜索路径 `<repo>\dist`（一次性）。注意该自定义路径必须登记为 VST3 类型：FL 的界面添加搜索路径默认当作 VST2（`plugclass=0`，只扫 `.dll`），需把注册表 `HKCU\SOFTWARE\Image-Line\Shared\Plugin search paths\List\<n>\plugclass` 改为 7（与 `C:\Program Files\Common Files\VST3\` 那条一致）并 `selected=1`，然后重新扫描；扫描日志在 `G:\FL25\setting\FL Studio\Support\Logs\PluginManager v1.8.1.5589.log`，插件记录写到 `...\Plugin database\Installed\Effects\VST3\Netmusic.fst`。
 
 编译/链接要点（`scripts/build.mjs`）：
 - 编译：`clang-cl /c /std:c++20 /EHsc /MT /O2 /utf-8`，`/imsvc` 指向 xwin 的 MSVC + ucrt/um/shared/winrt；`/I .toolchain/vst3sdk`；`/DRELEASE=1`（`base/source/fdebug.h` 强制要求 DEVELOPMENT/RELEASE/NDEBUG 之一）。
-- 链接：`lld-link /DLL`，`/LIBPATH` 指向 xwin 的 `lib/x64`、`ucrt/x64`、`um/x64`。
+- 链接：`lld-link /DLL /OPT:REF /OPT:ICF /NOIMPLIB`，`/LIBPATH` 指向 xwin 的 `lib/x64`、`ucrt/x64`、`um/x64`；系统库含 `d2d1.lib`、`dwrite.lib`、`windowscodecs.lib`（原生 UI）与 `ole32/oleaut32`（拖拽）等。
 - 必编 SDK 源：`public.sdk/source/main/{dllmain,pluginfactory}.cpp`、`public.sdk/source/vst/{vstsinglecomponenteffect,vstcomponentbase,vstparameters,vstbus,vstinitiids}.cpp`、`public.sdk/source/common/{pluginview,commoniids}.cpp`、`base/source/{fobject,fstring,baseiids,fdebug,fbuffer,timer,updatehandler,fstreamer,fdynlib}.cpp`、`base/thread/source/{fcondition,flock}.cpp`、`pluginterfaces/base/{funknown,conststringtable,ustring,coreiids}.cpp`。
 - **不要单独编 `vsteditcontroller.cpp`**：它被 `vstsinglecomponenteffect.cpp` 直接 `#include`（重复符号）。
 - **`GetPluginFactory` 必须 `extern "C"` 导出**：SDK 的 `BEGIN_FACTORY_DEF` 宏不带 C 链接，而宿主导入的是未修饰的符号名（SDK 自带 `module_win32.cpp` 即 `GetProcAddress("GetPluginFactory")`）。`InitDll`/`ExitDll` 由 `dllmain.cpp` 的 `extern "C"` 导出。
 - `IPlugFactory` 新 SDK 里 `getClassInfo2` 在 `IPluginFactory2`（需 queryInterface）；`IPlugView` 没有 `platformType()`，用 `isPlatformTypeSupported(kPlatformTypeHWND)`。
-- 编辑视图：`src/plugin/ui/editor.cpp`（`EditorView : CPluginView`，`createView("view"|nullptr)`）；WebView2 由 `src/plugin/ui/webview.cpp` 动态 `LoadLibrary` 插件目录的 `WebView2Loader.dll`（不链接导入库），用 `ICoreWebView2_3::SetVirtualHostNameToFolderMapping` 把 `https://netmusic.local/` 映射到 `Contents\Resources\ui`，用户数据目录 `.runtime\WebView2`；页面→宿主用 `window.chrome.webview.postMessage`，宿主→页面用 `PostWebMessageAsJson`。桥协议见 `docs/protocol.md`；页面上报的 `layout` 报文由宿主记录为 `event=layout width=.. height=..`。
+- 编辑视图：`src/plugin/ui/editor.cpp`（`EditorView : CPluginView`，`createView("view"|"editor"|nullptr)`，接受 FL 的 `"editor"` 请求；`attached` 中 `CoInitializeEx(STA)` 后创建 `src/plugin/ui/nativeui.cpp` 的原生子窗口 `NetmusicNativeHost`；`onSize` 转发 `NativeUi::Resize`；另有定时器把子窗口客户区贴合父窗口尺寸，兼容 FL 不调用 `onSize` 的情况）。`NativeUi` 用 Direct2D `ID2D1HwndRenderTarget` 绘制（AMOLED 令牌色值在 `Pal::*`）、DirectWrite 排版（按 `config.font` 切换字体族，CJK 走系统 fallback）、WIC 解码封面（后台线程 WinHTTP 下载 + WIC→BGRA，主线程建 `ID2D1Bitmap`，圆角 `PushLayer` 裁剪）。文本输入是原生 `EDIT`（链接单行、Cookie 多行）与 owner-draw `COMBOBOX`（音质/字体），子类化拦截 Enter/Esc 与下拉展开；fetch 在工作线程跑 `Fetch::Run` 后 `PostMessageW` 回 UI 线程；拖拽直接调用 `Drag::DoDragFiles`。诊断日志默认写 `.runtime\logs\plugin.log`（`NETMUSIC_BRIDGE_LOG` 可覆盖）。
 - OLE 拖拽源在 `src/plugin/ui/drag.cpp`：`HdropDataObject : IDataObject`（`CF_HDROP` + `Preferred DropEffect=COPY`，`EnumFormatEtc` 支持）与 `IDropSource`，`DoDragFiles()` 在 UI 线程跑 `DoDragDrop`。仅允许拖拽 `.runtime\cache\` 下的文件。
 - 字体列表 `src/plugin/ui/fonts.cpp`：`EnumFontFamiliesExW`（`DEFAULT_CHARSET`，过滤 `@` 竖排名，排序去重）。
 
@@ -60,17 +59,15 @@ build\editortest.exe                   # 编辑器宿主：createView→attached
 ```
 CONTEXT.md            术语表（只放领域术语）
 AGENTS.md             本文件
-docs/adr/             架构与范围决策（0001 技术栈、0002 工具链、0003 运行时数据、0004 MVP 范围、0005 分支与推送）
-docs/protocol.md      WebView2 页面 ↔ 插件宿主的 JSON 消息协议
+docs/adr/             架构与范围决策（0001 技术栈、0002 工具链、0003 运行时数据、0004 MVP 范围、0005 分支与推送、0006 原生 UI）
 scripts/              bootstrap-toolchain.mjs（工具链安装）、build.mjs（插件 + probe/nettest/editortest 构建）
 src/plugin/           插件 C++ 源码：netmusic.h/.cpp（处理器+控制器）、netmusicentry.cpp（工厂）、
-                      ui/{editor,webview,fonts,drag}.{h,cpp}、net/{json,text,weapi,http,runtime,netease,fetch}.{h,cpp}
-src/ui/               AMOLED WebView2 页面（index.html / styles.css / app.js；构建打包到 Contents\Resources\ui）
+                      ui/{nativeui,editor,fonts,drag}.{h,cpp}、net/{json,text,weapi,http,runtime,netease,fetch}.{h,cpp}
 tools/probe/          probe.cpp 冒烟宿主
 tools/nettest/        nettest.cpp 后端命令行测试
-tools/editortest/     editortest.cpp 编辑器/WebView2/拖拽宿主测试
+tools/editortest/     editortest.cpp 编辑器/原生 UI/拖拽宿主测试
 .toolchain/           [gitignored] 工具链
-.runtime/             [gitignored] config.json + cache/
+.runtime/             [gitignored] config.json + cache/ + logs/
 dist/ build/          [gitignored] 产物与中间文件
 1.js                  网易云接口参考（只读）
 ```
