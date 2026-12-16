@@ -9,6 +9,7 @@
 #include "text.h"
 
 #include <objbase.h>
+#include <mmsystem.h>
 #ifdef DrawText
 #undef DrawText
 #endif
@@ -40,6 +41,7 @@ constexpr UINT kMsgWorker = WM_APP + 0x40;
 constexpr UINT kMsgOpenSettings = WM_APP + 0x60;
 constexpr UINT kMsgSnapshot = WM_APP + 0x62;
 constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
+constexpr UINT kMsgZoom = WM_APP + 0x64;
 constexpr UINT_PTR kTimerDrawer = 1;
 constexpr UINT_PTR kTimerProgress = 2;
 constexpr UINT_PTR kTimerSync = 3;
@@ -758,7 +760,7 @@ public:
         return s;
     }
 
-    bool EnsureHwndTarget (HWND hwnd, UINT pxW, UINT pxH, UINT dpi)
+    bool EnsureHwndTarget (HWND hwnd, UINT pxW, UINT pxH, float dpi)
     {
         if (! d2d_ || ! hwnd || pxW == 0 || pxH == 0)
             return false;
@@ -768,8 +770,8 @@ public:
             props.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
             props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
             props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
-            props.dpiX = static_cast<float> (dpi);
-            props.dpiY = static_cast<float> (dpi);
+            props.dpiX = dpi;
+            props.dpiY = dpi;
             props.usage = D2D1_RENDER_TARGET_USAGE_NONE;
             props.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
             D2D1_HWND_RENDER_TARGET_PROPERTIES hp {};
@@ -782,10 +784,15 @@ public:
                 rt_ = nullptr;
                 return false;
             }
+            dpi_ = dpi;
             rt_->CreateSolidColorBrush (Pal::Bg, solidBrush_.Put ());
             return true;
         }
-        rt_->SetDpi (static_cast<float> (dpi), static_cast<float> (dpi));
+        if (dpi_ != dpi)
+        {
+            rt_->SetDpi (dpi, dpi);
+            dpi_ = dpi;
+        }
         const D2D1_SIZE_U cur = rt_->GetPixelSize ();
         if (cur.width != pxW || cur.height != pxH)
         {
@@ -805,6 +812,7 @@ public:
             rt_->Release ();
             rt_ = nullptr;
         }
+        dpi_ = 0.f;
     }
 
     ID2D1RenderTarget* Target () const { return rt_; }
@@ -830,6 +838,7 @@ private:
     IDWriteFactory* dwrite_ = nullptr;
     IWICImagingFactory* wic_ = nullptr;
     ID2D1HwndRenderTarget* rt_ = nullptr;
+    float dpi_ = 0.f;
     Com<ID2D1SolidColorBrush> solidBrush_;
     std::wstring family_ = L"Segoe UI";
     std::map<FmtKey, IDWriteTextFormat*> formats_;
@@ -862,6 +871,8 @@ struct WorkerMsg
 enum Widget
 {
     WNone = 0,
+    WZoomOut,
+    WZoomIn,
     WSettings,
     WLinkBox,
     WPaste,
@@ -903,7 +914,7 @@ struct NativeUi::Impl
     int pxW = 0;
     int pxH = 0;
     UINT dpi = 96;
-    float scale = 1.f;
+    float scale = 1.f; // effective DIP->px scale: (dpi / 96) * (config.zoom / 100)
     float W = 760.f;
     float H = 560.f;
     bool initialized = false;
@@ -951,6 +962,9 @@ struct NativeUi::Impl
     std::wstring bannerText;
 
     bool dragging = false;
+    bool dragPending = false;         // left button down on drop zone, waiting for drag threshold
+    D2D1_POINT_2F dragDownPt {};
+    double copiedUntilSec = 0.0;      // brief "COPIED" plaque tag after click-to-copy
     double stripePhase = 0.0;
     double lastStripeSec = 0.0;
     bool dropAnimActive = false;
@@ -964,6 +978,7 @@ struct NativeUi::Impl
     float drawerScroll = 0.f;
     float drawerScrollMax = 0.f;
     bool animating = false;
+    bool timerPeriodRaised = false; // timeBeginPeriod(1) active during drawer animation
     std::wstring saveStatus;
     int saveStatusKind = 0; // 0 none, 1 ok, 2 err
 
@@ -989,6 +1004,9 @@ struct NativeUi::Impl
     // main layout (DIPs)
     D2D1_RECT_F rSettingsBtn {};
     D2D1_RECT_F rAuthPill {};
+    D2D1_RECT_F rZoomOut {};
+    D2D1_RECT_F rZoomValue {};
+    D2D1_RECT_F rZoomIn {};
     D2D1_RECT_F rLinkBox {};
     D2D1_RECT_F rLinkEdit {};
     D2D1_RECT_F rClearBtn {};
@@ -1049,6 +1067,39 @@ struct NativeUi::Impl
             log (line);
     }
 
+    float EffDpi () const
+    {
+        return static_cast<float> (dpi) * (static_cast<float> (config.zoom) / 100.f);
+    }
+
+    void SyncScale ()
+    {
+        scale = EffDpi () / 96.f;
+    }
+
+    void ApplyControlMetrics ()
+    {
+        const int closedSel = static_cast<int> (std::lround (32.f * scale));
+        const int itemH = static_cast<int> (std::lround (26.f * scale));
+        auto setComboHeights = [&] (HWND combo) {
+            if (! combo)
+                return;
+            SendMessageW (combo, CB_SETITEMHEIGHT, static_cast<WPARAM> (-1), closedSel);
+            SendMessageW (combo, CB_SETITEMHEIGHT, 0, itemH);
+        };
+        setComboHeights (comboQuality);
+        setComboHeights (comboFont);
+        const int editLeftMargin = static_cast<int> (std::lround (8.f * scale));
+        const int editRightMargin = static_cast<int> (std::lround (6.f * scale));
+        const int cookieMargin = static_cast<int> (std::lround (8.f * scale));
+        if (editLink)
+            SendMessageW (editLink, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                          MAKELPARAM (editLeftMargin, editRightMargin));
+        if (editCookie)
+            SendMessageW (editCookie, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                          MAKELPARAM (cookieMargin, cookieMargin));
+    }
+
     static bool InRect (const D2D1_RECT_F& r, float x, float y)
     {
         return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
@@ -1107,8 +1158,9 @@ struct NativeUi::Impl
 
     void ComputeLayout ()
     {
-        W = pxW * 96.f / static_cast<float> (dpi);
-        H = pxH * 96.f / static_cast<float> (dpi);
+        const float effDpi = EffDpi ();
+        W = pxW * 96.f / effDpi;
+        H = pxH * 96.f / effDpi;
         if (W < 1.f)
             W = 1.f;
         if (H < 1.f)
@@ -1123,6 +1175,16 @@ struct NativeUi::Impl
         const std::wstring authText = config.cookie.empty () ? L"未登录" : L"已设置登录态";
         const float authW = 5.f + 8.f + gfx.Measure (authText, fAuth, 400.f).width + 18.f;
         rAuthPill = {rSettingsBtn.left - 8.f - authW, (topH - 28.f) / 2.f, rSettingsBtn.left - 8.f, (topH + 28.f) / 2.f};
+
+        const float zoomBtnW = 24.f;
+        const float zoomBtnH = 24.f;
+        const std::wstring zoomText = std::to_wstring (config.zoom) + L"%";
+        const float zoomValW = std::max (42.f, gfx.Measure (zoomText, gfx.Format (10.5f, 600, 4 | 8 | 32), 120.f).width + 14.f);
+        rZoomIn = {rAuthPill.left - 10.f - zoomBtnW, (topH - zoomBtnH) / 2.f, rAuthPill.left - 10.f,
+                   (topH + zoomBtnH) / 2.f};
+        rZoomValue = {rZoomIn.left - 2.f - zoomValW, (topH - 28.f) / 2.f, rZoomIn.left - 2.f, (topH + 28.f) / 2.f};
+        rZoomOut = {rZoomValue.left - 2.f - zoomBtnW, (topH - zoomBtnH) / 2.f, rZoomValue.left - 2.f,
+                    (topH + zoomBtnH) / 2.f};
 
         const float searchTop = topH + 14.f;
         const float rowH = 38.f;
@@ -1140,7 +1202,9 @@ struct NativeUi::Impl
         if (rLinkBox.right - rLinkBox.left < 110.f)
             rLinkBox.right = rLinkBox.left + 110.f;
         const float prefixW = 40.f;
-        rLinkEdit = {rLinkBox.left + prefixW + 10.f, rLinkBox.top + 9.f, rLinkBox.right - 34.f, rLinkBox.bottom - 7.f};
+        // Native EDIT fills almost the whole box so the click target is the full URL field; the
+        // D2D box hit test (WLinkBox) still covers the prefix strip and the remaining padding.
+        rLinkEdit = {rLinkBox.left + prefixW + 2.f, rLinkBox.top + 4.f, rLinkBox.right - 30.f, rLinkBox.bottom - 4.f};
         rClearBtn = {rLinkBox.right - 28.f, searchTop + (rowH - 24.f) / 2.f, rLinkBox.right - 6.f,
                      searchTop + (rowH + 24.f) / 2.f};
         float y = searchTop + rowH + 12.f;
@@ -1339,7 +1403,7 @@ struct NativeUi::Impl
     HFONT MakeFont (const std::wstring& family, float sizeDip, bool bold)
     {
         LOGFONTW lf {};
-        lf.lfHeight = -MulDiv (static_cast<int> (std::lround (sizeDip)), static_cast<int> (dpi), 96);
+        lf.lfHeight = -MulDiv (static_cast<int> (std::lround (sizeDip)), static_cast<int> (std::lround (EffDpi ())), 96);
         if (lf.lfHeight == 0)
             lf.lfHeight = -12;
         lf.lfWeight = bold ? FW_SEMIBOLD : FW_NORMAL;
@@ -1567,12 +1631,7 @@ struct NativeUi::Impl
         for (const wchar_t* item : qualityItems)
             SendMessageW (comboQuality, CB_ADDSTRING, 0, reinterpret_cast<LPARAM> (item));
         SendMessageW (comboFont, kCbSetMinVisible, 9, 0);
-        const int closedSel = static_cast<int> (std::lround (32.f * scale));
-        const int itemH = static_cast<int> (std::lround (26.f * scale));
-        SendMessageW (comboQuality, CB_SETITEMHEIGHT, static_cast<WPARAM> (-1), closedSel);
-        SendMessageW (comboQuality, CB_SETITEMHEIGHT, 0, itemH);
-        SendMessageW (comboFont, CB_SETITEMHEIGHT, static_cast<WPARAM> (-1), closedSel);
-        SendMessageW (comboFont, CB_SETITEMHEIGHT, 0, itemH);
+        ApplyControlMetrics ();
 
         editLinkProc = reinterpret_cast<WNDPROC> (
             SetWindowLongPtrW (editLink, GWLP_WNDPROC, reinterpret_cast<LONG_PTR> (&Impl::SubclassProc)));
@@ -1624,6 +1683,10 @@ struct NativeUi::Impl
                 return WCookieBox;
             return WNone;
         }
+        if (InRect (rZoomOut, x, y) && config.zoom > kZoomMin)
+            return WZoomOut;
+        if (InRect (rZoomIn, x, y) && config.zoom < kZoomMax)
+            return WZoomIn;
         if (InRect (rSettingsBtn, x, y))
             return WSettings;
         if (InRect (rParseBtn, x, y) && ! busy)
@@ -1675,10 +1738,14 @@ struct NativeUi::Impl
     void OpenSettings ();
     void CloseSettings ();
     void StartDrawerAnim (float target);
+    void FinishDrawerTimer ();
     void SaveSettingsAction ();
     void ClearCacheAction ();
+    void ApplyZoom (int deltaSteps, bool persist = true);
 
     void StartDrag ();
+    bool ValidateDropFile (std::wstring& outPath);
+    void CopyDropFileToClipboard ();
     void UpdateHover (float x, float y);
     void OnLButtonDown (float x, float y);
     void OnLButtonUp (float x, float y);
@@ -1789,7 +1856,7 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
     }
     parentHwnd = parent;
     dpi = QueryWindowDpi (hwnd);
-    scale = dpi / 96.f;
+    SyncScale ();
 
     if (! CreateControls ())
     {
@@ -1842,6 +1909,13 @@ void NativeUi::Impl::Destroy ()
         hwnd = nullptr;
         DestroyWindow (old);
     }
+    if (timerPeriodRaised)
+    {
+        timeEndPeriod (1);
+        timerPeriodRaised = false;
+    }
+    dragPending = false;
+    active = WNone;
     initialized = false;
     editLink = nullptr;
     editCookie = nullptr;
@@ -2264,7 +2338,25 @@ void NativeUi::Impl::StartDrawerAnim (float target)
     animDurationSec = std::max (0.06, 0.19 * static_cast<double> (dist));
     animStartSec = NowSeconds ();
     animating = true;
-    SetTimer (hwnd, kTimerDrawer, 10, nullptr);
+    // WM_TIMER is clamped to the ~15.6 ms system tick unless the timer resolution is raised;
+    // raise it for the short animation so frames land on an even cadence.
+    if (! timerPeriodRaised)
+    {
+        timeBeginPeriod (1);
+        timerPeriodRaised = true;
+    }
+    SetTimer (hwnd, kTimerDrawer, 15, nullptr);
+}
+
+void NativeUi::Impl::FinishDrawerTimer ()
+{
+    if (hwnd)
+        KillTimer (hwnd, kTimerDrawer);
+    if (timerPeriodRaised)
+    {
+        timeEndPeriod (1);
+        timerPeriodRaised = false;
+    }
 }
 void NativeUi::Impl::SaveSettingsAction ()
 {
@@ -2338,10 +2430,48 @@ void NativeUi::Impl::ClearCacheAction ()
     InvalidateUi ();
 }
 
-void NativeUi::Impl::StartDrag ()
+void NativeUi::Impl::ApplyZoom (int deltaSteps, bool persist)
 {
-    if (! hasTrack || trFilePath.empty () || dragging)
+    const int next = std::clamp (config.zoom + deltaSteps, kZoomMin, kZoomMax);
+    if (next == config.zoom)
         return;
+    if (persist)
+    {
+        Config updated = config;
+        updated.zoom = next;
+        std::wstring err;
+        if (! updated.Save (&err))
+        {
+            ShowBanner (0, err.empty () ? L"保存缩放设置失败" : err);
+            footerStatus = L"缩放保存失败";
+            InvalidateUi ();
+            return;
+        }
+        config = updated;
+    }
+    else
+    {
+        config.zoom = next;
+    }
+    SyncScale ();
+    ApplyControlMetrics ();
+    ApplyFonts ();
+    layoutDirty = true;
+    EnsureLayout ();
+    UpdateChildren ();
+    footerStatus = L"界面缩放 " + std::to_wstring (config.zoom) + L"%";
+    Log (L"event=zoom value=" + std::to_wstring (config.zoom) + L" layout=" +
+         std::to_wstring (static_cast<int> (std::lround (W))) + L"x" +
+         std::to_wstring (static_cast<int> (std::lround (H))) + L" px=" + std::to_wstring (pxW) + L"x" +
+         std::to_wstring (pxH));
+    InvalidateUi ();
+}
+
+bool NativeUi::Impl::ValidateDropFile (std::wstring& outPath)
+{
+    outPath.clear ();
+    if (! hasTrack || trFilePath.empty ())
+        return false;
     std::error_code ec;
     const Path path (trFilePath);
     if (! std::filesystem::exists (path, ec) || ! std::filesystem::is_regular_file (path, ec))
@@ -2350,7 +2480,7 @@ void NativeUi::Impl::StartDrag ()
         ShowBanner (0, L"音频文件不存在，请先解析并下载曲目");
         footerStatus = L"拖拽失败";
         InvalidateUi ();
-        return;
+        return false;
     }
     const Path cacheRoot = std::filesystem::weakly_canonical (Runtime::CacheDir (), ec);
     ec.clear ();
@@ -2366,9 +2496,38 @@ void NativeUi::Impl::StartDrag ()
         ShowBanner (0, L"仅允许拖拽缓存目录中的音频文件");
         footerStatus = L"拖拽失败";
         InvalidateUi ();
+        return false;
+    }
+    outPath = filePath.wstring ();
+    return true;
+}
+
+void NativeUi::Impl::CopyDropFileToClipboard ()
+{
+    std::wstring finalPath;
+    if (! ValidateDropFile (finalPath))
+        return;
+    if (! Drag::CopyFilesToClipboard ({finalPath}, hwnd))
+    {
+        Log (L"event=copy-file ok=0");
+        ShowBanner (0, L"无法写入剪贴板，请稍后重试或按住拖拽区拖入轨道");
+        footerStatus = L"复制到剪贴板失败";
+        InvalidateUi ();
         return;
     }
-    const std::wstring finalPath = filePath.wstring ();
+    copiedUntilSec = NowSeconds () + 1.2;
+    footerStatus = L"已复制音频文件到剪贴板 · 在 FL Studio 轨道按 Ctrl+V 粘贴";
+    Log (L"event=copy-file ok=1 file=" + BaseName (finalPath));
+    InvalidateUi ();
+}
+
+void NativeUi::Impl::StartDrag ()
+{
+    if (dragging)
+        return;
+    std::wstring finalPath;
+    if (! ValidateDropFile (finalPath))
+        return;
     dragging = true;
     footerStatus = L"拖拽中… 将文件拖到 FL Studio 轨道或播放列表";
     InvalidateUi ();
@@ -2433,7 +2592,14 @@ void NativeUi::Impl::OnLButtonDown (float x, float y)
     }
     if (w == WDrop)
     {
-        StartDrag ();
+        // Press-and-hold starts a potential drag; a release without crossing the system drag
+        // threshold is a single click that copies the cached audio file to the clipboard.
+        dragPending = true;
+        dragDownPt = D2D1_POINT_2F {x, y};
+        active = WDrop;
+        SetFocus (hwnd);
+        SetCapture (hwnd);
+        InvalidateRect (hwnd, nullptr, FALSE);
         return;
     }
     if (w != WNone)
@@ -2453,11 +2619,21 @@ void NativeUi::Impl::OnLButtonUp (float x, float y)
     EnsureLayout ();
     const int a = active;
     active = WNone;
+    const bool wasDragPending = dragPending;
+    dragPending = false;
     if (GetCapture () == hwnd)
         ReleaseCapture ();
     if (a == WNone)
         return;
     const int w = HitTest (x, y);
+    if (wasDragPending && a == WDrop)
+    {
+        // Released inside the drag threshold: single click copies the cached audio file.
+        if (w == WDrop)
+            CopyDropFileToClipboard ();
+        InvalidateRect (hwnd, nullptr, FALSE);
+        return;
+    }
     if (w != a)
     {
         InvalidateRect (hwnd, nullptr, FALSE);
@@ -2465,6 +2641,12 @@ void NativeUi::Impl::OnLButtonUp (float x, float y)
     }
     switch (a)
     {
+    case WZoomOut:
+        ApplyZoom (-kZoomStep);
+        break;
+    case WZoomIn:
+        ApplyZoom (kZoomStep);
+        break;
     case WSettings:
         OpenSettings ();
         break;
@@ -2519,6 +2701,22 @@ void NativeUi::Impl::OnMouseMove (float x, float y)
         tme.hwndTrack = hwnd;
         TrackMouseEvent (&tme);
         trackingMouse = true;
+    }
+    if (dragPending && active == WDrop)
+    {
+        const float dx = (x - dragDownPt.x) * scale;
+        const float dy = (y - dragDownPt.y) * scale;
+        const float thresholdX = static_cast<float> (std::max (2, GetSystemMetrics (SM_CXDRAG)));
+        const float thresholdY = static_cast<float> (std::max (2, GetSystemMetrics (SM_CYDRAG)));
+        if (std::fabs (dx) >= thresholdX || std::fabs (dy) >= thresholdY)
+        {
+            dragPending = false;
+            active = WNone;
+            if (GetCapture () == hwnd)
+                ReleaseCapture ();
+            StartDrag ();
+            return;
+        }
     }
     UpdateHover (x, y);
 }
@@ -2690,16 +2888,23 @@ void NativeUi::Impl::OnTimer (UINT_PTR id)
         const float inv = 1.f - k;
         const float eased = 1.f - inv * inv * inv;
         drawerAnim = drawerFrom + (drawerTarget - drawerFrom) * eased;
-        if (k >= 1.f)
+        const bool done = k >= 1.f;
+        if (done)
         {
             animating = false;
             drawerAnim = drawerTarget;
-            if (hwnd)
-                KillTimer (hwnd, kTimerDrawer);
+            FinishDrawerTimer ();
             UpdateChildren ();
         }
         if (hwnd)
-            InvalidateRect (hwnd, nullptr, FALSE);
+        {
+            // Paint the frame right away instead of waiting behind queued messages; this keeps
+            // the slide in step with the high-resolution timer and avoids visible stutter.
+            UINT flags = RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE;
+            if (! done)
+                flags |= RDW_NOCHILDREN;
+            RedrawWindow (hwnd, nullptr, nullptr, flags);
+        }
     }
     else if (id == kTimerProgress)
     {
@@ -2723,11 +2928,11 @@ void NativeUi::Impl::OnTimer (UINT_PTR id)
         const double now = NowSeconds ();
         const double dt = lastStripeSec > 0.0 && now >= lastStripeSec ? std::min (0.1, now - lastStripeSec) : 0.016;
         lastStripeSec = now;
-        if (drawerAnim >= 0.999f && ! animating)
-            return;
+        if (animating || drawerAnim >= 0.999f)
+            return; // drawer animation drives its own paints; stripes pause behind the open drawer
         const double speed = dragging ? 72.0 : (hover == WDrop ? 48.0 : 28.0);
         stripePhase = std::fmod (stripePhase + dt * speed, static_cast<double> (kStripePeriodY));
-        if (hwnd && ! animating)
+        if (hwnd)
             InvalidateRect (hwnd, nullptr, FALSE);
     }
     else if (id == kTimerSync)
@@ -2748,7 +2953,7 @@ void NativeUi::Impl::OnPaint ()
 {
     PAINTSTRUCT ps {};
     HDC hdc = BeginPaint (hwnd, &ps);
-    if (initialized && gfx.EnsureHwndTarget (hwnd, static_cast<UINT> (pxW), static_cast<UINT> (pxH), dpi))
+    if (initialized && gfx.EnsureHwndTarget (hwnd, static_cast<UINT> (pxW), static_cast<UINT> (pxH), EffDpi ()))
     {
         ID2D1RenderTarget* rt = gfx.Target ();
         if (rt)
@@ -2810,19 +3015,8 @@ void NativeUi::Impl::OnDpiChanged (UINT newDpi)
     if (newDpi < 48)
         return;
     dpi = newDpi;
-    scale = dpi / 96.f;
-    if (comboQuality)
-    {
-        SendMessageW (comboQuality, CB_SETITEMHEIGHT, static_cast<WPARAM> (-1),
-                      static_cast<LPARAM> (std::lround (32.f * scale)));
-        SendMessageW (comboQuality, CB_SETITEMHEIGHT, 0, static_cast<LPARAM> (std::lround (26.f * scale)));
-    }
-    if (comboFont)
-    {
-        SendMessageW (comboFont, CB_SETITEMHEIGHT, static_cast<WPARAM> (-1),
-                      static_cast<LPARAM> (std::lround (32.f * scale)));
-        SendMessageW (comboFont, CB_SETITEMHEIGHT, 0, static_cast<LPARAM> (std::lround (26.f * scale)));
-    }
+    SyncScale ();
+    ApplyControlMetrics ();
     ApplyFonts ();
     layoutDirty = true;
     EnsureLayout ();
@@ -2852,7 +3046,10 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
 
     if ((isLink || isCookie) && msg == WM_KEYDOWN)
     {
-        const bool ctrl = (GetKeyState (VK_CONTROL) & 0x8000) != 0 && (GetKeyState (VK_MENU) & 0x8000) == 0;
+        const auto keyDown = [] (int vk) {
+            return (GetKeyState (vk) & 0x8000) != 0 || (GetAsyncKeyState (vk) & 0x8000) != 0;
+        };
+        const bool ctrl = keyDown (VK_CONTROL) && ! keyDown (VK_MENU);
         if (ctrl)
         {
             if (wp == 'A')
@@ -2892,9 +3089,21 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
             return 0;
         }
     }
-    if ((isLink || isCookie) && msg == WM_CHAR &&
-        (wp == 0x01 || wp == 0x03 || wp == 0x16 || wp == 0x18 || wp == 0x1A))
+    if ((isLink || isCookie) && msg == WM_CHAR)
+    {
+        if (wp == 0x01) // Ctrl+A: also honour the translated WM_CHAR when the host swallows WM_KEYDOWN
+        {
+            SendMessageW (hwnd, EM_SETSEL, 0, -1);
+            return 0;
+        }
+        if (wp == 0x03 || wp == 0x16 || wp == 0x18 || wp == 0x1A)
+            return 0;
+    }
+    if (isLink && msg == WM_LBUTTONDBLCLK)
+    {
+        SendMessageW (hwnd, EM_SETSEL, 0, -1);
         return 0;
+    }
     if (isLink && msg == WM_PASTE)
     {
         const std::wstring clean = SanitizeSingleLine (ReadClipboardText (hwnd));
@@ -2954,16 +3163,24 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         self->OnDpiChanged (HIWORD (wp));
         return 0;
     case WM_MOUSEMOVE:
-        self->OnMouseMove (MouseX (lp) * 96.f / self->dpi, MouseY (lp) * 96.f / self->dpi);
+        self->OnMouseMove (MouseX (lp) / self->scale, MouseY (lp) / self->scale);
         return 0;
     case WM_MOUSELEAVE:
         self->OnMouseLeave ();
         return 0;
     case WM_LBUTTONDOWN:
-        self->OnLButtonDown (MouseX (lp) * 96.f / self->dpi, MouseY (lp) * 96.f / self->dpi);
+        self->OnLButtonDown (MouseX (lp) / self->scale, MouseY (lp) / self->scale);
         return 0;
     case WM_LBUTTONUP:
-        self->OnLButtonUp (MouseX (lp) * 96.f / self->dpi, MouseY (lp) * 96.f / self->dpi);
+        self->OnLButtonUp (MouseX (lp) / self->scale, MouseY (lp) / self->scale);
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (self->active != WNone || self->dragPending)
+        {
+            self->active = WNone;
+            self->dragPending = false;
+            InvalidateRect (hwnd, nullptr, FALSE);
+        }
         return 0;
     case WM_MOUSEWHEEL:
         self->OnMouseWheel (static_cast<short> (HIWORD (wp)));
@@ -2974,7 +3191,7 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             POINT pt {};
             GetCursorPos (&pt);
             ScreenToClient (hwnd, &pt);
-            const int c = self->CursorFor (pt.x * 96.f / self->dpi, pt.y * 96.f / self->dpi);
+            const int c = self->CursorFor (pt.x / self->scale, pt.y / self->scale);
             const wchar_t* curId = c == 2 ? IDC_IBEAM : (c == 1 ? IDC_HAND : IDC_ARROW);
             SetCursor (LoadCursorW (nullptr, curId));
             return TRUE;
@@ -3022,7 +3239,7 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (wp)
             {
                 self->hasTrack = true;
-                self->trFilePath = L"F:\\Work File\\Netmusic\\.runtime\\cache\\186016\\周杰伦 - 晴天.flac";
+                self->trFilePath = (Runtime::CacheDir () / L"186016" / L"周杰伦 - 晴天.flac").wstring ();
                 self->trTitle = L"晴天";
                 self->trArtists = L"周杰伦";
                 self->trAlbum = L"叶惠美";
@@ -3047,6 +3264,9 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             self->SyncDropTimer ();
             self->InvalidateUi ();
         }
+        return 0;
+    case kMsgZoom: // test hook: delta zoom steps without persisting to config.json
+        self->ApplyZoom (static_cast<int> (wp) * kZoomStep, false);
         return 0;
     default:
         break;
@@ -3084,6 +3304,30 @@ void NativeUi::Impl::RenderTopbar (ID2D1RenderTarget* rt)
     DrawUiText (rt, authed ? L"已设置登录态" : L"未登录",
                 D2D1_RECT_F {rAuthPill.left + 21.f, rAuthPill.top, rAuthPill.right - 8.f, rAuthPill.bottom}, fAuth,
                 authed ? Pal::TextPrimary : Pal::TextTertiary);
+
+    // Zoom stepper: [−] [100%] [+]
+    const bool zoomOutEnabled = config.zoom > kZoomMin;
+    const bool zoomInEnabled = config.zoom < kZoomMax;
+    auto drawZoomBtn = [&] (const D2D1_RECT_F& rect, const wchar_t* glyph, int widget, bool enabled) {
+        const bool hov = enabled && hover == widget;
+        const bool pressedZoom = enabled && active == widget;
+        D2D1_RECT_F br = rect;
+        if (pressedZoom)
+        {
+            br.top += 1.f;
+            br.bottom += 1.f;
+        }
+        FillRound (rt, br, 2.f, hov ? Pal::Elevated : Pal::Surface);
+        StrokeRound (rt, br, 2.f, hov ? Pal::TextPrimary : Pal::BorderStrong, 1.f);
+        const D2D1_COLOR_F fg = ! enabled ? Pal::TextTertiary : (hov ? Pal::TextPrimary : Pal::TextSecondary);
+        DrawUiText (rt, glyph, br, gfx.Format (13.f, 600, 4 | 8), fg);
+    };
+    drawZoomBtn (rZoomOut, L"−", WZoomOut, zoomOutEnabled);
+    drawZoomBtn (rZoomIn, L"+", WZoomIn, zoomInEnabled);
+    FillRound (rt, rZoomValue, 2.f, Pal::InputWell);
+    StrokeRound (rt, rZoomValue, 2.f, Pal::Border, 1.f);
+    DrawUiText (rt, std::to_wstring (config.zoom) + L"%", rZoomValue, gfx.Format (10.5f, 600, 4 | 8 | 32),
+                Pal::TextPrimary);
 
     const bool hovered = hover == WSettings;
     const bool pressed = active == WSettings;
@@ -3364,6 +3608,7 @@ void NativeUi::Impl::RenderDropZone (ID2D1RenderTarget* rt)
 {
     const bool enabled = hasTrack && ! trFilePath.empty ();
     const bool hovered = hover == WDrop && enabled;
+    const bool copiedFlash = copiedUntilSec > 0.0 && NowSeconds () < copiedUntilSec;
     const float cx = (rDropZone.left + rDropZone.right) * 0.5f;
     const float cy = (rDropZone.top + rDropZone.bottom) * 0.5f;
     const float zoneW = rDropZone.right - rDropZone.left;
@@ -3381,24 +3626,26 @@ void NativeUi::Impl::RenderDropZone (ID2D1RenderTarget* rt)
         DrawUiText (rt, L"拖拽区  //  STANDBY",
                     D2D1_RECT_F {rDropZone.left + 16.f, top, rDropZone.right - 16.f, top + titleH},
                     gfx.Format (12.f, 700, 4 | 8 | 32), Pal::TextSecondary);
-        DrawUiText (rt, L"解析成功后激活黑白斜纹拖拽区，按住可拖入 FL Studio 轨道或播放列表",
+        DrawUiText (rt, L"解析成功后激活黑白斜纹拖拽区，按住拖入 FL Studio 轨道或单击复制音频文件",
                     D2D1_RECT_F {rDropZone.left + 16.f, top + titleH + 4.f, rDropZone.right - 16.f, top + titleH + 4.f + subH},
                     gfx.Format (11.f, 400, 2 | 4 | 8), Pal::TextTertiary);
         return;
     }
 
     // Active state: subtle dark-charcoal diagonal stripes (just deeper than standby) scrolling top-to-bottom.
-    const D2D1_COLOR_F stripeLight = WithAlpha (Pal::StripeLight, (hovered || dragging) ? 0.14f : 0.08f);
+    const bool hot = hovered || dragging || copiedFlash;
+    const D2D1_COLOR_F stripeLight = WithAlpha (Pal::StripeLight, hot ? 0.14f : 0.08f);
     DrawDiagonalStripes (rt, rDropZone, static_cast<float> (stripePhase), kStripePeriodY, Hex (0x0D0D0F), stripeLight);
-    const D2D1_COLOR_F frameC = (hovered || dragging) ? Pal::Accent : Pal::BorderStrong;
-    StrokeRect (rt, rDropZone, frameC, (hovered || dragging) ? 1.5f : 1.0f);
-    DrawCornerTicks (rt, rDropZone, 7.f, (hovered || dragging) ? Pal::Accent : Pal::TextSecondary, 1.f);
+    const D2D1_COLOR_F frameC = hot ? Pal::Accent : Pal::BorderStrong;
+    StrokeRect (rt, rDropZone, frameC, hot ? 1.5f : 1.0f);
+    DrawCornerTicks (rt, rDropZone, 7.f, hot ? Pal::Accent : Pal::TextSecondary, 1.f);
     std::wstring fileName = BaseName (trFilePath);
     if (fileName.empty ())
         fileName = L"音频文件";
     const std::wstring sizeText = FormatBytes (trFileSize);
-    const std::wstring sub = dragging ? L"正在拖出音频文件…" : L"按住此处拖入 FL Studio 轨道或播放列表";
-    const std::wstring statusTag = dragging ? L"DRAGGING" : (hovered ? L"HOLD & DRAG" : L"DRAG READY");
+    const std::wstring sub = dragging ? L"正在拖出音频文件…" : L"按住拖入 FL Studio 轨道 · 单击复制音频文件到剪贴板";
+    const std::wstring statusTag =
+        dragging ? L"DRAGGING" : (copiedFlash ? L"COPIED" : (hovered ? L"CLICK / DRAG" : L"DRAG READY"));
 
     const bool compact = zoneH < 118.f;
     const float plaqueW = std::max (200.f, std::min (zoneW - 28.f, std::max (360.f, zoneW * 0.58f)));
@@ -3424,8 +3671,8 @@ void NativeUi::Impl::RenderDropZone (ID2D1RenderTarget* rt)
     IDWriteTextFormat* fTag = gfx.Format (9.5f, 700, 4 | 8 | 32);
     const float tagW = gfx.Measure (statusTag, fTag, 160.f).width + 14.f;
     const D2D1_RECT_F tagRect {plaque.right - padX - tagW, headerTop + 1.f, plaque.right - padX, headerTop + headerH - 1.f};
-    FillRect (rt, tagRect, (hovered || dragging) ? Pal::Accent : Pal::TextPrimary);
-    DrawUiText (rt, statusTag, tagRect, fTag, (hovered || dragging) ? Pal::OnAccent : Pal::StripeDark);
+    FillRect (rt, tagRect, hot ? Pal::Accent : Pal::TextPrimary);
+    DrawUiText (rt, statusTag, tagRect, fTag, hot ? Pal::OnAccent : Pal::StripeDark);
 
     DrawUiText (rt, L"拖拽区",
                 D2D1_RECT_F {plaque.left + padX, headerTop, tagRect.left - 8.f, headerTop + headerH},
@@ -3443,7 +3690,7 @@ void NativeUi::Impl::RenderDropZone (ID2D1RenderTarget* rt)
     const D2D1_RECT_F sizeRect {fileBar.right - padX - sizeW, fileBar.top + 1.f, fileBar.right - padX, fileBar.bottom};
     const D2D1_RECT_F nameRect {fileBar.left + padX, fileBar.top + 1.f, sizeRect.left - 8.f, fileBar.bottom};
     DrawUiText (rt, fileName, nameRect, gfx.Format (11.f, 400, 2 | 8), Pal::TextPrimary);
-    DrawUiText (rt, sizeText, sizeRect, fSize, (hovered || dragging) ? Pal::Accent : Pal::TextSecondary);
+    DrawUiText (rt, sizeText, sizeRect, fSize, hot ? Pal::Accent : Pal::TextSecondary);
 }
 
 void NativeUi::Impl::RenderFooter (ID2D1RenderTarget* rt)
@@ -3623,7 +3870,8 @@ void NativeUi::Impl::WriteSnapshot ()
         return;
     EnsureLayout ();
     const bool ok = WritePngSnapshot (
-        snapshotPath, static_cast<UINT> (pxW), static_cast<UINT> (pxH), dpi, gfx.Wic (), gfx.Factory (),
+        snapshotPath, static_cast<UINT> (pxW), static_cast<UINT> (pxH),
+        static_cast<UINT> (std::lround (EffDpi ())), gfx.Wic (), gfx.Factory (),
         [this] (ID2D1RenderTarget* rt) {
             Com<ID2D1SolidColorBrush> snapBrush;
             if (SUCCEEDED (rt->CreateSolidColorBrush (Pal::Bg, snapBrush.Put ())) && snapBrush)

@@ -176,6 +176,7 @@ int CmdConfig ()
     test.cookie = L"MUSIC_U=roundtrip_test_value; __csrf=abc";
     test.quality = L"exhigh";
     test.font = L"Microsoft YaHei";
+    test.zoom = 110;
     std::wstring err;
     if (! test.Save (&err))
     {
@@ -183,10 +184,12 @@ int CmdConfig ()
         return 1;
     }
     const Config loaded = Config::Load ();
-    const bool ok = loaded.cookie == test.cookie && loaded.quality == test.quality && loaded.font == test.font;
+    const bool ok = loaded.cookie == test.cookie && loaded.quality == test.quality && loaded.font == test.font &&
+                    loaded.zoom == test.zoom;
     Print (L"cookie", loaded.cookie);
     Print (L"quality", loaded.quality);
     Print (L"font", loaded.font);
+    Print (L"zoom", std::to_wstring (loaded.zoom));
     Print (L"roundtrip", ok ? L"ok" : L"MISMATCH");
     // Restore whatever was there before the test.
     original.Save ();

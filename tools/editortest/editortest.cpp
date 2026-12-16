@@ -42,6 +42,7 @@ int gFailures = 0;
 constexpr UINT kMsgOpenSettings = WM_APP + 0x60;
 constexpr UINT kMsgSnapshot = WM_APP + 0x62;
 constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
+constexpr UINT kMsgZoom = WM_APP + 0x64;
 void check (bool ok, const char* what)
 {
     if (! ok)
@@ -156,6 +157,8 @@ long long NumberFieldOf (const std::string& line, const std::string& key)
 struct ChildInfo
 {
     HWND host = nullptr;
+    HWND linkEdit = nullptr;
+    HWND cookieEdit = nullptr;
     int edits = 0;
     int combos = 0;
     int visibleEdits = 0;
@@ -174,10 +177,14 @@ BOOL CALLBACK EnumChildrenProc (HWND child, LPARAM lp)
     if (std::wcscmp (cls, L"Edit") == 0)
     {
         ++info->edits;
+        const LONG_PTR style = GetWindowLongPtrW (child, GWL_STYLE);
+        if (style & ES_MULTILINE)
+            info->cookieEdit = child;
+        else
+            info->linkEdit = child;
         if (IsWindowVisible (child))
         {
             ++info->visibleEdits;
-            const LONG_PTR style = GetWindowLongPtrW (child, GWL_STYLE);
             if (style & ES_MULTILINE)
                 ++info->visibleMultiEdits;
             else
@@ -392,6 +399,35 @@ int main ()
                "closing settings restores the link EDIT");
     }
 
+    // URL input: the native EDIT fills the box interior (large click target), and clicks on the
+    // remaining prefix/padding are handled by the box hit test which focuses + places the caret.
+    if (children.host && children.linkEdit)
+    {
+        RECT linkRc {};
+        GetWindowRect (children.linkEdit, &linkRc);
+        const int linkW = static_cast<int> (linkRc.right - linkRc.left);
+        const int linkH = static_cast<int> (linkRc.bottom - linkRc.top);
+        check (linkH >= 28 && linkW >= 400, "URL EDIT fills the box (native hit target >= 28px tall)");
+        std::printf ("[editortest] link EDIT rect: %dx%d px\n", linkW, linkH);
+
+        SetFocus (children.host);
+        const LPARAM padPoint = MAKELPARAM (30, 80); // URL prefix strip, outside the EDIT
+        SendMessageW (children.host, WM_LBUTTONDOWN, MK_LBUTTON, padPoint);
+        SendMessageW (children.host, WM_LBUTTONUP, 0, padPoint);
+        PumpFor (30);
+        check (GetFocus () == children.linkEdit, "clicking URL box prefix/padding focuses the link EDIT");
+
+        SetWindowTextW (children.linkEdit, L"https://music.163.com/song?id=1333340512");
+        SendMessageW (children.linkEdit, EM_SETSEL, 0, 0);
+        SendMessageW (children.linkEdit, WM_CHAR, 0x01, 0); // translated Ctrl+A fallback
+        DWORD selStart = 0, selEnd = 0;
+        SendMessageW (children.linkEdit, EM_GETSEL, reinterpret_cast<WPARAM> (&selStart),
+                      reinterpret_cast<LPARAM> (&selEnd));
+        check (selStart == 0 && selEnd == 40, "Ctrl+A in the URL EDIT selects the whole link");
+        SetWindowTextW (children.linkEdit, L"");
+        PumpFor (20);
+    }
+
     std::error_code snapEc;
     const auto snapSize = std::filesystem::exists (snapshotPath, snapEc)
                               ? std::filesystem::file_size (snapshotPath, snapEc)
@@ -424,6 +460,77 @@ int main ()
         std::printf ("[editortest] active snapshot: %s (%zu bytes)\n", WideToUtf8 (activePath.wstring ()).c_str (),
                      activePng2.size ());
     }
+
+    // Drop zone single click copies the cached audio file to the clipboard (CF_HDROP) instead of
+    // starting an OLE drag; a press-and-move past SM_CXDRAG/SM_CYDRAG still enters drag mode.
+    if (children.host)
+    {
+        const std::filesystem::path previewDir = repoRoot / L".runtime" / L"cache" / L"186016";
+        const std::filesystem::path previewFile = previewDir / L"周杰伦 - 晴天.flac";
+        const bool previewExisted = std::filesystem::exists (previewFile, ec);
+        if (! previewExisted)
+            WriteTextFile (previewFile, "netmusic editortest dummy preview flac");
+        SendMessageW (children.host, kMsgPreviewTrack, 1, 0);
+        PumpFor (60);
+        const LPARAM dropPoint = MAKELPARAM (392, 393); // 784x561 layout: center of the drop zone
+        SendMessageW (children.host, WM_LBUTTONDOWN, MK_LBUTTON, dropPoint);
+        SendMessageW (children.host, WM_LBUTTONUP, 0, dropPoint);
+        PumpFor (60);
+        const std::string clickLog = readLog ();
+        const std::string copyLine = LastLineFor (clickLog, "event=copy-file");
+        check (copyLine.find ("ok=1") != std::string::npos,
+               "single click on drop zone copies the audio file to clipboard");
+        check (clickLog.find ("event=drag-start") == std::string::npos,
+               "single click does not start an OLE drag");
+        bool clipboardOk = false;
+        std::wstring clipPath;
+        if (IsClipboardFormatAvailable (CF_HDROP) && OpenClipboard (nullptr))
+        {
+            if (HDROP drop = static_cast<HDROP> (GetClipboardData (CF_HDROP)))
+            {
+                wchar_t buf[MAX_PATH * 4] {};
+                if (DragQueryFileW (drop, 0, buf, static_cast<UINT> (std::size (buf))) > 0)
+                    clipPath = buf;
+                clipboardOk = DragQueryFileW (drop, 0xFFFFFFFF, nullptr, 0) == 1;
+            }
+            CloseClipboard ();
+        }
+        const std::wstring expectedPath = std::filesystem::weakly_canonical (previewFile, ec).wstring ();
+        check (clipboardOk && _wcsicmp (clipPath.c_str (), expectedPath.c_str ()) == 0,
+               "clipboard CF_HDROP exposes the cached audio absolute path");
+        std::printf ("[editortest] clipboard CF_HDROP: %s\n", WideToUtf8 (clipPath).c_str ());
+        SendMessageW (children.host, kMsgPreviewTrack, 0, 0);
+        PumpFor (40);
+        if (! previewExisted)
+        {
+            std::filesystem::remove (previewFile, ec);
+            std::filesystem::remove (previewDir, ec);
+        }
+    }
+
+    // UI zoom stepper: +10% rescales layout and native controls; restored without persisting.
+    if (children.host && children.linkEdit)
+    {
+        SendMessageW (children.host, kMsgZoom, 1, 0);
+        PumpFor (80);
+        const std::string zoomLine = LastLineFor (readLog (), "event=zoom value=110");
+        check (! zoomLine.empty (), "zoom +10% logs event=zoom value=110");
+        RECT linkRc {};
+        GetWindowRect (children.linkEdit, &linkRc);
+        const int zoomedH = static_cast<int> (linkRc.bottom - linkRc.top);
+        check (zoomedH >= 32, "zoom 110% scales native controls (URL EDIT taller)");
+        check (zoomLine.find ("layout=713x510") != std::string::npos, "zoom 110% rescales layout (713x510 DIP)");
+        std::printf ("[editortest] zoom 110%%: %s\n", zoomLine.c_str ());
+        SendMessageW (children.host, kMsgZoom, -1, 0);
+        PumpFor (80);
+        const std::string backLine = LastLineFor (readLog (), "event=zoom value=100");
+        check (backLine.find ("layout=784x561") != std::string::npos,
+               "zoom restored to 100% (layout back to 784x561 DIP)");
+        const std::string cfgBytes = ReadFileBytes (repoRoot / L".runtime" / L"config.json");
+        check (cfgBytes.find ("\"zoom\": 110") == std::string::npos,
+               "zoom test hook does not persist into config.json");
+    }
+
     // OLE drag data object: CF_HDROP must expose the cached audio absolute path.
     const std::filesystem::path cacheRoot = repoRoot / L".runtime" / L"cache";
     const std::filesystem::path dragDir = cacheRoot / L"_editortest";

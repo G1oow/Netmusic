@@ -1,0 +1,291 @@
+# Netmusic VST 前端设计规范
+
+本文档定义 Netmusic VST 插件原生前端（Direct2D / DirectWrite / WIC）的设计语言、设计令牌、布局尺寸、组件样式、动效与交互规范，修改 UI 时以此为准。
+
+- 架构背景见 [ADR 0006](adr/0006-native-d2d-ui.md)。
+- 领域术语见 [CONTEXT.md](../CONTEXT.md)。
+- 代码实现集中在 `src/plugin/ui/nativeui.cpp`（`Pal::*` 令牌、`ComputeLayout`、`Render*`、`SubclassProc`）。
+
+---
+
+## 1. 设计定位与风格原则
+
+界面定位为**高反差工业黑胶 / 工作室硬件面板**，与宿主（FL Studio）深色工作流协调，同时避免「通用 AI 深色 SaaS」模板感：
+
+- **哑光炭黑 + 石墨灰 + 暖纸白 + 极克制信号朱红**：主操作/强调只用一种高饱和强调色（信号朱红 `#E63B2E`，呼应网易云与硬件采样键），其余大面积保持无彩深灰与高对比纸白排版。
+- **硬朗边角与结构线**：统一使用 `0–2px` 圆角、像素对齐 `1px` 结构描边、工业角标（`DrawCornerTicks`）与等宽技术标注（`CONSOLAS`）。
+- **排版与结构承担视觉层次**：依靠字号/字重/颜色/留白和分区线建立层级，不靠发光、玻璃拟态或柔和阴影。
+- **禁止事项（AI 模板味红线）**：
+  - 禁止黑紫/蓝青 SaaS 配色、彩色渐变、发光光晕与毛玻璃背景；
+  - 禁止 `8–32px` 大圆角卡片与胶囊式满屏 pill；禁止 `24–60px` 柔和投影（仅允许 `5px` 硬偏移实心阴影）；
+  - 禁止装饰性 ICON 框（圆形 `♪` 图标框、方形 `↓` 图标框、圆形提示图标等）；
+  - 禁止在 `Render*` 中硬编码新的基础颜色，必须引用 `Pal::*` 或从中派生；
+  - 禁止每帧通过 `SetWindowPos`/`ShowWindow` 反复挪动 Win32 原生子窗口来做动画。
+
+---
+
+## 2. 颜色令牌（`Pal::*`）
+
+定义位置：`src/plugin/ui/nativeui.cpp` 中 `namespace Pal`。
+
+### 2.1 基础色阶
+
+| 令牌 | 色值 | 用途 |
+|---|---|---|
+| `Pal::Bg` | `#0C0C0D` | 主窗口背景、窗口底色 |
+| `Pal::Surface` | `#141416` | 卡片、状态条、横幅、输入区容器、次级按钮底 |
+| `Pal::Elevated` | `#1B1B1F` | 悬停/按下/次级高亮底 |
+| `Pal::InputWell` | `#09090A` | 凹槽输入框、芯片、数据框底色 |
+| `Pal::Border` | `#2A2A2E` | 1px 分隔线与常规边框 |
+| `Pal::BorderStrong` | `#4A4A52` | 强描边、次级按钮/悬停边框、滑块/刻度 |
+
+### 2.2 文本色阶
+
+| 令牌 | 色值 | 用途 |
+|---|---|---|
+| `Pal::TextPrimary` | `#F3F3EF` | 标题、品牌字标、主数值、关键标签 |
+| `Pal::TextSecondary` | `#A4A4A0` | 正文、歌手名、说明、未激活标签 |
+| `Pal::TextTertiary` | `#6B6B68` | 提示文本、等宽技术标注、占位符 |
+
+### 2.3 强调与语义色
+
+| 令牌 | 色值 | 用途 |
+|---|---|---|
+| `Pal::Accent` | `#E63B2E` | 主按钮（解析）、焦点边框、进度填充、激活斜纹悬停边框、顶栏红标 |
+| `Pal::AccentStrong` | `#FF4F42` | 主按钮/保存按钮悬停态 |
+| `Pal::AccentMuted` | `#E63B2E` @ 14% | 强调淡底（兼容保留，默认优先用实心块与 1px 线） |
+| `Pal::OnAccent` | `#FFFFFF` | 强调色上的文字（主按钮、激活徽章） |
+| `Pal::Success` | `#34D399` | 已登录方块、已缓存标签、保存成功、LED 就绪 |
+| `Pal::Warning` | `#F5A623` | VIP/降级提示、WARN 横幅标签 |
+| `Pal::Danger` | `#EF4444` | 错误横幅、清理缓存警告、保存失败 |
+
+### 2.4 拖拽区斜纹专用色
+
+| 令牌 | 色值 | 用途 |
+|---|---|---|
+| `Pal::StripeDark` | `#0B0B0C` | 斜纹深底、激活铭牌底 |
+| `Pal::StripeLight` | `#ECECE7` | 斜纹浅条基础色（通过 `WithAlpha` 控透明度） |
+
+### 2.5 结构派生色（局部面板）
+
+| 场景 | 色值 | 说明 |
+|---|---|---|
+| 顶栏底 / 抽屉头 / 抽屉面板 | `#101012` / `#121214` | 与主背景形成 1 级阶梯 |
+| URL 前缀区底 | `#121215` | 与 `InputWell` 区分 |
+| 进度条轨道 | `#242428` | 3px 轨道底 |
+| 拖拽区激活斜纹底 | `#0D0D0F` | 仅比待机 `#0E0E10`/`#131316` 略深 |
+| 解析按钮禁用态 | 底 `#2D1B1A` / 字 `#8F6865` / 框 `#4A2826` | 降饱和朱红 |
+| 清理缓存悬停 | 底 `#2A1416` / 框 `#4A2628` | 暗红底 |
+
+---
+
+## 3. 排版体系
+
+`UiGraphics::Format(sizeDip, weight, flags)` 负责创建并缓存 `IDWriteTextFormat`。
+
+### 3.1 字体族
+
+- 界面字体：跟随 `config.font`，为空回退 `Segoe UI`；`zh-CN` 区域，CJK 由系统字体回退负责。
+- 等宽字体：`flags` 含 `32`（mono）时强制使用 `Consolas`，用于版本号、`URL` 前缀、数字标签、技术标注与路径。
+- 原生控件（`EDIT` / `COMBOBOX`）：`fontUi` 与 DirectWrite 排版一致使用 `config.font`（空则 `Segoe UI`），`lfWeight=FW_SEMIBOLD/NORMAL`，`CLEARTYPE_QUALITY`；单行链接框字号 `13px`，Cookie 多行框 `13px`，下拉项行高 `26px`、折叠框高 `32px`。
+
+### 3.2 `flags` 位掩码
+
+| 位 | 含义 |
+|---|---|
+| `1` | 自动换行（wrap） |
+| `2` | 单行省略号裁剪（ellipsis） |
+| `4` | 水平居中 |
+| `8` | 垂直居中 |
+| `16` | 右对齐 |
+| `32` | 等宽 `Consolas` |
+
+### 3.3 字号与字重层级
+
+| 角色 | 字号 (DIP) | 字重 | 等宽 |
+|---|---|---|---|
+| 品牌字标 `NETMUSIC` | 14.5 | 800 | 否 |
+| 曲目标题 | 18 | 700 | 否 |
+| 空态主标题 | 16 | 700 | 否 |
+| 拖拽区激活标题 | 13.5 | 700 | 否 |
+| 抽屉面板标题 | 13 | 700 | 是 |
+| 歌手 / 主正文 | 13 | 400 | 否 |
+| 解析按钮 | 12.5 | 700 | 否 |
+| 状态条阶段 / 空态标签 / Banner 正文 | 12 | 700 / 400 | 可选 |
+| 设置按钮 / 粘贴按钮 / 抽屉分组标签 / 保存与清理按钮 | 11.5–12 | 600–700 | 否 |
+| 提示说明 / 曲目备注 / 文件名 | 10.5–11.5 | 400 | 可选 |
+| 版本标注 / 徽章 / 标签 / URL 前缀 | 9.5–10.5 | 600–700 | 是 |
+
+---
+
+## 4. 布局与网格规范
+
+所有布局坐标为 **DIP（96 DPI 基准）**，运行时按 `scale = dpi / 96` 转换为像素。布局由 `ComputeLayout()` 统一计算所有 `r*` 矩形，命中检测（`HitTest`）与绘制读取同一组矩形。
+
+### 4.1 窗口与边距
+
+- 默认尺寸：`760 × 560`；最小约束：`560 × 460`（`EditorView::kMinWidth/kMinHeight`）。
+- 主水平外边距：`pad = 16`。
+- 主要间距阶梯：`4 / 6 / 8 / 10 / 12 / 14 / 16` DIP；列表项/区块垂直间隔 `12–16`。
+
+### 4.2 主界面自上而下分区
+
+| 区块 | 位置/高度 | 关键尺寸 |
+|---|---|---|
+| 顶栏 `Topbar` | `y=0..48` | 品牌 X=16；竖分隔线 X=brandRight+12；`设置` 按钮高 28、宽 ≥58；登录状态块距设置 8；缩放步进器位于登录状态块左侧 10，`−`/`+` 按钮 24×24，数值框（等宽 `100%`）宽 ≥42、高 28 |
+| 搜索行 `Search` | `top=62`，高 `38` | 输入框最小宽 `110`、高 `38`；`URL` 前缀宽 `40`；`×` 清除热区 `24×24`；`粘贴` 宽 ≥62；`解析` 宽 ≥78；三块水平间距各 `6`；原生 `EDIT` 覆盖框内绝大部分（左=前缀+2、右=框右−30、上下各缩 4，高 30 DIP），文本左右内边距 8/6 DIP |
+| 状态条 `Status`（仅 `busy`） | 紧接搜索行下 `+12`，高 `52` | 左侧 `3px` 朱红竖条；进度轨位于 `top+35..38`（高 `3px`）；取消按钮高 `26` |
+| 横幅 `Banner`（可选） | 状态条/搜索行下 | 最小高 `36`，上限 `150`；左侧 `3px` 语义色条 + 58px 标签列；右侧关闭热区 `22×20` |
+| 主内容区 | 剩余可用高度 `avail`（最小 `120`） | 见下述待机/已解析面板 |
+| 底部栏 `Footer` | 贴底高 `26` | 左：5×5 状态方块 + 状态文本（56% 宽）；右：运行时目录等宽右对齐 |
+
+### 4.3 待机面板（无曲目）
+
+- 面板高 `clamp(126, (avail-12)*0.47, 188)`，内边距 `20`，四角 `7px` 角标。
+- 内部自上而下：`01 // STANDBY`（左）与 `NETEASE AUDIO DECK`（右）→ 主标题 → 2 行内说明 → 底部规格分隔线（`FORMAT: ORIGINAL · DRAG: CF_HDROP · PASS-THROUGH: 2 IN / 2 OUT`）。
+
+### 4.4 已解析曲目卡（`hasTrack`）
+
+- 卡片高度 `max(cover 112 + 28, 信息列高 + 26, 124)`，上限 `avail - 110`。
+- 左侧 `2px` 朱红竖条 + 四角角标；封面 `112×112`（距左/上 `14`，垂直居中），封面右下角叠放品质徽章。
+- 信息列 `infoX = pad + 14 + 112 + 16`：标签（`01 // TRACK LOADED`）→ 标题（最多 2 行，高 22–46）→ 歌手 → 专辑（`ALBUM //`）→ 元信息芯片行（时长、大小、已缓存、降级）→ 可选备注。
+- 芯片：底 `InputWell`、`1px` 边框、高 `19`、水平内边距 `7`、间距 `6`。
+
+### 4.5 拖拽区（`Drop Zone`）
+
+- 紧接曲目卡/待机面板下方 `+12`，延伸至内容区底部，最小高 `72`。
+- 激活态中央铭牌：宽 `clamp(200, max(360, zoneW*0.58), zoneW-28)`；高 `clamp(48, idealH, zoneH-16)`（`zoneH < 118` 时 `idealH=64`，否则 `96`）。
+- 铭牌硬偏移阴影 `(+5, +5)` 纯黑 72%；内部文件条高 `28`（紧凑态 `24`），底 `Pal::Surface` + 顶 `1px` 分隔线。
+- 铭牌内排布：标签栏（`拖拽区` 左，`DRAG READY`/`CLICK / DRAG`/`COPIED`/`DRAGGING` 标签右）→ 说明行（≥118 高时显示）→ 文件条（左文件名，右大小）。
+
+### 4.6 设置抽屉（`Drawer`）
+
+- 宽度 `min(346, W * 0.88)`，头部高 `48`，主体水平内边距 `18`。
+- 自顶向下：`01 登录态 Cookie`（编辑框高 84 + 提示）→ `02 音质档位`（Combo 高 34 + 提示）→ `03 界面字体`（Combo 高 34 + 提示）→ `04 运行时目录`（只读等宽框）→ 按钮行（`保存设置` 56% / `清理缓存` 44%，间距 10，高 34）→ 保存状态文本。
+- 内容超出窗口高度时支持鼠标滚轮滚动，右侧显示 `3px` 滑块。
+
+### 4.7 界面缩放（`config.zoom`）
+
+- 范围 `80–150`（整数百分比，步进 `10`，默认 `100`），保存在 `.runtime\config.json` 的 `"zoom"` 字段；非法值回退 `100`。
+- 有效缩放系数 `scale = (dpi / 96) × (zoom / 100)`，统一作用于：布局 `W/H = px / scale`、鼠标坐标换算 `px / scale`、`MoveDip` 原生控件定位与尺寸、`HFONT` 字号（`MulDiv(sizeDip, EffDpi, 96)`）、D2D 渲染目标 `SetDpi(EffDpi)`、Combo 行高与 EDIT 内边距。
+- 顶栏控件（`rZoomOut` / `rZoomValue` / `rZoomIn`）：悬停/按下沿用次级按钮态（`Elevated` / `Surface` + 按下 `+1px`）；到达边界（`80%`/`150%`）时对应按钮文字降为 `TextTertiary` 且不响应点击。
+- 点击即时生效（`ApplyZoom`：重算 `SyncScale` → `ApplyControlMetrics` → `ApplyFonts` → `EnsureLayout` → `UpdateChildren` → 重绘），footer 提示 `界面缩放 N%`，日志 `event=zoom value=<N> layout=<W>x<H> px=<pxW>x<pxH>`；保存失败回退并显示错误横幅。
+- 极端组合（最小窗口 `560×460` + 高缩放）允许内容受窗口高度裁剪；调大宿主窗口即可完整显示。
+
+---
+
+## 5. 形状、描边与装饰
+
+- **圆角**：按钮、输入框、标签统一 `2px`（`FillRound`/`StrokeRound` 半径 `2`），其余区域 `0px` 直角。禁止 >2px 圆角（除旧兼容外不再使用）。
+- **描边宽度**：
+  - 常规边框与分隔线：`1px`；
+  - 焦点/激活边框：`1.5px`；
+  - 悬停/拖拽高亮：`1.5–2px`。
+- **状态表达**：用 `3px` 左侧色条（横幅、状态条）+ `1px` 边框 + 标签/色块，不使用发光光晕或彩色投影。
+- **角标**：卡片/空态面板/顶角使用 `7px` 长 `1px` 宽的 `DrawCornerTicks`，仅作工业测绘感点缀。
+- **按钮按压反馈**：按下时 `top/bottom +1px`（`pr.top += 1.f` 类似），不使用缩放/弹跳动画。
+- **无 ICON 框原则**：顶栏不使用图标框，空态不用圆框 `♪`，拖拽区不用 `↓` 方框，横幅不用圆形 `!`/`i` 图标。状态指示用 `5×5` 方块 LED 或小文字标签替代。
+
+---
+
+## 6. 动效与渲染性能规范
+
+### 6.1 拖拽区斜纹滚动（`kTimerDropAnim`）
+
+| 参数 | 规范值 |
+|---|---|
+| 斜纹角度与方向 | 45° 反斜线（`\`）；相位增加时自上而下滚动 |
+| 斜纹周期 `kStripePeriodY` | `28` DIP（未解析态同为 28，但为静态） |
+| 线宽 | `periodY * 0.5 * 0.70710678`（保证正投影宽度等于半周期） |
+| 待机态（未解析） | 静态斜纹：底 `#0E0E10`、亮 `#131316`，虚线边框，文字 `拖拽区 // STANDBY` |
+| 激活态（解析成功） | 底 `#0D0D0F`、亮色 `WithAlpha(Pal::StripeLight, 0.08f)`；悬停/拖拽时 `0.14f` |
+| 滚动速度 | 默认 `28 px/s`；悬停 `48 px/s`；拖拽中 `72 px/s` |
+| 刷新节拍 | 16 ms 定时器；用 `QueryPerformanceCounter`（`NowSeconds`）算 `dt`，限制最大步长 `0.1s` |
+| 启停 | `SyncDropTimer()`：`hasTrack && !trFilePath.empty()` 时启动，清理缓存/销毁时停止 |
+
+### 6.2 设置抽屉过渡动画（`kTimerDrawer`）
+
+- 时长：`max(0.06s, 0.19s × |target - from|)`（随距离自适应）。
+- 缓动：三次方 ease-out（`1 - (1-k)^3`），`NowSeconds()`（QPC）按真实时间推进，丢帧不改变总时长。
+- 节拍：15 ms `SetTimer`；动画期间 `timeBeginPeriod(1)`（结束/销毁时配对 `timeEndPeriod(1)`），避免 `WM_TIMER` 被 15.6 ms 系统节拍量化。每帧 `RedrawWindow(RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE | RDW_NOCHILDREN)` 立即出帧（不等队列），末帧重绘含子窗口。
+- 斜纹定时器（`kTimerDropAnim`）在 `animating || drawerAnim >= 0.999` 时跳过相位推进与重绘，避免与抽屉动画重复 `InvalidateRect`。
+- **防卡顿核心规则**：动画期间**不移动/不显示**原生 Win32 子窗口；`UpdateChildren()` 仅在非动画且 `settingsOpen && !animating && drawerAnim >= 0.999`（`DrawerControlsReady()`）时显示真实 `EDIT`/`COMBOBOX`；动画过程由 D2D 直接绘制占位预览（Cookie 文本预览、Combo 当前文本 + `▾`）。
+- 遮罩：`#000000` @ `0.68 × a` 全屏压暗；抽屉从右侧 `W - drawerWidth × a` 滑入。
+
+### 6.3 渲染性能约束
+
+- 每帧通过 `ScopedSolidBrush` 复用 `ID2D1HwndRenderTarget` 绑定的唯一 `ID2D1SolidColorBrush`（只做 `SetColor`），禁止在绘制辅助函数内每帧创建/销毁画刷。
+- 启用 `D2D1_PRESENT_OPTIONS_IMMEDIATELY`，避免与宿主垂直同步时额外增加一帧延迟。
+- `ID2D1StrokeStyle* dashStyle`、所有 `IDWriteTextFormat`、封面位图均缓存复用；仅在 `D2DERR_RECREATE_TARGET` 时重建。
+- 构建必须为 Release（`/O2 /DNDEBUG /DRELEASE=1`）；性能问题应先排查上述渲染/子窗口操作，而非归因于 Debug/Release。
+
+---
+
+## 7. 交互规范
+
+### 7.1 鼠标与热区
+
+- 命中顺序（`HitTest`）：抽屉层（`WScrim` → `WSettingsClose` → `WSave` → `WClearCache` → `WCookieBox`）→ 主界面（`WZoomOut` → `WZoomIn` → `WSettings` → `WParse` → `WPaste` → `WClear` → `WLinkBox` → `WCancel` → `WBannerClose` → `WDrop`）。
+- 指针样式（`WM_SETCURSOR` + `CursorFor`）：
+  - 可点击控件：`IDC_HAND`；
+  - 输入框整区（`WLinkBox`、`WCookieBox`）：`IDC_IBEAM`。
+- **URL 输入框整框可点**：原生 `EDIT` 覆盖 URL 框内大部分面积（前缀右侧到 `×` 左侧、上下各留 4 DIP，高 30 DIP），点框内文字区即原生 EDIT 命中；`WLinkBox` 仍覆盖前缀 `URL` 和余下边距，点击后聚焦 `editLink`，用 `EM_CHARFROMPOS` / `EM_SETSEL` 根据鼠标 X/Y 将插入符定位到对应字符（点击左/右端则定位首/尾）；Cookie 输入框同理。
+- `WClear`（仅输入非空时生效）清空输入并将焦点移回 `editLink`。
+- 悬停状态仅在变化时触发重绘（`UpdateHover` / `OnMouseLeave`）。
+
+### 7.2 键盘与剪贴板
+
+- 原生 `EDIT`（链接框与 Cookie 框）通过 `SubclassProc` 显式支持：
+  - `Ctrl+A` 全选（`EM_SETSEL(0, -1)`）：`WM_KEYDOWN` 用 `GetKeyState | GetAsyncKeyState` 判定 Ctrl/Alt，同时支持翻译后的 `WM_CHAR 0x01` 兜底（宿主吞掉 `WM_KEYDOWN` 时仍生效）；链接框双击同样全选。
+  - `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+Z`（发送 `WM_COPY`/`WM_CUT`/`WM_PASTE`/`WM_UNDO`）
+  - 拦截对应 `WM_CHAR` 控制字符（`0x03`/`0x16`/`0x18`/`0x1A`）防止提示音。
+- 链接框 `Enter` 触发 `StartResolve()`；`Esc` 关闭抽屉/隐藏横幅。
+- 链接框拦截 `WM_PASTE`：读取剪贴板文本并用 `SanitizeSingleLine` 清洗为单行（换行/制表转空格 + Trim）后再 `EM_REPLACESEL`。
+- 「粘贴」按钮（`PasteLinkAction`）：读取剪贴板 `CF_UNICODETEXT`，清洗后填入 URL 框，焦点与插入符置尾；剪贴板为空或不可读时显示提示横幅并聚焦输入框。
+- 组合框（品质/字体）：`CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED`，子类化拦截点击/Enter/Space/F4/上下键展开；自绘列表项使用 `Pal::Elevated` / `Pal::Surface`、选中项左侧 `3px` 朱红竖条、焦点态 `1px` 朱红边框。
+
+### 7.3 拖拽区
+
+- 待机态（未解析）：仅展示提示文案，不可交互。
+- 激活态（解析成功且缓存文件存在）提供两种交互：
+  - **单击**：`WM_LBUTTONDOWN` 记录按下点并捕获鼠标；`WM_LBUTTONUP` 时位移未超过系统拖动阈值（`SM_CXDRAG` / `SM_CYDRAG`）→ `CopyDropFileToClipboard()` 调用 `Drag::CopyFilesToClipboard` 将缓存音频以 `CF_HDROP` + `Preferred DropEffect = COPY` 写入剪贴板（等价资源管理器「复制文件」，可在 FL Studio 轨道/播放列表 `Ctrl+V` 粘贴）；footer 提示 `已复制音频文件到剪贴板 · 在 FL Studio 轨道按 Ctrl+V 粘贴`，铭牌标签 `COPIED` 显示 1.2s，日志 `event=copy-file ok=1 file=<名>`。
+  - **按住拖拽**：`WM_MOUSEMOVE` 位移超过阈值 → 释放捕获并 `StartDrag()` 走 OLE 拖拽（`Drag::DoDragFiles`），数据格式 `CF_HDROP` + `Preferred DropEffect = COPY`。
+  - 两条路径共用 `ValidateDropFile()`：文件必须存在且位于 `.runtime\cache\` 目录内，否则拒绝并横幅提示。
+- 拖拽期间 `dragging=true`：斜纹加速至 `72 px/s`，铭牌标签变为 `DRAGGING`，底部状态提示同步更新；悬停标签 `CLICK / DRAG`。
+- 宿主动作说明：VST3 与 FL Studio 不提供「直接写入宿主空轨道/Playlist」接口，单击落地为本地剪贴板文件（`CF_HDROP`），不模拟宿主窗口操作。
+
+### 7.4 状态与反馈
+
+- 主状态机：`待机` → `解析中`（阶段：解析链接 / 获取曲目详情 / 获取音频地址 / 下载音频，可取消）→ `成功`（曲目卡 + 激活拖拽区 + 封面后台加载）→ `失败/警告/信息`（横幅 + footer 状态）。
+- 成功态：隐藏横幅，footer 显示 `解析完成 · 可将音频拖入 FL Studio`，启动拖拽区斜纹定时器。
+- 取消/失败分类（`cancel`/`vip`/`busy`/`parse`/`api`/`network`/`download`）各自映射对应横幅等级（0 错误 / 1 警告 / 2 信息）与 footer 文案。
+- 进度：下载阶段显示百分比与字节数（等宽）；未知总量时显示 28% 宽的不确定滑块（1150ms 周期）。
+
+---
+
+## 8. 资源与验证规范
+
+- 字体族动态枚举（`fonts.cpp`，`EnumFontFamiliesExW`），切换后通过 `ApplyFonts()` 重建 `HFONT` 与 `IDWriteTextFormat` 缓存。
+- 封面：后台线程 WinHTTP 下载 + WIC 解码（BGRA 预乘），主线程建位图并居中方形裁切（`PushAxisAlignedClip`）；无封面时显示 `Pal::InputWell` 底 + 对角细线 + `COVER` 标注。
+- 快照与回归验证（`build/editortest.exe`）：
+  - 设置 `NETMUSIC_BRIDGE_LOG` 记录 `native-create/layout/fonts/controls/native-ready/open-settings/saveSettings/clearCache/fetchResult/drag-*/copy-file/zoom/snapshot` 等事件；
+  - `NETMUSIC_SNAPSHOT` 写出待机态 PNG（`build/native-ui-snapshot.png`）；
+  - 通过 `kMsgPreviewTrack` 触发解析成功态，两次采样 `build/native-ui-active.png` 应不同，验证斜纹滚动生效；
+  - 验证原生 `EDIT`/`ComboBox` 数量与抽屉开关可见性、`CF_HDROP` 数据对象（`Drag::CreateDataObject` 与单击复制后的剪贴板 `CF_HDROP`）；
+  - URL 框：原生 `EDIT` 高度 ≥ 28 px；点击前缀/边距（宿主 `WLinkBox` 命中）后 `GetFocus() == editLink`；`WM_CHAR 0x01` 触发全选；
+  - 单击拖拽区中心：日志出现 `event=copy-file ok=1`，不出现 `event=drag-start`，剪贴板 `CF_HDROP` 暴露缓存路径；
+  - `kMsgZoom`（±1 步 = ±10%，不写 config）：`event=zoom value=110 layout=713x510 px=784x561`，EDIT 高度随缩放变化；`-1` 步恢复 `layout=784x561`。
+
+---
+
+## 9. 修改前端时的检查清单
+
+- [ ] 新增颜色只从 `Pal::*` 派生，未在 `Render*` 里引入未经规范的随机色值/渐变/发光。
+- [ ] 未重新引入大圆角（>2px）、胶囊按钮、柔和投影或装饰性 ICON 框。
+- [ ] 布局改动同步更新 `ComputeLayout()` 与 `HitTest()`，热区不小于可视控件范围。
+- [ ] 输入框支持整框点击（原生 `EDIT` 覆盖框内大部分 + `WLinkBox` 覆盖前缀/边距）、`Ctrl+A/C/X/V`（`WM_CHAR 0x01` 兜底），粘贴路径经过单行清洗。
+- [ ] 拖拽区单击复制 `CF_HDROP` 到剪贴板、按住超过拖动阈值才进入 OLE 拖拽，两条路径共用缓存目录校验。
+- [ ] 动效使用高精度计时与立即绘制、缓存画刷；动画期间不每帧移动原生子窗口，不让斜纹定时器与抽屉动画重复重绘。
+- [ ] 缩放改动同步覆盖布局、鼠标换算、原生控件尺寸/字号、D2D `SetDpi`、Combo 行高与 EDIT 内边距，并写入 `config.zoom`。
+- [ ] 运行 `node scripts/build.mjs`、`build\probe.exe`、`build\editortest.exe` 全部通过，并检查新快照。
+- [ ] 确认 `git status` 未纳入 `.toolchain/`、`.runtime/`、`dist/`、`build/`。

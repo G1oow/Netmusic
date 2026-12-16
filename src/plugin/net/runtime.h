@@ -23,9 +23,14 @@ struct Config
     std::wstring cookie;              // "MUSIC_U=...; __csrf=..." (normalised)
     std::wstring quality = L"lossless"; // lossless | exhigh | standard
     std::wstring font;                // font family; empty = system default
+    int zoom = 100;                   // UI zoom percent (kZoomMin..kZoomMax, step kZoomStep)
 
     static Config Load ();
     bool Save (std::wstring* error = nullptr) const;
 };
+
+inline constexpr int kZoomMin = 80;
+inline constexpr int kZoomMax = 150;
+inline constexpr int kZoomStep = 10;
 
 } // namespace Netmusic

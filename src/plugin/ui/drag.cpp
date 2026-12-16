@@ -281,6 +281,34 @@ private:
     std::atomic<ULONG> refs_ {1};
 };
 
+HGLOBAL MakeHdropGlobal (const std::vector<std::wstring>& paths)
+{
+    size_t totalChars = 1; // terminating empty string
+    for (const auto& p : paths)
+        totalChars += p.size () + 1;
+    const SIZE_T bytes = sizeof (DROPFILES) + totalChars * sizeof (wchar_t);
+    HGLOBAL global = GlobalAlloc (GHND, bytes);
+    if (! global)
+        return nullptr;
+    auto* df = static_cast<DROPFILES*> (GlobalLock (global));
+    if (! df)
+    {
+        GlobalFree (global);
+        return nullptr;
+    }
+    df->pFiles = sizeof (DROPFILES);
+    df->fWide = TRUE;
+    wchar_t* dst = reinterpret_cast<wchar_t*> (reinterpret_cast<char*> (df) + sizeof (DROPFILES));
+    for (const auto& p : paths)
+    {
+        std::memcpy (dst, p.c_str (), (p.size () + 1) * sizeof (wchar_t));
+        dst += p.size () + 1;
+    }
+    *dst = 0;
+    GlobalUnlock (global);
+    return global;
+}
+
 } // namespace
 
 IDataObject* CreateDataObject (const std::vector<std::wstring>& paths)
@@ -303,6 +331,44 @@ HRESULT DoDragFiles (const std::vector<std::wstring>& paths, DWORD* effect)
     if (effect)
         *effect = dropEffect;
     return hr;
+}
+
+bool CopyFilesToClipboard (const std::vector<std::wstring>& paths, HWND owner)
+{
+    if (paths.empty ())
+        return false;
+    if (! OpenClipboard (owner))
+        return false;
+    bool ok = false;
+    do
+    {
+        if (! EmptyClipboard ())
+            break;
+        HGLOBAL hdrop = MakeHdropGlobal (paths);
+        if (! hdrop)
+            break;
+        if (! SetClipboardData (CF_HDROP, hdrop))
+        {
+            GlobalFree (hdrop);
+            break;
+        }
+        if (const UINT effectFormat = DropEffectFormat ())
+        {
+            HGLOBAL effect = GlobalAlloc (GHND, sizeof (DWORD));
+            if (! effect)
+                break;
+            if (auto* value = static_cast<DWORD*> (GlobalLock (effect)))
+            {
+                *value = DROPEFFECT_COPY;
+                GlobalUnlock (effect);
+            }
+            if (! SetClipboardData (effectFormat, effect))
+                GlobalFree (effect);
+        }
+        ok = true;
+    } while (false);
+    CloseClipboard ();
+    return ok;
 }
 
 } // namespace Netmusic::Drag
