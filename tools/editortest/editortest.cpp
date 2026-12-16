@@ -44,6 +44,9 @@ constexpr UINT kMsgSnapshot = WM_APP + 0x62;
 constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
 constexpr UINT kMsgZoom = WM_APP + 0x64;
 constexpr UINT kHostCtrlACommand = 0x7001;
+constexpr UINT kHostBackCommand = 0x7002;
+constexpr UINT kHostDeleteCommand = 0x7003;
+constexpr UINT kHostEnterCommand = 0x7004;
 HWND gHostWnd = nullptr;
 HACCEL gHostAccel = nullptr; // FL-like host accelerator table that would steal Ctrl+A
 int gAccelHits = 0;
@@ -120,7 +123,7 @@ void PumpFor (int ms)
 
 LRESULT CALLBACK HostWndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (msg == WM_COMMAND && LOWORD (wp) == kHostCtrlACommand)
+    if (msg == WM_COMMAND && LOWORD (wp) >= kHostCtrlACommand && LOWORD (wp) <= kHostEnterCommand)
     {
         ++gAccelHits;
         return 0;
@@ -191,8 +194,8 @@ struct ChildInfo
     int combos = 0;
     int visibleEdits = 0;
     int visibleCombos = 0;
-    int visibleMultiEdits = 0;
-    int visibleSingleEdits = 0;
+    int visibleLinkEdits = 0;
+    int visibleCookieEdits = 0;
 };
 
 BOOL CALLBACK EnumChildrenProc (HWND child, LPARAM lp)
@@ -205,18 +208,20 @@ BOOL CALLBACK EnumChildrenProc (HWND child, LPARAM lp)
     if (std::wcscmp (cls, L"Edit") == 0)
     {
         ++info->edits;
-        const LONG_PTR style = GetWindowLongPtrW (child, GWL_STYLE);
-        if (style & ES_MULTILINE)
-            info->cookieEdit = child;
-        else
+        // The link EDIT is deliberately created multiline (single-line-looking, EM_SETRECTNP centred),
+        // so identify the two EDIT controls by their dialog IDs instead of the multiline style.
+        const int id = GetDlgCtrlID (child);
+        if (id == 101)
             info->linkEdit = child;
+        else if (id == 104)
+            info->cookieEdit = child;
         if (IsWindowVisible (child))
         {
             ++info->visibleEdits;
-            if (style & ES_MULTILINE)
-                ++info->visibleMultiEdits;
-            else
-                ++info->visibleSingleEdits;
+            if (child == info->linkEdit || id == 101)
+                ++info->visibleLinkEdits;
+            if (child == info->cookieEdit || id == 104)
+                ++info->visibleCookieEdits;
         }
     }
     else if (std::wcscmp (cls, L"ComboBox") == 0)
@@ -356,11 +361,20 @@ int main ()
     if (! hwnd)
         return 7;
     gHostWnd = hwnd;
-    ACCEL hostAccel[1] {};
+    ACCEL hostAccel[4] {};
     hostAccel[0].fVirt = FCONTROL | FVIRTKEY;
     hostAccel[0].key = 'A';
     hostAccel[0].cmd = kHostCtrlACommand;
-    gHostAccel = CreateAcceleratorTableW (hostAccel, 1);
+    hostAccel[1].fVirt = FVIRTKEY;
+    hostAccel[1].key = VK_BACK;
+    hostAccel[1].cmd = kHostBackCommand;
+    hostAccel[2].fVirt = FVIRTKEY;
+    hostAccel[2].key = VK_DELETE;
+    hostAccel[2].cmd = kHostDeleteCommand;
+    hostAccel[3].fVirt = FVIRTKEY;
+    hostAccel[3].key = VK_RETURN;
+    hostAccel[3].cmd = kHostEnterCommand;
+    gHostAccel = CreateAcceleratorTableW (hostAccel, 4);
     ShowWindow (hwnd, SW_SHOW);
     UpdateWindow (hwnd);
 
@@ -416,7 +430,7 @@ int main ()
     check (children.host != nullptr, "native UI child window present");
     check (children.edits == 2, "two native EDIT controls exist");
     check (children.combos == 2, "two native ComboBox controls exist");
-    check (children.visibleSingleEdits == 1 && children.visibleMultiEdits == 0,
+    check (children.visibleLinkEdits == 1 && children.visibleCookieEdits == 0,
            "link EDIT visible, cookie EDIT hidden while settings closed");
 
     if (children.host)
@@ -424,12 +438,12 @@ int main ()
         SendMessageW (children.host, kMsgOpenSettings, 1, 0);
         PumpFor (500);
         children = CollectChildren (hwnd);
-        check (children.visibleMultiEdits == 1 && children.visibleSingleEdits == 0,
+        check (children.visibleCookieEdits == 1 && children.visibleLinkEdits == 0,
                "settings drawer shows the cookie EDIT control");
         SendMessageW (children.host, kMsgOpenSettings, 0, 0);
         PumpFor (500);
         children = CollectChildren (hwnd);
-        check (children.visibleSingleEdits == 1 && children.visibleMultiEdits == 0,
+        check (children.visibleLinkEdits == 1 && children.visibleCookieEdits == 0,
                "closing settings restores the link EDIT");
     }
 
@@ -443,6 +457,24 @@ int main ()
         const int linkH = static_cast<int> (linkRc.bottom - linkRc.top);
         check (linkH >= 28 && linkW >= 400, "URL EDIT fills the box (native hit target >= 28px tall)");
         std::printf ("[editortest] link EDIT rect: %dx%d px\n", linkW, linkH);
+
+        const LONG_PTR linkStyle = GetWindowLongPtrW (children.linkEdit, GWL_STYLE);
+        check ((linkStyle & ES_MULTILINE) != 0 && (linkStyle & ES_AUTOHSCROLL) != 0 &&
+                   (linkStyle & ES_WANTRETURN) == 0,
+               "URL EDIT uses single-line-looking multiline style (no wrap / no return)");
+        RECT fmtRect {};
+        SendMessageW (children.linkEdit, EM_GETRECT, 0, reinterpret_cast<LPARAM> (&fmtRect));
+        check (fmtRect.left >= 6 && fmtRect.top >= 3,
+               "URL EDIT formatting rect adds left margin + vertical centring");
+        std::printf ("[editortest] link EDIT fmt: left=%ld top=%ld right=%ld bottom=%ld\n", fmtRect.left,
+                     fmtRect.top, fmtRect.right, fmtRect.bottom);
+        SetWindowTextW (children.linkEdit,
+                        L"https://music.163.com/song?id=1333340512&userid=1234567890&from=plugin&extra=abcdefghijklmnopqrstuvwxyz");
+        const long long lineCount =
+            static_cast<long long> (SendMessageW (children.linkEdit, EM_GETLINECOUNT, 0, 0));
+        check (lineCount == 1, "long URL stays on a single line (no wrapping)");
+        SetWindowTextW (children.linkEdit, L"");
+        PumpFor (20);
 
         SetFocus (children.host);
         const LPARAM padPoint = MAKELPARAM (30, 80); // URL prefix strip, outside the EDIT
@@ -491,6 +523,57 @@ int main ()
             check (hostStart == 0 && hostEnd == 40,
                    "Ctrl+A selects all while host accelerator table would steal it");
             check (gAccelHits == 0, "plugin swallows Ctrl+A before host accelerator fires");
+
+            auto sendKey = [&] (WORD vk) {
+                INPUT ev[2] {};
+                ev[0].type = INPUT_KEYBOARD;
+                ev[0].ki.wVk = vk;
+                ev[1].type = INPUT_KEYBOARD;
+                ev[1].ki.wVk = vk;
+                ev[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput (2, ev, sizeof (INPUT));
+            };
+            auto editText = [&] () {
+                return WideToUtf8 ([&] () {
+                    const int n = GetWindowTextLengthW (children.linkEdit);
+                    std::wstring t (static_cast<size_t> (n) + 1, L'\0');
+                    const int got = GetWindowTextW (children.linkEdit, t.data (), n + 1);
+                    t.resize (static_cast<size_t> (got));
+                    return t;
+                } ());
+            };
+
+            // Backspace / Delete / Enter would also be stolen by the host accelerator table; the
+            // thread WH_KEYBOARD hook replays them on the focused EDIT locally.
+            SetWindowTextW (children.linkEdit, L"abcd");
+            SetFocus (children.linkEdit);
+            SendMessageW (children.linkEdit, EM_SETSEL, 4, 4);
+            gAccelHits = 0;
+            PumpFor (40);
+            sendKey (VK_BACK);
+            PumpFor (120);
+            check (editText () == "abc", "Backspace deletes text while host accelerator table would steal it");
+            check (gAccelHits == 0, "plugin swallows Backspace before host accelerator fires");
+
+            SendMessageW (children.linkEdit, EM_SETSEL, 0, 0);
+            gAccelHits = 0;
+            PumpFor (40);
+            sendKey (VK_DELETE);
+            PumpFor (120);
+            check (editText () == "bc", "Delete removes the character at the caret");
+            check (gAccelHits == 0, "plugin swallows Delete before host accelerator fires");
+
+            SetWindowTextW (children.linkEdit, L"not-a-link");
+            SetFocus (children.linkEdit);
+            gAccelHits = 0;
+            PumpFor (40);
+            sendKey (VK_RETURN);
+            const bool resolved = PumpUntil (
+                [&] () { return readLog ().find ("event=fetchResult ok=0") != std::string::npos; }, 5000);
+            check (resolved, "Enter in the URL EDIT triggers resolve");
+            check (gAccelHits == 0, "plugin swallows Enter before host accelerator fires");
+            SendMessageW (children.linkEdit, WM_KEYDOWN, VK_ESCAPE, 0); // hide the resolve banner again
+            PumpFor (40);
         }
         SetWindowTextW (children.linkEdit, L"");
         PumpFor (20);

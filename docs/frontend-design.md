@@ -133,7 +133,7 @@
 | 区块 | 位置/高度 | 关键尺寸 |
 |---|---|---|
 | 顶栏 `Topbar` | `y=0..48` | 品牌 X=16；竖分隔线 X=brandRight+12；`设置` 按钮高 28、宽 ≥58；登录状态块距设置 8；缩放步进器位于登录状态块左侧 10，`−`/`+` 按钮 24×24，数值框（等宽 `100%`）宽 ≥42、高 28 |
-| 搜索行 `Search` | `top=62`，高 `38` | 输入框最小宽 `110`、高 `38`；`URL` 前缀宽 `40`；`×` 清除热区 `24×24`；`粘贴` 宽 ≥62；`解析` 宽 ≥78；三块水平间距各 `6`；原生 `EDIT` 覆盖框内绝大部分（左=前缀+2、右=框右−30、上下各缩 4，高 30 DIP），文本左右内边距 8/6 DIP |
+| 搜索行 `Search` | `top=62`，高 `38` | 输入框最小宽 `110`、高 `38`；`URL` 前缀宽 `40`；`×` 清除热区 `24×24`；`粘贴` 宽 ≥62；`解析` 宽 ≥78；三块水平间距各 `6`；原生 `EDIT` 覆盖框内绝大部分（左=前缀+2、右=框右−30、上下各缩 4，高 30 DIP）；该 EDIT 以 `ES_MULTILINE | ES_AUTOHSCROLL`（无 `ES_WANTRETURN`）模拟单行并用 `EM_SETRECTNP` 垂直居中文本（左右内边距 8/6 DIP、上内边距 `(h − tmHeight)/2`），空态占位文案由 EDIT 子类 `WM_PAINT` 用同一字体与格式矩形自绘（仅未聚焦且为空时显示），不再使用原生 cue banner |
 | 状态条 `Status`（仅 `busy`） | 紧接搜索行下 `+12`，高 `52` | 左侧 `3px` 朱红竖条；进度轨位于 `top+35..38`（高 `3px`）；取消按钮高 `26` |
 | 横幅 `Banner`（可选） | 状态条/搜索行下 | 最小高 `36`，上限 `150`；左侧 `3px` 语义色条 + 58px 标签列；右侧关闭热区 `22×20` |
 | 主内容区 | 剩余可用高度 `avail`（最小 `120`） | 见下述待机/已解析面板 |
@@ -229,7 +229,7 @@
 - 指针样式（`WM_SETCURSOR` + `CursorFor`）：
   - 可点击控件：`IDC_HAND`；
   - 输入框整区（`WLinkBox`、`WCookieBox`）：`IDC_IBEAM`。
-- **URL 输入框整框可点**：原生 `EDIT` 覆盖 URL 框内大部分面积（前缀右侧到 `×` 左侧、上下各留 4 DIP，高 30 DIP），点框内文字区即原生 EDIT 命中；`WLinkBox` 仍覆盖前缀 `URL` 和余下边距，点击后聚焦 `editLink`，用 `EM_CHARFROMPOS` / `EM_SETSEL` 根据鼠标 X/Y 将插入符定位到对应字符（点击左/右端则定位首/尾）；Cookie 输入框同理。
+- **URL 输入框整框可点**：原生 `EDIT` 覆盖 URL 框内大部分面积（前缀右侧到 `×` 左侧、上下各留 4 DIP，高 30 DIP），点框内文字区即原生 EDIT 命中；`WLinkBox` 仍覆盖前缀 `URL` 和余下边距，点击后聚焦 `editLink`，用 `EM_CHARFROMPOS` / `EM_SETSEL` 根据鼠标 X/Y 将插入符定位到对应字符（点击左/右端则定位首/尾）；Cookie 输入框同理。链接框 EDIT 为 `ES_MULTILINE | ES_AUTOHSCROLL`（无 `ES_WANTRETURN`、无滚动条），长链接单行横向滚动（`EM_GETLINECOUNT == 1`），`ApplyLinkEditFormatting()` 通过 `EM_SETRECTNP` 设置左右边距与垂直居中，占位文案（`kLinkPlaceholder`）在 `WM_PAINT` 中用 `fontUi` 在格式矩形内 `DrawTextW` 绘制：与输入文字同字体、同矩形，因此提示与文字位置完全一致；占位仅在文本为空且未聚焦时显示（聚焦/输入后随 `EN_CHANGE`、`WM_SETFOCUS`/`WM_KILLFOCUS` 触发的 `InvalidateRect(editLink)` 更新）。
 - `WClear`（仅输入非空时生效）清空输入并将焦点移回 `editLink`。
 - 悬停状态仅在变化时触发重绘（`UpdateHover` / `OnMouseLeave`）。
 
@@ -239,7 +239,12 @@
   - `Ctrl+A` 全选（`EM_SETSEL(0, -1)`）：`WM_KEYDOWN` 用 `GetKeyState | GetAsyncKeyState` 判定 Ctrl/Alt，同时支持翻译后的 `WM_CHAR 0x01` 兜底（宿主吞掉 `WM_KEYDOWN` 时仍生效）；链接框双击同样全选。
   - `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+Z`（发送 `WM_COPY`/`WM_CUT`/`WM_PASTE`/`WM_UNDO`）
   - 拦截对应 `WM_CHAR` 控制字符（`0x03`/`0x16`/`0x18`/`0x1A`）防止提示音。
-- **宿主热键抢占防护（FL Studio 的 `TranslateAccelerator`/全局热键）**：FL 的消息循环在分发前处理加速键，会把聚焦 EDIT 的 `Ctrl+A`（以及 `Ctrl+C/X/V/Z`）直接透传给 FL 主窗口，`SubclassProc` 收不到 `WM_KEYDOWN`。因此 `NativeUi::Create` 安装**线程级 `WH_KEYBOARD` 钩子**（`SetWindowsHookExW(WH_KEYBOARD, &KeyboardHookProc, nullptr, GetCurrentThreadId())`，`Destroy` 时 `UnhookWindowsHookEx`；同一 UI 线程多实例共享 `HookOwners`/`HookHandle`，全部销毁才卸载；安装结果记 `event=keyboard-hook ok=1|0`）。钩子在线程从队列取键消息时、宿主的加速键处理之前运行：记录 Ctrl/Alt 按下状态，若 `GetFocus()` 为 `editLink`/`editCookie` 且按下 Ctrl（不含 Alt）的 `A/C/X/V/Z`，就在本地执行 `EM_SETSEL(0,-1)` / `WM_COPY` / `WM_CUT` / `WM_PASTE` / `WM_UNDO` 并返回 `1` 吞掉按键，宿主收不到该组合键；焦点不在本插件输入框时直接 `CallNextHookEx` 放行。
+- **宿主热键抢占防护（FL Studio 的 `TranslateAccelerator`/全局热键）**：FL 的消息循环在分发前处理加速键，会把聚焦 EDIT 的 `Ctrl+A`（以及 `Ctrl+C/X/V/Z`）和 `Enter`/`Backspace`/`Delete` 直接透传给 FL 主窗口，`SubclassProc` 收不到 `WM_KEYDOWN`。因此 `NativeUi::Create` 安装**线程级 `WH_KEYBOARD` 钩子**（`SetWindowsHookExW(WH_KEYBOARD, &KeyboardHookProc, nullptr, GetCurrentThreadId())`，`Destroy` 时 `UnhookWindowsHookEx`；同一 UI 线程多实例共享 `HookOwners`/`HookHandle`，全部销毁才卸载；安装结果记 `event=keyboard-hook ok=1|0`）。钩子在线程从队列取键消息时、宿主的加速键处理之前运行：记录 Ctrl/Alt 按下状态；若 `GetFocus()` 为 `editLink`/`editCookie` 且无 Alt：
+  - `Ctrl+A/C/X/V/Z` → 本地执行 `EM_SETSEL(0,-1)` / `WM_COPY` / `WM_CUT` / `WM_PASTE` / `WM_UNDO`；
+  - `Backspace` → 向聚焦 EDIT 回放 `WM_CHAR '\b'`（原生单行/多行 EDIT 的退格都走该字符）；
+  - `Delete` → 回放 `WM_KEYDOWN VK_DELETE`；
+  - `Enter` → 链接框经 `PostMessageW(hwnd, kMsgLinkEnter, …)` 在钩子外调用 `StartResolve()`（避免在钩子内同步启动工作线程）；Cookie 多行框回放 `WM_CHAR '\r'` 插入换行；
+  - 命中后返回 `1` 吞掉原始按键，宿主收不到该键；焦点不在本插件输入框时直接 `CallNextHookEx` 放行。链接框的 `WM_CHAR '\r'/'\n'/'\t'` 被 `SubclassProc` 拦截，保持单行语义。
 - 链接框 `Enter` 触发 `StartResolve()`；`Esc` 关闭抽屉/隐藏横幅。
 - 链接框拦截 `WM_PASTE`：读取剪贴板文本并用 `SanitizeSingleLine` 清洗为单行（换行/制表转空格 + Trim）后再 `EM_REPLACESEL`。
 - 「粘贴」按钮（`PasteLinkAction`）：读取剪贴板 `CF_UNICODETEXT`，清洗后填入 URL 框，焦点与插入符置尾；剪贴板为空或不可读时显示提示横幅并聚焦输入框。
@@ -273,7 +278,7 @@
   - `NETMUSIC_SNAPSHOT` 写出待机态 PNG（`build/native-ui-snapshot.png`）；
   - 通过 `kMsgPreviewTrack` 触发解析成功态，两次采样 `build/native-ui-active.png` 应不同，验证斜纹滚动生效；
   - 验证原生 `EDIT`/`ComboBox` 数量与抽屉开关可见性、`CF_HDROP` 数据对象（`Drag::CreateDataObject` 与单击复制后的剪贴板 `CF_HDROP`）；
-  - URL 框：原生 `EDIT` 高度 ≥ 28 px；点击前缀/边距（宿主 `WLinkBox` 命中）后 `GetFocus() == editLink`；`WM_CHAR 0x01` 触发全选；宿主窗口挂 `Ctrl+A` 加速键时用 `SendInput` 注入 `Ctrl+A`，断言 `EM_GETSEL == (0, len)` 且加速键回调命中 0 次（验证线程 `WH_KEYBOARD` 钩子先于宿主抢占）；
+  - URL 框：原生 `EDIT` 高度 ≥ 28 px 且 `ES_MULTILINE | ES_AUTOHSCROLL`、无 `ES_WANTRETURN`；`EM_GETRECT().left ≥ 6`、`top ≥ 3`（垂直居中 + 左右边距）；长链接 `EM_GETLINECOUNT == 1`（不换行）；点击前缀/边距（宿主 `WLinkBox` 命中）后 `GetFocus() == editLink`；`WM_CHAR 0x01` 触发全选；宿主窗口挂 `Ctrl+A`/`Backspace`/`Delete`/`Enter` 加速键时用 `SendInput` 注入，断言全选与退格/删除生效、Enter 触发 `event=fetchResult`，且加速键回调命中 0 次（验证线程 `WH_KEYBOARD` 钩子先于宿主抢占）；
   - 单击拖拽区中心：日志出现 `event=copy-file ok=1`，不出现 `event=drag-start`，剪贴板 `CF_HDROP` 暴露缓存路径；
   - `kMsgZoom`（±1 步 = ±10%，不写 config）：`event=zoom value=110 layout=713x510 px=784x561`，EDIT 高度随缩放变化；`-1` 步恢复 `layout=784x561`。
 
@@ -284,7 +289,7 @@
 - [ ] 新增颜色只从 `Pal::*` 派生，未在 `Render*` 里引入未经规范的随机色值/渐变/发光。
 - [ ] 未重新引入大圆角（>2px）、胶囊按钮、柔和投影或装饰性 ICON 框。
 - [ ] 布局改动同步更新 `ComputeLayout()` 与 `HitTest()`，热区不小于可视控件范围。
-- [ ] 输入框支持整框点击（原生 `EDIT` 覆盖框内大部分 + `WLinkBox` 覆盖前缀/边距）、`Ctrl+A/C/X/V/Z`（`WM_CHAR 0x01` 兜底 + 线程 `WH_KEYBOARD` 钩子防宿主加速键抢占），粘贴路径经过单行清洗。
+- [ ] 输入框支持整框点击（原生 `EDIT` 覆盖框内大部分 + `WLinkBox` 覆盖前缀/边距）、单行语义与垂直居中（`EM_SETRECTNP` / 自绘占位；占位与文字同矩形同字体）、`Ctrl+A/C/X/V/Z` 与 `Enter/Backspace/Delete`（`WM_CHAR 0x01` 兜底 + 线程 `WH_KEYBOARD` 钩子回放并防宿主加速键抢占），粘贴路径经过单行清洗。
 - [ ] 拖拽区单击复制 `CF_HDROP` 到剪贴板、按住超过拖动阈值才进入 OLE 拖拽，两条路径共用缓存目录校验。
 - [ ] 动效使用高精度计时与立即绘制、缓存画刷；动画期间不每帧移动原生子窗口，不让斜纹定时器与抽屉动画重复重绘。
 - [ ] 缩放改动同步覆盖布局、鼠标换算、原生控件尺寸/字号、D2D `SetDpi`、Combo 行高与 EDIT 内边距，并写入 `config.zoom`。

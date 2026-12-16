@@ -42,18 +42,19 @@ constexpr UINT kMsgOpenSettings = WM_APP + 0x60;
 constexpr UINT kMsgSnapshot = WM_APP + 0x62;
 constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
 constexpr UINT kMsgZoom = WM_APP + 0x64;
+constexpr UINT kMsgLinkEnter = WM_APP + 0x65;
 constexpr UINT_PTR kTimerDrawer = 1;
 constexpr UINT_PTR kTimerProgress = 2;
 constexpr UINT_PTR kTimerSync = 3;
 constexpr UINT_PTR kTimerDropAnim = 4;
 constexpr float kStripePeriodY = 28.f;
 const wchar_t* const kPropName = L"NetmusicNativeUi";
+const wchar_t* const kLinkPlaceholder = L"粘贴网易云音乐分享链接或整段分享文案";
 constexpr int kIdLink = 101;
 constexpr int kIdQuality = 102;
 constexpr int kIdFont = 103;
 constexpr int kIdCookie = 104;
 
-constexpr UINT kEmSetCueBanner = 0x1501;
 constexpr UINT kCbSetMinVisible = 0x1701;
 
 template <typename T>
@@ -1009,6 +1010,7 @@ struct NativeUi::Impl
     D2D1_RECT_F rZoomIn {};
     D2D1_RECT_F rLinkBox {};
     D2D1_RECT_F rLinkEdit {};
+    RECT linkFmtRectPx {0, 0, 0, 0}; // link EDIT formatting rect (px): margins + vertical centring
     D2D1_RECT_F rClearBtn {};
     D2D1_RECT_F rPasteBtn {};
     D2D1_RECT_F rParseBtn {};
@@ -1118,15 +1120,45 @@ struct NativeUi::Impl
         };
         setComboHeights (comboQuality);
         setComboHeights (comboFont);
-        const int editLeftMargin = static_cast<int> (std::lround (8.f * scale));
-        const int editRightMargin = static_cast<int> (std::lround (6.f * scale));
         const int cookieMargin = static_cast<int> (std::lround (8.f * scale));
-        if (editLink)
-            SendMessageW (editLink, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                          MAKELPARAM (editLeftMargin, editRightMargin));
         if (editCookie)
             SendMessageW (editCookie, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                           MAKELPARAM (cookieMargin, cookieMargin));
+    }
+
+    // The link EDIT is a single-line-looking multiline control so its text can be vertically centered
+    // inside the tall URL box (EM_SETRECTNP). Single-line EDIT paints text top-aligned, which used to
+    // make the native cue banner and typed text look misaligned.
+    void ApplyLinkEditFormatting ()
+    {
+        if (! editLink)
+            return;
+        RECT rc {};
+        GetClientRect (editLink, &rc);
+        const int w = rc.right - rc.left;
+        const int h = rc.bottom - rc.top;
+        if (w <= 0 || h <= 0)
+            return;
+        int lineH = static_cast<int> (std::lround (18.f * scale));
+        if (fontUi && hwnd)
+        {
+            HDC dc = GetDC (hwnd);
+            if (dc)
+            {
+                HGDIOBJ oldFont = SelectObject (dc, fontUi);
+                TEXTMETRICW tm {};
+                if (GetTextMetricsW (dc, &tm))
+                    lineH = tm.tmHeight;
+                SelectObject (dc, oldFont);
+                ReleaseDC (hwnd, dc);
+            }
+        }
+        const int leftMargin = static_cast<int> (std::lround (8.f * scale));
+        const int rightMargin = static_cast<int> (std::lround (6.f * scale));
+        const int topPad = std::max (1, (h - lineH) / 2);
+        linkFmtRectPx = {leftMargin, topPad, std::max (leftMargin + 8, w - rightMargin), h};
+        SendMessageW (editLink, EM_SETRECTNP, 0, reinterpret_cast<LPARAM> (&linkFmtRectPx));
+        InvalidateRect (editLink, nullptr, TRUE);
     }
 
     static bool InRect (const D2D1_RECT_F& r, float x, float y)
@@ -1559,6 +1591,7 @@ struct NativeUi::Impl
             else
             {
                 MoveDip (editLink, rLinkEdit);
+                ApplyLinkEditFormatting ();
                 if (! IsWindowVisible (editLink))
                     ShowWindow (editLink, SW_SHOW);
             }
@@ -1633,9 +1666,11 @@ struct NativeUi::Impl
     bool CreateControls ()
     {
         const HINSTANCE inst = reinterpret_cast<HINSTANCE> (ModuleForCode (reinterpret_cast<const void*> (&kPropName)));
-        editLink = CreateWindowExW (0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_LEFT,
-                                    0, 0, 10, 10, hwnd, reinterpret_cast<HMENU> (static_cast<INT_PTR> (kIdLink)), inst,
-                                    nullptr);
+        // ES_MULTILINE + ES_AUTOHSCROLL gives a single horizontally-scrolling line whose vertical
+        // position can be centered via EM_SETRECTNP (single-line EDIT always paints top-aligned).
+        editLink = CreateWindowExW (0, L"EDIT", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10,
+                                    10, hwnd, reinterpret_cast<HMENU> (static_cast<INT_PTR> (kIdLink)), inst, nullptr);
         editCookie = CreateWindowExW (0, L"EDIT", L"",
                                       WS_CHILD | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_LEFT |
                                           WS_VSCROLL,
@@ -1654,7 +1689,6 @@ struct NativeUi::Impl
         if (! editLink || ! editCookie || ! comboQuality || ! comboFont)
             return false;
         SendMessageW (editCookie, EM_SETLIMITTEXT, 8192, 0);
-        SendMessageW (editLink, kEmSetCueBanner, TRUE, reinterpret_cast<LPARAM> (L"粘贴网易云音乐分享链接或整段分享文案"));
         const wchar_t* qualityItems[] = {L"无损 FLAC（优先，需黑胶 VIP）", L"320k MP3", L"128k MP3"};
         SendMessageW (comboQuality, kCbSetMinVisible, 9, 0);
         for (const wchar_t* item : qualityItems)
@@ -1842,26 +1876,36 @@ LRESULT CALLBACK NativeUi::Impl::KeyboardHookProc (int code, WPARAM wp, LPARAM l
             const bool ctrl = HookCtrlDown () || (GetKeyState (VK_CONTROL) & 0x8000) != 0 ||
                               (GetAsyncKeyState (VK_CONTROL) & 0x8000) != 0;
             const bool alt = HookAltDown () || (lp & 0x20000000LL) != 0;
-            if (ctrl && ! alt)
+            const HWND focus = GetFocus ();
+            Impl* owner = nullptr;
+            if (focus)
             {
-                int action = 0;
-                if (wp == 'A')
-                    action = 1;
-                else if (wp == 'C')
-                    action = 2;
-                else if (wp == 'X')
-                    action = 3;
-                else if (wp == 'V')
-                    action = 4;
-                else if (wp == 'Z')
-                    action = 5;
-                if (action != 0)
+                for (Impl* candidate : HookOwners ())
                 {
-                    const HWND focus = GetFocus ();
-                    for (Impl* self : HookOwners ())
+                    if (candidate && (focus == candidate->editLink || focus == candidate->editCookie))
                     {
-                        if (! self || ! focus || (focus != self->editLink && focus != self->editCookie))
-                            continue;
+                        owner = candidate;
+                        break;
+                    }
+                }
+            }
+            if (owner && ! alt)
+            {
+                if (ctrl)
+                {
+                    int action = 0;
+                    if (wp == 'A')
+                        action = 1;
+                    else if (wp == 'C')
+                        action = 2;
+                    else if (wp == 'X')
+                        action = 3;
+                    else if (wp == 'V')
+                        action = 4;
+                    else if (wp == 'Z')
+                        action = 5;
+                    if (action != 0)
+                    {
                         switch (action)
                         {
                         case 1:
@@ -1881,6 +1925,29 @@ LRESULT CALLBACK NativeUi::Impl::KeyboardHookProc (int code, WPARAM wp, LPARAM l
                             break;
                         }
                         // Swallow the key-down so the host's accelerator/hotkey pass never receives it.
+                        return 1;
+                    }
+                }
+                else
+                {
+                    // FL Studio's global hotkeys also consume Enter/Delete/Backspace before the
+                    // focused EDIT sees them; replay them locally on the focused control.
+                    if (wp == VK_BACK)
+                    {
+                        SendMessageW (focus, WM_CHAR, L'\b', 1);
+                        return 1;
+                    }
+                    if (wp == VK_DELETE)
+                    {
+                        SendMessageW (focus, WM_KEYDOWN, VK_DELETE, lp);
+                        return 1;
+                    }
+                    if (wp == VK_RETURN)
+                    {
+                        if (focus == owner->editCookie)
+                            SendMessageW (focus, WM_CHAR, L'\r', 1);
+                        else if (owner->hwnd)
+                            PostMessageW (owner->hwnd, kMsgLinkEnter, 0, 0);
                         return 1;
                     }
                 }
@@ -2874,6 +2941,8 @@ void NativeUi::Impl::OnCommand (int id, int code, HWND ctl)
     (void) ctl;
     if (id == kIdLink && code == EN_CHANGE)
     {
+        if (editLink)
+            InvalidateRect (editLink, nullptr, TRUE); // placeholder visibility follows text changes
         if (hwnd)
             InvalidateRect (hwnd, nullptr, FALSE);
         return;
@@ -3226,6 +3295,33 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
         SendMessageW (hwnd, EM_SETSEL, 0, -1);
         return 0;
     }
+    if (isLink && msg == WM_PAINT)
+    {
+        const LRESULT painted =
+            old ? CallWindowProcW (old, hwnd, msg, wp, lp) : DefWindowProcW (hwnd, msg, wp, lp);
+        // Multiline EDIT has no native cue banner, so draw the placeholder ourselves at the exact
+        // formatting rect used by the native text (only while empty and unfocused, like EM_SETCUEBANNER).
+        if (GetWindowTextLengthW (hwnd) == 0 && GetFocus () != hwnd && self->fontUi)
+        {
+            HDC dc = GetDC (hwnd);
+            if (dc)
+            {
+                RECT tr = self->linkFmtRectPx;
+                if (tr.right > tr.left)
+                {
+                    HGDIOBJ oldFont = SelectObject (dc, self->fontUi);
+                    const int oldMode = SetBkMode (dc, TRANSPARENT);
+                    const COLORREF oldColor = SetTextColor (dc, RGB (0x6B, 0x6B, 0x68));
+                    DrawTextW (dc, kLinkPlaceholder, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    SetTextColor (dc, oldColor);
+                    SetBkMode (dc, oldMode);
+                    SelectObject (dc, oldFont);
+                }
+                ReleaseDC (hwnd, dc);
+            }
+        }
+        return painted;
+    }
     if (isLink && msg == WM_PASTE)
     {
         const std::wstring clean = SanitizeSingleLine (ReadClipboardText (hwnd));
@@ -3235,7 +3331,7 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
             return 0;
         }
     }
-    if (isLink && msg == WM_CHAR && (wp == L'\r' || wp == L'\n'))
+    if (isLink && msg == WM_CHAR && (wp == L'\r' || wp == L'\n' || wp == L'\t'))
         return 0;
     if ((isComboQ || isComboF) &&
         (msg == WM_LBUTTONDOWN ||
@@ -3248,6 +3344,8 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
         const LRESULT r = old ? CallWindowProcW (old, hwnd, msg, wp, lp) : DefWindowProcW (hwnd, msg, wp, lp);
         if (self->hwnd)
             InvalidateRect (self->hwnd, nullptr, FALSE);
+        if (isLink)
+            InvalidateRect (hwnd, nullptr, TRUE); // toggles the custom placeholder on focus change
         return r;
     }
     return old ? CallWindowProcW (old, hwnd, msg, wp, lp) : DefWindowProcW (hwnd, msg, wp, lp);
@@ -3386,6 +3484,9 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             self->SyncDropTimer ();
             self->InvalidateUi ();
         }
+        return 0;
+    case kMsgLinkEnter:
+        self->StartResolve ();
         return 0;
     case kMsgZoom: // test hook: delta zoom steps without persisting to config.json
         self->ApplyZoom (static_cast<int> (wp) * kZoomStep, false);
