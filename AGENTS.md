@@ -7,7 +7,7 @@ VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FL
 
 - **依赖与工具链只允许装在仓库目录内**：全部放 `/.toolchain/`（已 gitignore）。禁止 winget / VS 安装器 / 全局 npm 等写入系统目录（本机也无管理员权限）。
 - **运行时数据只放 `/.runtime/`**（已 gitignore）：`config.json`（含**明文**登录态 `MUSIC_U`）、`cache/<songId>/<歌手 - 标题>.<ext>`、`logs/plugin.log`（编辑器诊断日志，追加写入）。找不到仓库标记时回退 `%LOCALAPPDATA%\NetmusicVST\`。
-- **Git**：远端只允许 `main` 与 `dev`；提交只在 `dev`；项目前期允许未经逐次确认自动推送 `dev`（见 ADR 0005）。推送 `main`、force push、删分支/标签必须当次确认。不建其它分支。
+- **Git**：远端只允许 `main` 与 `dev`；提交只在 `dev`；推送任何分支（含 `dev`）均需用户当次明确同意；推送 `main`、force push、删分支/标签必须当次确认。不建其它分支。
 - **不修改 `1.js`**：网易云接口参考实现，原样保留在仓库根。
 - 提交前检查 `git status`，确认 `.toolchain/`、`.runtime/`、`dist/`、`build/` 未被纳入。
 
