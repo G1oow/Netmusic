@@ -40,7 +40,8 @@ namespace {
 
 int gFailures = 0;
 constexpr UINT kMsgOpenSettings = WM_APP + 0x60;
-
+constexpr UINT kMsgSnapshot = WM_APP + 0x62;
+constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
 void check (bool ok, const char* what)
 {
     if (! ok)
@@ -401,6 +402,28 @@ int main ()
     std::printf ("[editortest] snapshot: %s (%llu bytes)\n", WideToUtf8 (snapshotPath.wstring ()).c_str (),
                  static_cast<unsigned long long> (snapSize));
 
+    if (children.host && snapSize > 1000)
+    {
+        const std::string idlePng = ReadFileBytes (snapshotPath);
+        SendMessageW (children.host, kMsgPreviewTrack, 1, 0);
+        PumpFor (40);
+        SendMessageW (children.host, kMsgSnapshot, 0, 0);
+        const std::string activePng1 = ReadFileBytes (snapshotPath);
+        PumpFor (260);
+        SendMessageW (children.host, kMsgSnapshot, 0, 0);
+        const std::string activePng2 = ReadFileBytes (snapshotPath);
+        const std::filesystem::path activePath = repoRoot / L"build" / L"native-ui-active.png";
+        WriteTextFile (activePath, activePng2);
+        WriteTextFile (snapshotPath, idlePng);
+        SendMessageW (children.host, kMsgPreviewTrack, 0, 0);
+        PumpFor (40);
+        check (activePng1.size () > 1000 && activePng2.size () > 1000,
+               "active drop-zone snapshots rendered to PNG");
+        check (activePng1 != activePng2,
+               "active drop-zone diagonal stripes scroll across frames");
+        std::printf ("[editortest] active snapshot: %s (%zu bytes)\n", WideToUtf8 (activePath.wstring ()).c_str (),
+                     activePng2.size ());
+    }
     // OLE drag data object: CF_HDROP must expose the cached audio absolute path.
     const std::filesystem::path cacheRoot = repoRoot / L".runtime" / L"cache";
     const std::filesystem::path dragDir = cacheRoot / L"_editortest";
