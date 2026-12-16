@@ -58,6 +58,7 @@ const sysIncludeFlags = [
 const projectIncludeFlags = [
   `/I${vst3Sdk}`,
   `/I${path.join(repo, 'src', 'plugin')}`,
+  `/I${path.join(repo, 'src', 'plugin', 'net')}`,
   `/I${path.join(webview2, 'build', 'native', 'include')}`,
 ];
 const compileFlags = [
@@ -100,9 +101,14 @@ const sdkSources = [
   'pluginterfaces/base/coreiids.cpp',
 ].map((p) => path.join(vst3Sdk, p));
 
+const netSources = ['json', 'text', 'weapi', 'http', 'runtime', 'netease', 'fetch'].map((n) =>
+  path.join(repo, 'src', 'plugin', 'net', `${n}.cpp`),
+);
+
 const pluginSources = [
   path.join(repo, 'src', 'plugin', 'netmusic.cpp'),
   path.join(repo, 'src', 'plugin', 'netmusicentry.cpp'),
+  ...netSources,
 ];
 
 const buildDir = path.join(repo, 'build', 'obj');
@@ -213,6 +219,21 @@ await run(
   { quiet: true },
 );
 console.log(`[build] ok  ${rel(probeOut)}`);
+
+//--- nettest (backend console tests) ---------------------------------------
+const nettestSrc = path.join(repo, 'tools', 'nettest', 'nettest.cpp');
+const nettestOut = path.join(repo, 'build', 'nettest.exe');
+const nettestObjs = await Promise.all([nettestSrc, ...netSources].map((src) => compileSource(src, force)));
+await run(
+  lldLink,
+  [
+    '/nologo', '/MACHINE:X64', '/SUBSYSTEM:CONSOLE', `/OUT:${nettestOut}`,
+    `/LIBPATH:${msvcLib}`, `/LIBPATH:${ucrtLib}`, `/LIBPATH:${umLib}`,
+    ...nettestObjs, ...systemLibs,
+  ],
+  { quiet: true },
+);
+console.log(`[build] ok  ${rel(nettestOut)}`);
 
 const sizeKb = (fs.statSync(pluginOut).size / 1024).toFixed(0);
 console.log(`[build] ok  ${rel(pluginOut)}  (${sizeKb} KB)  in ${((Date.now() - t0) / 1000).toFixed(1)}s`);

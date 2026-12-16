@@ -1,0 +1,265 @@
+// Console test harness for the Netease backend: build\nettest.exe <command> [args...]
+#include "fetch.h"
+#include "http.h"
+#include "netease.h"
+#include "runtime.h"
+#include "text.h"
+#include "weapi.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+
+#include <cstdio>
+#include <cwchar>
+#include <string>
+
+using namespace Netmusic;
+
+namespace {
+
+void Print (const std::wstring& key, const std::wstring& value)
+{
+    const std::string line = Text::ToUtf8 (key) + "=" + Text::ToUtf8 (value) + "\n";
+    std::fwrite (line.data (), 1, line.size (), stdout);
+}
+
+std::wstring Join (int argc, wchar_t** argv, int from)
+{
+    std::wstring s;
+    for (int i = from; i < argc; ++i)
+    {
+        if (i > from)
+            s += L" ";
+        s += argv[i];
+    }
+    return s;
+}
+
+int CmdParse (int argc, wchar_t** argv)
+{
+    const Netease::ParseResult r = Netease::ParseShareText (Join (argc, argv, 2));
+    Print (L"ok", r.ok ? L"true" : L"false");
+    if (r.ok)
+        Print (L"songId", std::to_wstring (r.songId));
+    else
+        Print (L"error", r.error);
+    return r.ok ? 0 : 1;
+}
+
+int CmdDetail (int argc, wchar_t** argv)
+{
+    const int64_t id = argc > 2 ? std::wcstoll (argv[2], nullptr, 10) : 0;
+    Config cfg = Config::Load ();
+    if (argc > 3)
+        cfg.cookie = Text::NormalizeCookie (argv[3]);
+    Netease::Track track;
+    std::wstring err;
+    const bool ok = Netease::FetchTrack (id, cfg, track, err);
+    Print (L"ok", ok ? L"true" : L"false");
+    if (! ok)
+    {
+        Print (L"error", err);
+        return 1;
+    }
+    Print (L"id", std::to_wstring (track.id));
+    Print (L"title", track.title);
+    Print (L"artists", track.ArtistsText ());
+    Print (L"album", track.album);
+    Print (L"cover", track.coverUrl);
+    Print (L"durationMs", std::to_wstring (track.durationMs));
+    Print (L"fee", std::to_wstring (track.fee));
+    return 0;
+}
+
+int CmdUrl (int argc, wchar_t** argv)
+{
+    const int64_t id = argc > 2 ? std::wcstoll (argv[2], nullptr, 10) : 0;
+    Config cfg = Config::Load ();
+    const int br = argc > 3 ? static_cast<int> (std::wcstol (argv[3], nullptr, 10)) : Fetch::QualityToBr (cfg.quality);
+    Netease::UrlInfo info;
+    std::wstring err;
+    const bool ok = Netease::FetchUrl (id, cfg, br, info, err);
+    Print (L"ok", ok ? L"true" : L"false");
+    if (! ok)
+    {
+        Print (L"error", err);
+        return 1;
+    }
+    Print (L"requestedBr", std::to_wstring (br));
+    Print (L"hasUrl", info.hasUrl ? L"true" : L"false");
+    Print (L"br", std::to_wstring (info.br));
+    Print (L"type", info.type);
+    Print (L"size", std::to_wstring (info.size));
+    Print (L"md5", info.md5);
+    Print (L"code", std::to_wstring (info.code));
+    Print (L"urlHead", info.url.substr (0, 80));
+    return info.hasUrl ? 0 : 2;
+}
+
+int CmdFetch (int argc, wchar_t** argv)
+{
+    Config cfg = Config::Load ();
+    if (const wchar_t* env = _wgetenv (L"NETMUSIC_TEST_COOKIE"))
+        if (env[0] != 0)
+            cfg.cookie = Text::NormalizeCookie (env);
+    Fetch::Callbacks cb;
+    cb.onStage = [] (const std::wstring& stage) { Print (L"stage", stage); };
+    int lastBucket = -1;
+    cb.onProgress = [&lastBucket] (uint64_t got, uint64_t total) {
+        const int bucket = total ? static_cast<int> ((got * 10) / total) : 0;
+        if (bucket != lastBucket)
+        {
+            lastBucket = bucket;
+            wchar_t buf[96];
+            std::swprintf (buf, 96, L"%llu/%llu", static_cast<unsigned long long> (got),
+                           static_cast<unsigned long long> (total));
+            Print (L"progress", buf);
+        }
+    };
+    const Fetch::Result r = Fetch::Run (Join (argc, argv, 2), cfg, cb);
+    Print (L"ok", r.ok ? L"true" : L"false");
+    if (! r.ok)
+    {
+        Print (L"errorKind", r.errorKind);
+        Print (L"error", r.message);
+        return 1;
+    }
+    Print (L"songId", std::to_wstring (r.track.id));
+    Print (L"title", r.track.title);
+    Print (L"artists", r.track.ArtistsText ());
+    Print (L"album", r.track.album);
+    Print (L"cover", r.track.coverUrl);
+    Print (L"durationMs", std::to_wstring (r.track.durationMs));
+    Print (L"type", r.url.type);
+    Print (L"br", std::to_wstring (r.url.br));
+    Print (L"serverMd5", r.url.md5);
+    Print (L"filePath", r.filePath);
+    Print (L"fileSize", std::to_wstring (r.fileSize));
+    Print (L"cached", r.cached ? L"true" : L"false");
+    Print (L"downgraded", r.downgraded ? L"true" : L"false");
+    Print (L"qualityNote", r.qualityNote);
+    Print (L"message", r.message);
+    Print (L"fileMd5", Http::Md5File (r.filePath));
+    return 0;
+}
+
+int CmdResolve (int argc, wchar_t** argv)
+{
+    const std::wstring url = argc > 2 ? argv[2] : L"";
+    std::wstring err;
+    const std::wstring headers = L"User-Agent: " + Http::UserAgent () + L"\r\nAccept: */*\r\n";
+    const std::wstring finalUrl = Http::ResolveFinalUrl (url, headers, &err);
+    Print (L"ok", finalUrl.empty () ? L"false" : L"true");
+    Print (L"finalUrl", finalUrl);
+    if (! err.empty ())
+        Print (L"error", err);
+    return finalUrl.empty () ? 1 : 0;
+}
+int CmdPaths ()
+{
+    Print (L"moduleDir", Runtime::ModuleDir ().wstring ());
+    Print (L"repoRoot", Runtime::RepoRoot ().wstring ());
+    Print (L"fallback", Runtime::IsFallback () ? L"true" : L"false");
+    Print (L"dataDir", Runtime::DataDir ().wstring ());
+    Print (L"cacheDir", Runtime::CacheDir ().wstring ());
+    Print (L"configPath", Runtime::ConfigPath ().wstring ());
+    return 0;
+}
+
+int CmdConfig ()
+{
+    const Config original = Config::Load ();
+    Config test;
+    test.cookie = L"MUSIC_U=roundtrip_test_value; __csrf=abc";
+    test.quality = L"exhigh";
+    test.font = L"Microsoft YaHei";
+    std::wstring err;
+    if (! test.Save (&err))
+    {
+        Print (L"error", err);
+        return 1;
+    }
+    const Config loaded = Config::Load ();
+    const bool ok = loaded.cookie == test.cookie && loaded.quality == test.quality && loaded.font == test.font;
+    Print (L"cookie", loaded.cookie);
+    Print (L"quality", loaded.quality);
+    Print (L"font", loaded.font);
+    Print (L"roundtrip", ok ? L"ok" : L"MISMATCH");
+    // Restore whatever was there before the test.
+    original.Save ();
+    return ok ? 0 : 1;
+}
+
+int CmdClearCache ()
+{
+    const int removed = Runtime::ClearCache ();
+    Print (L"removedFiles", std::to_wstring (removed));
+    std::error_code ec;
+    Print (L"cacheDirExists", std::filesystem::exists (Runtime::CacheDir (), ec) ? L"true" : L"false");
+    Print (L"configStillExists", std::filesystem::exists (Runtime::ConfigPath (), ec) ? L"true" : L"false");
+    return 0;
+}
+
+int CmdCrypto (int argc, wchar_t** argv)
+{
+    // nettest rsa <secret>   |   nettest aes <plain> <key16>
+    if (argc > 2 && std::wstring (argv[1]) == L"rsa" && argc > 2)
+    {
+        Print (L"rsa", Text::ToWide (Weapi::RsaEncryptSecret (Text::ToUtf8 (argv[2]))));
+        return 0;
+    }
+    if (argc > 3 && std::wstring (argv[1]) == L"aes")
+    {
+        Print (L"aes", Text::ToWide (Weapi::AesCbcBase64 (Text::ToUtf8 (argv[2]), Text::ToUtf8 (argv[3]))));
+        return 0;
+    }
+    Print (L"error", L"usage: nettest rsa <secret> | aes <plain> <key16>");
+    return 1;
+}
+
+} // namespace
+
+int main ()
+{
+    SetConsoleOutputCP (CP_UTF8);
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW (GetCommandLineW (), &argc);
+    if (! argv || argc < 2)
+    {
+        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache|rsa|aes ...");
+        if (argv)
+            LocalFree (argv);
+        return 2;
+    }
+    const std::wstring cmd = argv[1];
+    int rc = 2;
+    if (cmd == L"parse")
+        rc = CmdParse (argc, argv);
+    else if (cmd == L"detail")
+        rc = CmdDetail (argc, argv);
+    else if (cmd == L"url")
+        rc = CmdUrl (argc, argv);
+    else if (cmd == L"fetch")
+        rc = CmdFetch (argc, argv);
+    else if (cmd == L"resolve")
+        rc = CmdResolve (argc, argv);
+    else if (cmd == L"paths")
+        rc = CmdPaths ();
+    else if (cmd == L"config")
+        rc = CmdConfig ();
+    else if (cmd == L"clear-cache")
+        rc = CmdClearCache ();
+    else if (cmd == L"rsa" || cmd == L"aes")
+        rc = CmdCrypto (argc, argv);
+    else
+    {
+        Print (L"error", L"unknown command: " + cmd);
+        rc = 2;
+    }
+    LocalFree (argv);
+    std::fflush (stdout);
+    return rc;
+}
