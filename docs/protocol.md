@@ -13,6 +13,7 @@
 | 方向 | 消息 | 说明 |
 |---|---|---|
 | 页面 → 宿主 | `{ "type": "ready" }` | 页面脚本就绪（DOM 可用）后发送。宿主立即回发 `settings`。 |
+| 页面 → 宿主 | `{ "type": "layout", "payload": { "width": 784, "height": 561, "minWidth": 560, "minHeight": 460, "dpr": 1 } }` | 页面应用设置后以及窗口尺寸变化（150ms 防抖）时上报布局尺寸；宿主记录 `event=layout width=.. height=..`（`editortest` 据此验证真实页面已渲染），无需响应。 |
 | 宿主 → 页面 | `{ "type": "settings", "payload": { ... } }` | 见下方 Settings 结构。 |
 | 页面 → 宿主 | `{ "type": "settingsAck", "ok": true, "payload": { "quality": "<echo>", "font": "<echo>", "fontCount": <payload.fonts.length> } }` | 页面应用设置后回执；宿主据此确认 JS↔native 往返（并写入 `NETMUSIC_BRIDGE_LOG`）。`quality`、`font` 需与收到的 settings 一致。 |
 | 页面 → 宿主 | `{ "type": "getSettings", "id": 1 }` | 主动拉取设置。响应：`{ "type": "settingsResult", "id": 1, "payload": Settings }`。 |

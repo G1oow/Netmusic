@@ -204,6 +204,17 @@ await run(lldLink, linkArgs, { quiet: true });
 const wv2Loader = path.join(webview2, 'build', 'native', 'x64', 'WebView2Loader.dll');
 if (fs.existsSync(wv2Loader)) fs.copyFileSync(wv2Loader, path.join(binDir, 'WebView2Loader.dll'));
 
+// UI assets ship inside the bundle: src/ui -> Contents/Resources/ui.
+const uiSrcDir = path.join(repo, 'src', 'ui');
+const uiOutDir = path.join(bundleDir, 'Contents', 'Resources', 'ui');
+if (fs.existsSync(uiSrcDir)) {
+  fs.rmSync(uiOutDir, { recursive: true, force: true });
+  fs.mkdirSync(uiOutDir, { recursive: true });
+  const uiFiles = fs.readdirSync(uiSrcDir).filter((name) => fs.statSync(path.join(uiSrcDir, name)).isFile());
+  for (const name of uiFiles) fs.copyFileSync(path.join(uiSrcDir, name), path.join(uiOutDir, name));
+  console.log(`[build] ok  ${rel(uiOutDir)}  (${uiFiles.length} files)`);
+}
+
 //--- probe (smoke-test host) ------------------------------------------------
 const probeSrc = path.join(repo, 'tools', 'probe', 'probe.cpp');
 const probeOut = path.join(repo, 'build', 'probe.exe');

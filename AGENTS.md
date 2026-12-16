@@ -31,11 +31,11 @@ node scripts/bootstrap-toolchain.mjs   # 幂等：缺什么下什么
 node scripts/build.mjs [--force]       # build/obj/*.obj → dist/Netmusic.vst3 + build/{probe,nettest,editortest}.exe
 build\probe.exe                        # 冒烟宿主：导出符号→工厂→类信息→createInstance→总线→接口→process 直通
 build\nettest.exe <cmd>                # 后端：parse/detail/url/fetch/config/clear-cache/rsa/aes
-build\editortest.exe                   # 编辑器宿主：createView→attached(HWND)→WebView2 ready/settings 往返→字体枚举→CF_HDROP
+build\editortest.exe                   # 编辑器宿主：createView→attached(HWND)→WebView2 ready/settings/settingsAck/layout 往返→字体枚举→CF_HDROP
 ```
 
 - 产物：`dist/Netmusic.vst3/Contents/x86_64-win/Netmusic.vst3`（+ `WebView2Loader.dll`）、`Contents/Resources/ui/`（前端构建后打包）。`dist/` 与 `build/` 均不入库。
-- `editortest.exe` 在 `Contents\Resources\ui\index.html` 不存在时自动写一个临时握手 fixture 到 `build/editortest-ui/`（通过 `NETMUSIC_UI_DIR` 覆盖 UI 目录）；桥事件日志写到 `build/editortest-bridge.log`（由插件读取 `NETMUSIC_BRIDGE_LOG` 环境变量，仅测试时设置）。
+- `editortest.exe` 优先加载 `Contents\Resources\ui\index.html`（bundled UI 模式，验证真实页面 ready/settings/settingsAck/layout）；该文件不存在时自动写一个临时握手 fixture 到 `build/editortest-ui/`（通过 `NETMUSIC_UI_DIR` 覆盖 UI 目录）。桥事件日志写到 `build/editortest-bridge.log`（由插件读取 `NETMUSIC_BRIDGE_LOG` 环境变量，仅测试时设置）。
 - 在 FL 里加载：FL Plugin Manager 添加自定义 VST3 搜索路径 `<repo>\dist`（一次性）。
 
 编译/链接要点（`scripts/build.mjs`）：
@@ -45,7 +45,7 @@ build\editortest.exe                   # 编辑器宿主：createView→attached
 - **不要单独编 `vsteditcontroller.cpp`**：它被 `vstsinglecomponenteffect.cpp` 直接 `#include`（重复符号）。
 - **`GetPluginFactory` 必须 `extern "C"` 导出**：SDK 的 `BEGIN_FACTORY_DEF` 宏不带 C 链接，而宿主导入的是未修饰的符号名（SDK 自带 `module_win32.cpp` 即 `GetProcAddress("GetPluginFactory")`）。`InitDll`/`ExitDll` 由 `dllmain.cpp` 的 `extern "C"` 导出。
 - `IPlugFactory` 新 SDK 里 `getClassInfo2` 在 `IPluginFactory2`（需 queryInterface）；`IPlugView` 没有 `platformType()`，用 `isPlatformTypeSupported(kPlatformTypeHWND)`。
-- 编辑视图：`src/plugin/ui/editor.cpp`（`EditorView : CPluginView`，`createView("view"|nullptr)`）；WebView2 由 `src/plugin/ui/webview.cpp` 动态 `LoadLibrary` 插件目录的 `WebView2Loader.dll`（不链接导入库），用 `ICoreWebView2_3::SetVirtualHostNameToFolderMapping` 把 `https://netmusic.local/` 映射到 `Contents\Resources\ui`，用户数据目录 `.runtime\WebView2`；页面→宿主用 `window.chrome.webview.postMessage`，宿主→页面用 `PostWebMessageAsJson`。桥协议见 `docs/protocol.md`。
+- 编辑视图：`src/plugin/ui/editor.cpp`（`EditorView : CPluginView`，`createView("view"|nullptr)`）；WebView2 由 `src/plugin/ui/webview.cpp` 动态 `LoadLibrary` 插件目录的 `WebView2Loader.dll`（不链接导入库），用 `ICoreWebView2_3::SetVirtualHostNameToFolderMapping` 把 `https://netmusic.local/` 映射到 `Contents\Resources\ui`，用户数据目录 `.runtime\WebView2`；页面→宿主用 `window.chrome.webview.postMessage`，宿主→页面用 `PostWebMessageAsJson`。桥协议见 `docs/protocol.md`；页面上报的 `layout` 报文由宿主记录为 `event=layout width=.. height=..`。
 - OLE 拖拽源在 `src/plugin/ui/drag.cpp`：`HdropDataObject : IDataObject`（`CF_HDROP` + `Preferred DropEffect=COPY`，`EnumFormatEtc` 支持）与 `IDropSource`，`DoDragFiles()` 在 UI 线程跑 `DoDragDrop`。仅允许拖拽 `.runtime\cache\` 下的文件。
 - 字体列表 `src/plugin/ui/fonts.cpp`：`EnumFontFamiliesExW`（`DEFAULT_CHARSET`，过滤 `@` 竖排名，排序去重）。
 
@@ -65,7 +65,7 @@ docs/protocol.md      WebView2 页面 ↔ 插件宿主的 JSON 消息协议
 scripts/              bootstrap-toolchain.mjs（工具链安装）、build.mjs（插件 + probe/nettest/editortest 构建）
 src/plugin/           插件 C++ 源码：netmusic.h/.cpp（处理器+控制器）、netmusicentry.cpp（工厂）、
                       ui/{editor,webview,fonts,drag}.{h,cpp}、net/{json,text,weapi,http,runtime,netease,fetch}.{h,cpp}
-src/ui/               AMOLED WebView2 页面（HTML/CSS/JS，待建；构建打包到 Contents\Resources\ui）
+src/ui/               AMOLED WebView2 页面（index.html / styles.css / app.js；构建打包到 Contents\Resources\ui）
 tools/probe/          probe.cpp 冒烟宿主
 tools/nettest/        nettest.cpp 后端命令行测试
 tools/editortest/     editortest.cpp 编辑器/WebView2/拖拽宿主测试

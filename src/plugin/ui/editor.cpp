@@ -474,6 +474,12 @@ void EditorView::HandleMessage (const std::wstring& jsonText)
         Log (std::wstring (L"event=settingsAck ok=") + (ok ? L"1" : L"0") + L" quality=" + SanitizeToken (quality) +
              L" font=" + SanitizeToken (font) + L" fontCount=" + std::to_wstring (fontCount));
     }
+    else if (type == "layout")
+    {
+        const int64_t width = IntField (payload, "width", 0);
+        const int64_t height = IntField (payload, "height", 0);
+        Log (L"event=layout width=" + std::to_wstring (width) + L" height=" + std::to_wstring (height));
+    }
     else if (type == "getSettings")
     {
         const Config cfg = Config::Load ();

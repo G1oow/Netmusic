@@ -140,6 +140,7 @@ std::string FixtureHtml ()
     }
   });
   wv.postMessage({ type: 'ready' });
+  wv.postMessage({ type: 'layout', payload: { width: window.innerWidth, height: window.innerHeight } });
 })();
 </script>
 </body></html>
@@ -335,7 +336,8 @@ int main ()
         [&] () {
             const std::string log = readLog ();
             return log.find ("event=settings-out") != std::string::npos &&
-                   log.find ("event=settingsAck") != std::string::npos;
+                   log.find ("event=settingsAck") != std::string::npos &&
+                   log.find ("event=layout") != std::string::npos;
         },
         30000);
     check (handshake, "WebView2 page ready -> settings -> settingsAck round-trip");
@@ -368,6 +370,13 @@ int main ()
     const std::string qualityOut = FieldOf (settingsLine, "quality=");
     const std::string qualityAck = FieldOf (ackLine, "quality=");
     check (! qualityOut.empty () && qualityOut == qualityAck, "page echoed quality setting");
+
+    const std::string layoutLine = LastLineFor (log, "event=layout");
+    check (! layoutLine.empty (), "page reported layout size to host");
+    const long long layoutWidth = NumberFieldOf (layoutLine, "width=");
+    const long long layoutHeight = NumberFieldOf (layoutLine, "height=");
+    check (layoutWidth > 0 && layoutHeight > 0, "layout report has positive width/height");
+    std::printf ("[editortest] layout: %lldx%lld\n", layoutWidth, layoutHeight);
 
     // OLE drag data object: CF_HDROP must expose the cached audio absolute path.
     const std::filesystem::path cacheRoot = repoRoot / L".runtime" / L"cache";
