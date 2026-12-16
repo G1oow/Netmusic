@@ -1,5 +1,7 @@
 // Console test harness for the Netease backend: build\nettest.exe <command> [args...]
 #include "analysis.h"
+#include "audio.h"
+#include "beatmodel.h"
 
 #include "fetch.h"
 #include "http.h"
@@ -272,6 +274,39 @@ int CmdBeatGen (int argc, wchar_t** argv)
     return ok ? 0 : 1;
 }
 
+int CmdLogMel (int argc, wchar_t** argv)
+{
+    if (argc < 3)
+    {
+        Print (L"error", L"usage: nettest logmel <audioPath>");
+        return 2;
+    }
+    Audio::Pcm pcm;
+    std::wstring error;
+    if (! Audio::DecodeMono (argv[2], 22050, pcm, error))
+    {
+        Print (L"error", error);
+        return 1;
+    }
+    int frames = 0;
+    const std::vector<float> mel = BeatModel::ComputeLogMel (pcm.mono.data (), pcm.mono.size (), frames);
+    Print (L"frames", std::to_wstring (frames));
+    Print (L"samples", std::to_wstring (pcm.mono.size ()));
+    wchar_t buf[64];
+    for (int f = 0; f < 3 && f < frames; ++f)
+    {
+        std::wstring row;
+        for (int j = 0; j < 5; ++j)
+        {
+            std::swprintf (buf, 64, L"%.4f", mel[static_cast<size_t> (f) * 128 + j]);
+            if (j)
+                row += L" ";
+            row += buf;
+        }
+        Print (L"frame" + std::to_wstring (f), row);
+    }
+    return 0;
+}
 } // namespace
 
 int main ()
@@ -310,6 +345,8 @@ int main ()
         rc = CmdAnalyze (argc, argv);
     else if (cmd == L"beatgen")
         rc = CmdBeatGen (argc, argv);
+    else if (cmd == L"logmel")
+        rc = CmdLogMel (argc, argv);
     else
     {
         Print (L"error", L"unknown command: " + cmd);

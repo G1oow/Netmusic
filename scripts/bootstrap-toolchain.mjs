@@ -7,10 +7,36 @@
 //   - VST3 SDK (public.sdk + pluginterfaces + base): steinbergmedia repos via gh-proxy.org
 // Usage: node scripts/bootstrap-toolchain.mjs
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+// Windows system proxy (curl.exe ignores the WinINET settings that PowerShell honours).
+function systemProxy() {
+  if (process.env.HTTPS_PROXY || process.env.HTTP_PROXY) return process.env.HTTPS_PROXY || process.env.HTTP_PROXY;
+  if (process.platform !== 'win32') return '';
+  try {
+    const q = spawnSync('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], { encoding: 'utf8' });
+    const out = q.stdout || '';
+    const enable = /ProxyEnable\s+REG_DWORD\s+0x([0-9a-fA-F]+)/.exec(out);
+    const server = /ProxyServer\s+REG_SZ\s+(\S+)/.exec(out);
+    if (enable && parseInt(enable[1], 16) !== 0 && server)
+      return server[1].includes('://') ? server[1] : `http://${server[1]}`;
+  } catch {}
+  return '';
+}
+function sha256File(file) {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+function download(url, to, proxy = '') {
+  if (fs.existsSync(to) && fs.statSync(to).size > 0) { console.log(`  [cached] ${path.basename(to)}`); return; }
+  console.log(`  [download] ${url}`);
+  const args = ['-sSL', '--retry', '3', '-o', to];
+  if (proxy) args.push('--proxy', proxy);
+  args.push(url);
+  run('curl.exe', args);
+}
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tc = path.join(repo, '.toolchain');
@@ -26,11 +52,6 @@ const VST3_REPOS = { vst3_public_sdk: 'vst3sdk/public.sdk', vst3_base: 'vst3sdk/
 function run(exe, args) {
   const r = spawnSync(exe, args, { cwd: repo, stdio: 'inherit' });
   if (r.status !== 0) throw new Error(`${exe} ${args.join(' ')} -> exit ${r.status}`);
-}
-function download(url, to) {
-  if (fs.existsSync(to) && fs.statSync(to).size > 0) { console.log(`  [cached] ${path.basename(to)}`); return; }
-  console.log(`  [download] ${url}`);
-  run('curl.exe', ['-sSL', '--retry', '3', '-o', to, url]);
 }
 function extract(archive, dest) {
   fs.mkdirSync(dest, { recursive: true });
@@ -85,5 +106,52 @@ if (!fs.existsSync(path.join(sdkRoot, 'public.sdk', 'source'))) {
     fs.renameSync(inner, dest);
   }
 } else console.log('[toolchain] VST3 SDK already present');
+
+// 4) ONNX Runtime 1.22.0 (MIT, x64) -------------------------------------------
+const ORT_VERSION = '1.22.0';
+const ortDir = path.join(tc, 'onnxruntime');
+if (!fs.existsSync(path.join(ortDir, 'bin', 'onnxruntime.dll'))) {
+  console.log('[toolchain] ONNX Runtime');
+  const nupkg = path.join(cache, `microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg`);
+  download(`https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg`, nupkg);
+  const tmp = path.join(tc, '_ort_tmp');
+  fs.rmSync(tmp, { recursive: true, force: true });
+  extract(nupkg, tmp);
+  fs.rmSync(ortDir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(ortDir, 'bin'), { recursive: true });
+  fs.cpSync(path.join(tmp, 'build', 'native', 'include'), path.join(ortDir, 'include'), { recursive: true });
+  fs.copyFileSync(path.join(tmp, 'runtimes', 'win-x64', 'native', 'onnxruntime.dll'), path.join(ortDir, 'bin', 'onnxruntime.dll'));
+  for (const f of ['LICENSE', 'ThirdPartyNotices.txt']) {
+    if (fs.existsSync(path.join(tmp, f))) fs.copyFileSync(path.join(tmp, f), path.join(ortDir, f));
+  }
+  fs.rmSync(tmp, { recursive: true, force: true });
+} else console.log('[toolchain] ONNX Runtime already present');
+
+// 5) Models: Beat This! small (BPM) + S-KEY (key), both MIT -------------------
+const modelsDir = path.join(tc, 'models');
+fs.mkdirSync(modelsDir, { recursive: true });
+const MODELS = [
+  {
+    name: 'beat_this_small0.onnx',
+    url: 'https://huggingface.co/nilsbc/beat-this-onnx/resolve/main/beat_this_small0.onnx',
+    sha256: '53fda6e96afae7f44d898fa5f020272eda967a92839306bf7a3d0898fb8a0d9a',
+  },
+  {
+    name: 'skey.onnx',
+    url: 'https://huggingface.co/musetric/skey-onnx/resolve/main/skey.onnx',
+    sha256: '5113c1378c1007c8559fcb767593366ba9794397b060535eb80a113db50530fc',
+  },
+];
+const modelProxy = systemProxy();
+for (const model of MODELS) {
+  const dest = path.join(modelsDir, model.name);
+  if (fs.existsSync(dest) && sha256File(dest) === model.sha256) { console.log(`  [cached] ${model.name}`); continue; }
+  const cached = path.join(cache, 'models', model.name);
+  if (!fs.existsSync(cached) || sha256File(cached) !== model.sha256) download(model.url, cached, modelProxy);
+  const actual = sha256File(cached);
+  if (actual !== model.sha256) throw new Error(`sha256 mismatch for ${model.name}: ${actual}`);
+  fs.copyFileSync(cached, dest);
+  console.log(`  [model] ${model.name}`);
+}
 
 console.log('[toolchain] done — run: node scripts/build.mjs');

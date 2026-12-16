@@ -737,8 +737,10 @@ int main ()
             PumpFor (60);
         }
         const std::string copyLine = LastLineFor (readLog (), "event=copy-bpm");
-        check (copyLine.find ("ok=1") != std::string::npos && FieldOf (copyLine, "value=") == "120.1",
-               "copy BPM button logs ok=1 value=120.1");
+        // Beat This! reports exactly 120.0 BPM for the synthetic 120 BPM track (the DSP estimator
+        // used to land on 120.06 -> "120.1").
+        check (copyLine.find ("ok=1") != std::string::npos && FieldOf (copyLine, "value=") == "120.0",
+               "copy BPM button logs ok=1 value=120.0");
         std::wstring clipText;
         if (IsClipboardFormatAvailable (CF_UNICODETEXT) && OpenClipboard (nullptr))
         {
@@ -752,7 +754,7 @@ int main ()
             }
             CloseClipboard ();
         }
-        check (clipText == L"120.1", "clipboard holds the BPM text (1 decimal) after clicking copy");
+        check (clipText == L"120.0", "clipboard holds the BPM text (1 decimal) after clicking copy");
         std::printf ("[editortest] clipboard BPM: %s\n", WideToUtf8 (clipText).c_str ());
 
         SendMessageW (children.host, kMsgPage, 0, 0);

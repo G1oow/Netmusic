@@ -1,6 +1,10 @@
+// Local BPM / key estimation: Beat This! (BPM) and S-KEY (key) models first, with the DSP
+// estimator below as the fallback when the models are unavailable.
 #include "analysis.h"
 
 #include "audio.h"
+#include "beatmodel.h"
+#include "keymodel.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -398,7 +402,8 @@ bool LoadCache (const std::wstring& audioPath, Result& out)
         else if (key == "minor")
             minor = std::atoi (value.c_str ());
     }
-    if (version != 1 || cachedSize != size || bpm <= 0.0 || bpmInt <= 0 || tonic < 0 || tonic > 11)
+    // v2: model-based estimates (v1 sidecars hold the DSP-only results and are recomputed).
+    if (version != 2 || cachedSize != size || bpm <= 0.0 || bpmInt <= 0 || tonic < 0 || tonic > 11)
         return false;
     out.ok = true;
     out.bpm = bpm;
@@ -418,7 +423,7 @@ void SaveCache (const std::wstring& audioPath, const Result& r)
         return;
     char buf[256];
     std::string body;
-    std::snprintf (buf, sizeof buf, "version=1\nsize=%llu\n", static_cast<unsigned long long> (size));
+    std::snprintf (buf, sizeof buf, "version=2\nsize=%llu\n", static_cast<unsigned long long> (size));
     body += buf;
     std::snprintf (buf, sizeof buf, "bpm=%.2f\nbpmInt=%d\ntonic=%d\nminor=%d\n", r.bpm, r.bpmInt, r.tonic,
                    r.minor ? 1 : 0);
@@ -461,18 +466,35 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
         return result;
     }
 
-    Estimate est;
-    if (! EstimateTrack (pcm.mono, pcm.sampleRate, est))
+    // Models first (Beat This! for tempo, S-KEY for key); the DSP estimator fills in whatever the
+    // models cannot provide (missing runtime/model files, very short audio, ...).
+    double modelBpm = 0.0;
+    int modelTonic = -1;
+    bool modelMinor = false;
+    std::wstring modelError;
+    const bool haveBpm = BeatModel::EstimateBpm (pcm.mono, pcm.sampleRate, modelBpm, modelError, cancel);
+    const bool haveKey = KeyModel::EstimateKey (pcm.mono, pcm.sampleRate, modelTonic, modelMinor, modelError, cancel);
+    if (cancel && cancel->load ())
     {
-        result.error = L"音频过短或过于安静，无法估计 BPM 与调性";
+        result.error = L"已取消";
         return result;
     }
 
+    Estimate est;
+    if (! haveBpm || ! haveKey)
+    {
+        if (! EstimateTrack (pcm.mono, pcm.sampleRate, est))
+        {
+            result.error = L"音频过短或过于安静，无法估计 BPM 与调性";
+            return result;
+        }
+    }
+
     result.ok = true;
-    result.bpm = est.bpm;
-    result.bpmInt = std::max (1, static_cast<int> (std::lround (est.bpm)));
-    result.tonic = est.tonic;
-    result.minor = est.minor;
+    result.bpm = haveBpm ? modelBpm : est.bpm;
+    result.bpmInt = std::max (1, static_cast<int> (std::lround (result.bpm)));
+    result.tonic = haveKey ? modelTonic : est.tonic;
+    result.minor = haveKey ? modelMinor : est.minor;
     result.keyName = KeyName (result.tonic, result.minor);
     result.cached = false;
     SaveCache (audioPath, result);

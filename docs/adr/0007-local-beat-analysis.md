@@ -1,6 +1,7 @@
 # 本地节拍分析（BPM / 调性）与剪贴板写入 BPM
 
 <!-- status: accepted -->
+<!-- 模型优先方案（Beat This! + S-KEY）见 [0008-local-model-analysis.md](0008-local-model-analysis.md)；本文的 DSP 管线保留为模型不可用时的回退。 -->
 
 新增「节拍页」：显示当前缓存音频的 BPM 与调性，并提供「复制 BPM」按钮。BPM / 调性在**本机**由 DSP 估计，不引入第三方服务；按钮只把 BPM 写入剪贴板，不做宿主窗口自动化。
 

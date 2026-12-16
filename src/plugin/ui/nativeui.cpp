@@ -4502,7 +4502,7 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
     }
     else if (beatState == BeatState::Done)
     {
-        statusText = L"分析完成 · 本地 DSP 估计，半速/倍速可能有两种解读，请与曲目核对";
+        statusText = L"分析完成 · 本地模型估计，半速/倍速可能有两种解读，请与曲目核对";
         statusColor = Pal::Success;
     }
     else if (beatState == BeatState::Failed)

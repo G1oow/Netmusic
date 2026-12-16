@@ -1,6 +1,6 @@
 # AGENTS.md — Netmusic VST
 
-VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FLAC / 320k MP3，原格式，不转 WAV）→ 展示曲目信息 → 从「拖拽区」把音频拖进 FL Studio 轨道；顶栏「节拍」页展示本地估计的 BPM 与调性，并把 BPM 复制到剪贴板供 FL Studio 速度显示粘贴。
+VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FLAC / 320k MP3，原格式，不转 WAV）→ 展示曲目信息 → 从「拖拽区」把音频拖进 FL Studio 轨道；顶栏「节拍」页展示本地模型估计的 BPM 与调性，并把 BPM 复制到剪贴板供 FL Studio 速度显示粘贴。
 领域术语见 [CONTEXT.md](CONTEXT.md)，架构与范围决策见 [docs/adr/](docs/adr/)，前端视觉/交互规范见 [docs/frontend-design.md](docs/frontend-design.md)。
 
 ## 硬约束
@@ -20,8 +20,10 @@ VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FL
 | LLVM（`clang-cl.exe` / `lld-link.exe` / `llvm-readobj` 等） | 23.1.7 `x86_64-pc-windows-msvc` | `.toolchain/llvm/` | 南京大学 github-release 镜像（GitHub 直连约 40 KB/s，镜像约 18 MB/s） |
 | MSVC CRT + Windows SDK（`/winsysroot` 布局） | MSVC 14.44.17.14、SDK 10.0.26100 | `.toolchain/xwin/` → `VC/Tools/MSVC/14.44.17.14/{include,lib/x64}`、`Windows Kits/10/{Include,Lib}/10.0.26100/{ucrt,um,shared,winrt}` | `xwin 0.10.0 splat --use-winsysroot-style --preserve-ms-arch-notation --disable-symlinks --arch x86_64` |
 | VST3 SDK（include 根） | master（SDK 3.8.1） | `.toolchain/vst3sdk/` → `public.sdk/source`, `base/…`, `pluginterfaces/…` | steinbergmedia `vst3_public_sdk` + `vst3_base` + `vst3_pluginterfaces`（经 `gh-proxy.org`）。上游已拆仓，`vst3_public_sdk` 只有 `source/`+`samples/`，需重排成 `public.sdk/` 根 |
+| ONNX Runtime（`onnxruntime.dll`，MIT） | 1.22.0 `win-x64` | `.toolchain/onnxruntime/{bin/onnxruntime.dll,include/}` | NuGet `Microsoft.ML.OnnxRuntime`（`bootstrap-toolchain.mjs` 解包） |
+| 分析模型（MIT 权重，ONNX） | `beat_this_small0.onnx` 10.5 MB、`skey.onnx` 0.34 MB | `.toolchain/models/` | HuggingFace `nilsbc/beat-this-onnx`、`musetric/skey-onnx`（sha256 校验） |
 
-运行时前提：仅依赖 Windows 自带组件——Direct2D / DirectWrite / WIC（`d2d1.dll` / `dwrite.dll` / `windowscodecs.dll`）与 Media Foundation（`mfplat.dll` / `mfreadwrite.dll`，FLAC/MP3 解码，Win10+ 系统组件）。插件不需要 WebView2 Runtime，也不向 bundle 复制任何第三方 DLL。
+运行时前提：Windows 自带组件——Direct2D / DirectWrite / WIC（`d2d1.dll` / `dwrite.dll` / `windowscodecs.dll`）与 Media Foundation（`mfplat.dll` / `mfreadwrite.dll`，FLAC/MP3 解码，Win10+ 系统组件）；插件不需要 WebView2 Runtime。**bundle 内附带 `onnxruntime.dll`（MIT，12.4 MB）与两个 ONNX 模型（10.9 MB）**（`Contents/x86_64-win/onnxruntime.dll`、`Contents/Resources/*.onnx`，见 ADR 0008）；`onnxruntime.dll` 由插件运行时 `LoadLibraryExW` 从插件目录动态加载（不链接 import lib、不装系统组件），缺失/失败时回退内置 DSP（见 ADR 0007）。
 
 ## 构建 / 验证
 
@@ -29,12 +31,12 @@ VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FL
 node scripts/bootstrap-toolchain.mjs   # 幂等：缺什么下什么
 node scripts/build.mjs [--force]       # build/obj/*.obj → dist/Netmusic.vst3 + build/{probe,nettest,editortest}.exe
 build\probe.exe                        # 冒烟宿主：导出符号→工厂→类信息→createInstance→总线→接口→process 直通
-build\nettest.exe <cmd>                # 后端：parse/detail/url/fetch/paths/config/clear-cache/rsa/aes/analyze/beatgen
+build\nettest.exe <cmd>                # 后端：parse/detail/url/fetch/paths/config/clear-cache/rsa/aes/analyze/beatgen/logmel
 build\editortest.exe                   # 编辑器宿主：createView("editor")→attached(HWND)→原生 UI 渲染/布局/字体/控件/设置抽屉/快照 + CF_HDROP + URL 聚焦/全选/退格/删除/回车 + 单击复制 + 缩放 + 节拍页（分析/复制 BPM）
 ```
 
-- 产物：`dist/Netmusic.vst3/Contents/x86_64-win/Netmusic.vst3`（纯原生 UI，无外部运行时依赖）。`dist/` 与 `build/` 均不入库。
-- `editortest.exe` 设置 `NETMUSIC_BRIDGE_LOG=build\editortest-bridge.log`（插件把 `attached/com/native-create/layout/fonts/controls/native-ready/open-settings/saveSettings/clearCache/fetchResult/drag-*/snapshot/page/beat-page/analysis-start/analysis/copy-bpm` 等事件写入该日志）与 `NETMUSIC_SNAPSHOT=build\native-ui-snapshot.png`（首帧后用 WIC 写出 PNG），并验证原生 EDIT/ComboBox 控件、设置抽屉开关、字体数量、快照非空、CF_HDROP 与节拍页（合成 120 BPM C 大调 WAV → `event=analysis ok=1` → 点击复制按钮 → 剪贴板 `120.1`，快照 `build\native-ui-beat.png`）。
+- 产物：`dist/Netmusic.vst3/Contents/x86_64-win/Netmusic.vst3`（纯原生 UI）+ 同目录 `onnxruntime.dll` + `Contents/Resources/{beat_this_small0.onnx,skey.onnx}`（`build.mjs` 每次从 `.toolchain/` 复制；模型缺失直接报错退出）。`dist/` 与 `build/` 均不入库。
+- `editortest.exe` 设置 `NETMUSIC_BRIDGE_LOG=build\editortest-bridge.log`（插件把 `attached/com/native-create/layout/fonts/controls/native-ready/open-settings/saveSettings/clearCache/fetchResult/drag-*/snapshot/page/beat-page/analysis-start/analysis/copy-bpm` 等事件写入该日志）与 `NETMUSIC_SNAPSHOT=build\native-ui-snapshot.png`（首帧后用 WIC 写出 PNG），并验证原生 EDIT/ComboBox 控件、设置抽屉开关、字体数量、快照非空、CF_HDROP 与节拍页（合成 120 BPM C 大调 WAV → `event=analysis ok=1` → 点击复制按钮 → 剪贴板 `120.0`，快照 `build\native-ui-beat.png`）。
 - 在 FL 里加载：FL Plugin Manager 添加自定义 VST3 搜索路径 `<repo>\dist`（一次性）。注意该自定义路径必须登记为 VST3 类型：FL 的界面添加搜索路径默认当作 VST2（`plugclass=0`，只扫 `.dll`），需把注册表 `HKCU\SOFTWARE\Image-Line\Shared\Plugin search paths\List\<n>\plugclass` 改为 7（与 `C:\Program Files\Common Files\VST3\` 那条一致）并 `selected=1`，然后重新扫描；扫描日志在 `G:\FL25\setting\FL Studio\Support\Logs\PluginManager v1.8.1.5589.log`，插件记录写到 `...\Plugin database\Installed\Effects\VST3\Netmusic.fst`。
 
 编译/链接要点（`scripts/build.mjs`）：
@@ -47,7 +49,7 @@ build\editortest.exe                   # 编辑器宿主：createView("editor")�
 - 编辑视图：`src/plugin/ui/editor.cpp`（`EditorView : CPluginView`，`createView("view"|"editor"|nullptr)`，接受 FL 的 `"editor"` 请求；`attached` 中 `CoInitializeEx(STA)` 后创建 `src/plugin/ui/nativeui.cpp` 的原生子窗口 `NetmusicNativeHost`；`onSize` 转发 `NativeUi::Resize`；另有定时器把子窗口客户区贴合父窗口尺寸，兼容 FL 不调用 `onSize` 的情况）。`NativeUi` 用 Direct2D `ID2D1HwndRenderTarget` 绘制（工业黑胶配色令牌在 `Pal::*`、规范见 [docs/frontend-design.md](docs/frontend-design.md)）、DirectWrite 排版（按 `config.font` 切换字体族，CJK 走系统 fallback）、WIC 解码封面（后台线程 WinHTTP 下载 + WIC→BGRA，主线程建 `ID2D1Bitmap`，方形裁切）。顶栏页签 `解析`（`page=0`）/ `节拍`（`page=1`）由 `SwitchPage()` 切换：解析页含搜索行、曲目卡/待机面板、拖拽区与状态条；节拍页显示本地估计的 BPM（46px 等宽，1 位小数）+ 调性（`C 大调`/`F# 小调`）+ 状态行与 `复制 BPM` / `重新分析` 按钮，并隐藏 URL 原生 EDIT。文本输入是原生 `EDIT`（链接框用 `ES_MULTILINE | ES_AUTOHSCROLL` 模拟单行、`EM_SETRECTNP` 垂直居中并由子类 `WM_PAINT` 用同一格式矩形自绘占位文案，覆盖 URL 框内大部分面积；Cookie 多行）与 owner-draw `COMBOBOX`（音质/字体），子类化拦截 Enter/Esc/Ctrl+A 等快捷键（Ctrl+A 另有 `WM_CHAR 0x01` 兜底、链接框双击全选），并以线程级 `WH_KEYBOARD` 钩子（`KeyboardHookProc`，安装结果记 `event=keyboard-hook`）在宿主 `TranslateAccelerator`/全局热键处理前吞掉聚焦 EDIT 上的 `Ctrl+A/C/X/V/Z` 并回放 `Enter`（`kMsgLinkEnter` → `StartResolve`）/`Backspace`（`WM_CHAR '\b'`）/`Delete`（`WM_KEYDOWN VK_DELETE`）、整框点击定位与下拉展开；顶栏 `− / 百分比 / +` 缩放步进器写入 `config.zoom`（`80–150`，步进 10）并统一缩放布局/鼠标换算/原生控件/字体/D2D DPI；fetch 在工作线程跑 `Fetch::Run` 后 `PostMessageW` 回 UI 线程；解析成功后自动在后台线程跑 `Analysis::AnalyzeFile`（`beatToken` 丢弃过期结果，`Destroy` 时 join）；`CopyBpmAction()` 把 1 位小数的 BPM 以 `CF_UNICODETEXT` 写入剪贴板（日志 `event=copy-bpm`，页脚提示去 FL 速度显示处双击粘贴；VST3 无宿主 tempo 写入接口，不做宿主窗口自动化）；拖拽区单击把缓存音频以 `CF_HDROP` 复制到剪贴板（`Drag::CopyFilesToClipboard`），按住移动超过 `SM_CXDRAG/SM_CYDRAG` 才调用 `Drag::DoDragFiles`。诊断日志默认写 `.runtime\logs\plugin.log`（`NETMUSIC_BRIDGE_LOG` 可覆盖）。
 - OLE 拖拽源在 `src/plugin/ui/drag.cpp`：`HdropDataObject : IDataObject`（`CF_HDROP` + `Preferred DropEffect=COPY`，`EnumFormatEtc` 支持）与 `IDropSource`，`DoDragFiles()` 在 UI 线程跑 `DoDragDrop`；`CopyFilesToClipboard()` 以同样的 `CF_HDROP` + `Preferred DropEffect=COPY` 写入剪贴板。仅允许拖拽/复制 `.runtime\cache\` 下的文件。
 - 字体列表 `src/plugin/ui/fonts.cpp`：`EnumFontFamiliesExW`（`DEFAULT_CHARSET`，过滤 `@` 竖排名，排序去重）。
-- 节拍分析：`src/plugin/net/audio.{h,cpp}`（Media Foundation `IMFSourceReader` 解 FLAC/MP3/WAV → 单声道 float，线性插值重采样到 22050 Hz，最多前 12 分钟，支持取消）与 `src/plugin/net/analysis.{h,cpp}`（1024 点 FFT 对数谱通量 → 局部去均值 → 自相关 + 对数正态先验（120 BPM、1 个八度）选滞后 → 抛物线插值得原始 BPM，折叠进 `85–185`；4096 点 FFT 峰值拾取（80–2500 Hz，抛物线频率插值）累加 12 维 chroma → Pearson 相关 Krumhansl-Kessler 大小调轮廓定调性；结果旁挂缓存 `<音频文件名>.analysis.txt`，音频尺寸变化即失效）。
+- 节拍分析：`src/plugin/net/audio.{h,cpp}`（Media Foundation `IMFSourceReader` 解 FLAC/MP3/WAV → 单声道 float，线性插值重采样到 22050 Hz，最多前 12 分钟，支持取消）、`onnxrt.{h,cpp}`（运行时从插件目录 `LoadLibraryExW` 加载 `onnxruntime.dll`；`FindModel` 依次查 `NETMUSIC_MODELS_DIR` / `<module>\..\Resources` / `<module>\models`）、`beatmodel.{h,cpp}`（自研 log-mel：22050 Hz / n_fft 1024 / hop 441 / 128 mel / 30–11000 Hz / Slaney mel 且**无**面积归一化 / `log1p(1000·x)`；Beat This! small0 分块 1500 帧、border 6、`keep_first` 聚合；±3 帧局部极大峰值 + 相邻合并 + 最小二乘拟合 beat 序号→帧得 BPM，折叠进 `85–185`）、`keymodel.{h,cpp}`（S-KEY：22050 Hz 单声道峰值归一化输入 → 24 类 argmax → tonic + 大小调）与 `analysis.{h,cpp}`（模型优先，缺 DLL/模型或失败时回退原 DSP：1024 点 FFT 谱通量 → 去均值 → 自相关 + 对数正态先验 → 抛物线插值；4096 点 FFT 峰值 chroma → Krumhansl-Kessler 相关；模型推理取前 240 秒；结果旁挂缓存 `<音频文件名>.analysis.txt`，`version=2`，音频尺寸变化即失效）。
 
 ## 身份信息（勿改）
 
@@ -60,16 +62,16 @@ build\editortest.exe                   # 编辑器宿主：createView("editor")�
 ```
 CONTEXT.md            术语表（只放领域术语）
 AGENTS.md             本文件
-docs/adr/             架构与范围决策（0001 技术栈、0002 工具链、0003 运行时数据、0004 MVP 范围、0005 分支与推送、0006 原生 UI、0007 本地节拍分析）
+docs/adr/             架构与范围决策（0001 技术栈、0002 工具链、0003 运行时数据、0004 MVP 范围、0005 分支与推送、0006 原生 UI、0007 本地节拍分析、0008 本地模型分析）
 docs/frontend-design.md  前端设计规范（设计令牌、排版、布局尺寸、组件、动效与交互规范）
 scripts/              bootstrap-toolchain.mjs（工具链安装）、build.mjs（插件 + probe/nettest/editortest 构建）
 src/plugin/           插件 C++ 源码：netmusic.h/.cpp（处理器+控制器）、netmusicentry.cpp（工厂）、
-                      ui/{nativeui,editor,fonts,drag}.{h,cpp}、net/{json,text,weapi,http,runtime,netease,fetch,audio,analysis}.{h,cpp}
+                      ui/{nativeui,editor,fonts,drag}.{h,cpp}、net/{json,text,weapi,http,runtime,netease,fetch,audio,onnxrt,beatmodel,keymodel,analysis}.{h,cpp}
 tools/probe/          probe.cpp 冒烟宿主
 tools/nettest/        nettest.cpp 后端命令行测试
 tools/editortest/     editortest.cpp 编辑器/原生 UI/拖拽/节拍页宿主测试
 tools/testwav/        testwav.h 合成节拍/调性测试音频（nettest beatgen 与 editortest 共用）
-.toolchain/           [gitignored] 工具链
+.toolchain/           [gitignored] 工具链 + onnxruntime/（DLL+头+许可）+ models/（beat_this_small0.onnx、skey.onnx）
 .runtime/             [gitignored] config.json + cache/ + logs/
 dist/ build/          [gitignored] 产物与中间文件
 1.js                  网易云接口参考（只读）

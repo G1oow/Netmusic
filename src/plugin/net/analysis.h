@@ -1,4 +1,5 @@
-// Local BPM / key estimation for a cached audio file (Media Foundation decode + DSP).
+// Local BPM / key estimation for a cached audio file (Media Foundation decode, Beat This! / S-KEY
+// ONNX models first and a built-in DSP fallback).
 #pragma once
 
 #include <atomic>

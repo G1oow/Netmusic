@@ -176,11 +176,11 @@
 
 - 进入方式：顶栏页签切换（`SwitchPage(1)`，日志 `event=page value=1`）。节拍页**不显示**搜索行、状态条、曲目卡与拖拽区；URL 原生 `EDIT` 隐藏（`UpdateChildren` 仅在 `page == 0` 显示链接框），`焦点` 回到宿主窗口。横幅（Banner）与页脚在节拍页照常显示。
 - 面板 `rBeatPanel`：`{pad, contentTop, W-pad, contentBottom}`，最小高 `232`；`Surface` 底 + `Border` 1px 边框 + 左侧 2px 朱红竖条 + 7px 角标。
-- 面板内自上而下：`02 // BEAT & KEY`（左）/ `LOCAL ANALYSIS`（右）→ 曲目标题行（`标题 — 歌手`，单行省略）→ 1px 分隔线 → 大号等宽 BPM 数值（`46px / 800`，1 位小数如 `120.1`，无结果时 `--`）+ `BPM` 单位标注 → 右侧 `KEY // 调性` 标签与调性值（`20px / 700`，如 `C 大调`、`F# 小调`）→ 状态行（未解析 / 本地分析中… / 分析完成 · 本地 DSP 估计，半速/倍速可能有两种解读，请与曲目核对 / 分析失败：<原因>，颜色分别 `TextTertiary` / `TextSecondary` / `Success` / `Danger`）→ 提示行（`按钮把 BPM（1 位小数）写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。`）。
+- 面板内自上而下：`02 // BEAT & KEY`（左）/ `LOCAL ANALYSIS`（右）→ 曲目标题行（`标题 — 歌手`，单行省略）→ 1px 分隔线 → 大号等宽 BPM 数值（`46px / 800`，1 位小数如 `120.1`，无结果时 `--`）+ `BPM` 单位标注 → 右侧 `KEY // 调性` 标签与调性值（`20px / 700`，如 `C 大调`、`F# 小调`）→ 状态行（未解析 / 本地分析中… / 分析完成 · 本地模型估计，半速/倍速可能有两种解读，请与曲目核对 / 分析失败：<原因>，颜色分别 `TextTertiary` / `TextSecondary` / `Success` / `Danger`）→ 提示行（`按钮把 BPM（1 位小数）写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。`）。
 - 按钮行贴面板底部（距底 20）：主按钮 `复制 BPM`（`Accent` 底 + `OnAccent` 字，宽 ≥132，无结果时禁用态沿用解析按钮的暗朱红 `#2D1B1A`/`#8F6865`/`#4A2826`；点击后 1.2s 内文案变为 `已复制 BPM`）+ 次级按钮 `重新分析`（宽 ≥96，分析中显示 `分析中…` 且不可点）。
 - 调性名称：12 个音名（`C, C#, D, D#, E, F, F#, G, G#, A, A#, B`）+ ` 大调` / ` 小调`。
-- 数据来源：本地 DSP 分析缓存音频（见 ADR 0007）。分析在后台线程运行，成功/失败写入日志 `event=analysis ok=1 bpm=<原始两位小数> bpmInt=<取整> tonic=<0-11> minor=<0|1> cached=<0|1> key=<名称>` / `event=analysis ok=0 error=<原因>`；分析结果旁挂缓存文件 `<音频文件名>.analysis.txt`（与音频同目录，`ClearCache` 一并清除），尺寸变化时自动失效重算。
-- BPM 保留 1 位小数展示与复制（`%.1f`，如 `120.1`；缓存与日志另存两位小数原始值 `bpm` 与取整值 `bpmInt`），估计值折叠进 `85–185` BPM 区间以消除半速/倍速歧义；调性由 4096 点 FFT 峰值 chroma + Krumhansl-Kessler 调性轮廓相关度选出。
+- 数据来源：本地模型分析（Beat This! / S-KEY，见 ADR 0008；不可用时回退 ADR 0007 的 DSP）。分析在后台线程运行，成功/失败写入日志 `event=analysis ok=1 bpm=<原始两位小数> bpmInt=<取整> tonic=<0-11> minor=<0|1> cached=<0|1> key=<名称>` / `event=analysis ok=0 error=<原因>`；分析结果旁挂缓存文件 `<音频文件名>.analysis.txt`（与音频同目录，`ClearCache` 一并清除），尺寸变化时自动失效重算。
+- BPM 保留 1 位小数展示与复制（`%.1f`，如 `120.1`；缓存与日志另存两位小数原始值 `bpm` 与取整值 `bpmInt`），估计值折叠进 `85–185` BPM 区间以消除半速/倍速歧义；调性由 S-KEY 模型给出，模型不可用时回退 DSP（4096 点 FFT 峰值 chroma + Krumhansl-Kessler 调性轮廓）。
 
 ---
 

@@ -58,6 +58,7 @@ const projectIncludeFlags = [
   `/I${path.join(repo, 'src', 'plugin')}`,
   `/I${path.join(repo, 'src', 'plugin', 'ui')}`,
   `/I${path.join(repo, 'src', 'plugin', 'net')}`,
+  `/I${path.join(tc, 'onnxruntime', 'include')}`,
 ];
 const compileFlags = [
   '/nologo', '/c', '/std:c++20', '/EHsc', '/MT', '/O2', '/utf-8',
@@ -101,7 +102,8 @@ const sdkSources = [
   'pluginterfaces/base/coreiids.cpp',
 ].map((p) => path.join(vst3Sdk, p));
 
-const netSources = ['json', 'text', 'weapi', 'http', 'runtime', 'netease', 'fetch', 'audio', 'analysis'].map((n) =>
+const netSources = ['json', 'text', 'weapi', 'http', 'runtime', 'netease', 'fetch', 'audio', 'analysis',
+  'onnxrt', 'beatmodel', 'keymodel'].map((n) =>
   path.join(repo, 'src', 'plugin', 'net', `${n}.cpp`),
 );
 const uiSources = ['fonts', 'drag', 'nativeui', 'editor'].map((n) =>
@@ -184,6 +186,28 @@ async function pool(items, worker, concurrency = 6) {
   });
   await Promise.all(runners);
   return results;
+}
+
+//--- runtime assets: ONNX Runtime DLL + models ------------------------------
+const ortDll = path.join(tc, 'onnxruntime', 'bin', 'onnxruntime.dll');
+const modelNames = ['beat_this_small0.onnx', 'skey.onnx'];
+const assets = [['onnxruntime.dll', ortDll], ...modelNames.map((n) => [n, path.join(tc, 'models', n)])];
+for (const [label, p] of assets) {
+  if (!fs.existsSync(p)) {
+    console.error(`[build] missing ${label} at ${p}\n        run: node scripts/bootstrap-toolchain.mjs`);
+    process.exit(2);
+  }
+}
+const resourcesDir = path.join(bundleDir, 'Contents', 'Resources');
+const testModelsDir = path.join(repo, 'build', 'models');
+fs.mkdirSync(binDir, { recursive: true });
+fs.mkdirSync(resourcesDir, { recursive: true });
+fs.mkdirSync(testModelsDir, { recursive: true });
+fs.copyFileSync(ortDll, path.join(binDir, 'onnxruntime.dll'));
+fs.copyFileSync(ortDll, path.join(repo, 'build', 'onnxruntime.dll'));
+for (const name of modelNames) {
+  fs.copyFileSync(path.join(tc, 'models', name), path.join(resourcesDir, name));
+  fs.copyFileSync(path.join(tc, 'models', name), path.join(testModelsDir, name));
 }
 
 //--- build -----------------------------------------------------------------
