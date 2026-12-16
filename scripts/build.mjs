@@ -58,6 +58,7 @@ const sysIncludeFlags = [
 const projectIncludeFlags = [
   `/I${vst3Sdk}`,
   `/I${path.join(repo, 'src', 'plugin')}`,
+  `/I${path.join(repo, 'src', 'plugin', 'ui')}`,
   `/I${path.join(repo, 'src', 'plugin', 'net')}`,
   `/I${path.join(webview2, 'build', 'native', 'include')}`,
 ];
@@ -105,9 +106,14 @@ const netSources = ['json', 'text', 'weapi', 'http', 'runtime', 'netease', 'fetc
   path.join(repo, 'src', 'plugin', 'net', `${n}.cpp`),
 );
 
+const uiSources = ['fonts', 'drag', 'webview', 'editor'].map((n) =>
+  path.join(repo, 'src', 'plugin', 'ui', `${n}.cpp`),
+);
+
 const pluginSources = [
   path.join(repo, 'src', 'plugin', 'netmusic.cpp'),
   path.join(repo, 'src', 'plugin', 'netmusicentry.cpp'),
+  ...uiSources,
   ...netSources,
 ];
 
@@ -234,6 +240,30 @@ await run(
   { quiet: true },
 );
 console.log(`[build] ok  ${rel(nettestOut)}`);
+
+//--- editortest (Win32 host for the editor view + WebView2 bridge) ---------
+const editortestSrc = path.join(repo, 'tools', 'editortest', 'editortest.cpp');
+const editortestOut = path.join(repo, 'build', 'editortest.exe');
+const editortestObjs = await Promise.all(
+  [
+    editortestSrc,
+    path.join(repo, 'src', 'plugin', 'ui', 'fonts.cpp'),
+    path.join(repo, 'src', 'plugin', 'ui', 'drag.cpp'),
+    path.join(vst3Sdk, 'public.sdk', 'source', 'vst', 'vstinitiids.cpp'),
+    path.join(vst3Sdk, 'public.sdk', 'source', 'common', 'commoniids.cpp'),
+    path.join(vst3Sdk, 'pluginterfaces', 'base', 'coreiids.cpp'),
+  ].map((src) => compileSource(src, force)),
+);
+await run(
+  lldLink,
+  [
+    '/nologo', '/MACHINE:X64', '/SUBSYSTEM:CONSOLE', `/OUT:${editortestOut}`,
+    `/LIBPATH:${msvcLib}`, `/LIBPATH:${ucrtLib}`, `/LIBPATH:${umLib}`,
+    ...editortestObjs, ...systemLibs,
+  ],
+  { quiet: true },
+);
+console.log(`[build] ok  ${rel(editortestOut)}`);
 
 const sizeKb = (fs.statSync(pluginOut).size / 1024).toFixed(0);
 console.log(`[build] ok  ${rel(pluginOut)}  (${sizeKb} KB)  in ${((Date.now() - t0) / 1000).toFixed(1)}s`);

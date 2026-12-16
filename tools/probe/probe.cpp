@@ -156,12 +156,22 @@ int main (int argc, char** argv)
     {
         const int32 paramCount = ctrl->getParameterCount ();
         std::printf ("[probe] parameter count=%d\n", paramCount);
-        IPlugView* view = ctrl->createView ("editor");
-        std::printf ("[probe] createView(\"editor\") ptr=%p\n", static_cast<void*> (view));
+        IPlugView* view = ctrl->createView ("view");
+        std::printf ("[probe] createView(\"view\") ptr=%p\n", static_cast<void*> (view));
+        check (view != nullptr, "IEditController::createView(\"view\")");
         if (view)
         {
+            const bool supportsHwnd = view->isPlatformTypeSupported (kPlatformTypeHWND) == kResultTrue;
             std::printf ("[probe] view isPlatformTypeSupported(%s)=%s\n", kPlatformTypeHWND,
-                         view->isPlatformTypeSupported (kPlatformTypeHWND) == kResultTrue ? "yes" : "no");
+                         supportsHwnd ? "yes" : "no");
+            check (supportsHwnd, "view supports kPlatformTypeHWND");
+            check (view->canResize () == kResultTrue, "view canResize()");
+            ViewRect size {};
+            const tresult sizeResult = view->getSize (&size);
+            std::printf ("[probe] view size=%dx%d\n", static_cast<int> (size.right - size.left),
+                         static_cast<int> (size.bottom - size.top));
+            check (sizeResult == kResultOk && size.right - size.left >= 560 && size.bottom - size.top >= 460,
+                   "view getSize() >= 560x460");
             view->release ();
         }
     }

@@ -1,5 +1,7 @@
 #include "netmusic.h"
 
+#include "ui/editor.h"
+
 #include "base/source/fstreamer.h"
 #include "pluginterfaces/vst/vstspeaker.h"
 #include "public.sdk/source/vst/vstaudioprocessoralgo.h"
@@ -79,6 +81,13 @@ tresult PLUGIN_API Plugin::process (ProcessData& data)
         if (out[i])
             std::memset (out[i], 0, bytes);
     return kResultOk;
+}
+
+IPlugView* PLUGIN_API Plugin::createView (FIDString name)
+{
+    if (name && std::strcmp (name, "view") != 0)
+        return nullptr;
+    return new EditorView ();
 }
 
 tresult PLUGIN_API Plugin::getState (IBStream* state)
