@@ -14,8 +14,12 @@ struct Result
     int status = 0;
     std::string body;
     std::wstring finalUrl;
+    std::wstring rawHeaders; // raw response headers (CRLF separated), includes every Set-Cookie line
     std::wstring error;
 };
+
+// Value of the first "<name>=..." pair on a Set-Cookie response header line (empty when absent).
+std::wstring SetCookieValue (const Result& result, const wchar_t* name);
 
 std::wstring UserAgent ();
 

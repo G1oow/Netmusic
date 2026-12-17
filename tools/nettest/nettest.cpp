@@ -6,6 +6,7 @@
 #include "fetch.h"
 #include "http.h"
 #include "netease.h"
+#include "qrcode.h"
 #include "runtime.h"
 #include "text.h"
 #include "weapi.h"
@@ -307,6 +308,119 @@ int CmdLogMel (int argc, wchar_t** argv)
     }
     return 0;
 }
+int CmdQrKey ()
+{
+    const Netease::QrKey r = Netease::FetchQrKey ();
+    Print (L"ok", r.ok ? L"true" : L"false");
+    Print (L"code", std::to_wstring (r.code));
+    if (r.ok)
+    {
+        Print (L"unikey", r.key);
+        Print (L"qrUrl", Netease::QrLoginUrl (r.key));
+    }
+    else
+    {
+        Print (L"error", r.error);
+    }
+    return r.ok ? 0 : 1;
+}
+
+int CmdQrCheck (int argc, wchar_t** argv)
+{
+    const std::wstring key = argc > 2 ? argv[2] : L"";
+    const Netease::QrCheck r = Netease::CheckQrLogin (key);
+    const wchar_t* status = L"error";
+    switch (r.status)
+    {
+    case Netease::QrStatus::Waiting: status = L"waiting"; break;
+    case Netease::QrStatus::Scanned: status = L"scanned"; break;
+    case Netease::QrStatus::Confirmed: status = L"confirmed"; break;
+    case Netease::QrStatus::Expired: status = L"expired"; break;
+    default: break;
+    }
+    Print (L"status", status);
+    Print (L"code", std::to_wstring (r.code));
+    Print (L"message", r.message);
+    Print (L"nickname", r.nickname);
+    // Never print the cookie itself: only whether a MUSIC_U session was captured.
+    Print (L"cookieSet", r.cookie.empty () ? L"false" : L"true");
+    Print (L"hasMusicU", r.cookie.find (L"MUSIC_U=") != std::wstring::npos ? L"true" : L"false");
+    if (r.status == Netease::QrStatus::Error)
+        return 1;
+    return r.status == Netease::QrStatus::Confirmed && r.cookie.empty () ? 2 : 0;
+}
+
+int CmdQr (int argc, wchar_t** argv)
+{
+    // nettest qr <text> [out.pgm]: prints the QR summary and optionally writes a P5 PGM
+    // (quiet zone 4 modules, 6 px per module) for external decoder checks (e.g. jsQR).
+    if (argc < 3)
+    {
+        Print (L"error", L"usage: nettest qr <text> [out.pgm]");
+        return 2;
+    }
+    QrCode::Matrix m;
+    const bool ok = QrCode::Encode (Text::ToUtf8 (argv[2]), m);
+    Print (L"ok", ok ? L"true" : L"false");
+    if (! ok)
+        return 1;
+    Print (L"version", std::to_wstring (m.version));
+    Print (L"size", std::to_wstring (m.size));
+    int dark = 0;
+    for (const uint8_t v : m.modules)
+        dark += v ? 1 : 0;
+    Print (L"dark", std::to_wstring (dark));
+    if (argc > 3)
+    {
+        const int scale = 6;
+        const int quiet = 4;
+        const int dim = (m.size + quiet * 2) * scale;
+        std::FILE* f = nullptr;
+        if (_wfopen_s (&f, argv[3], L"wb") != 0 || ! f)
+        {
+            Print (L"pgm", L"write-failed");
+            return 1;
+        }
+        std::fprintf (f, "P5\n%d %d\n255\n", dim, dim);
+        for (int py = 0; py < dim; ++py)
+        {
+            for (int px = 0; px < dim; ++px)
+            {
+                const int mx = px / scale - quiet;
+                const int my = py / scale - quiet;
+                std::fputc (m.at (mx, my) ? 0 : 255, f);
+            }
+        }
+        std::fclose (f);
+        Print (L"pgm", argv[3]);
+    }
+    return 0;
+}
+
+int CmdSetCookie ()
+{
+    // Synthetic header blob: multiple Set-Cookie lines, Expires commas, unrelated cookies first.
+    Http::Result r;
+    r.rawHeaders = L"HTTP/1.1 200 OK\r\n"
+                   L"Set-Cookie: NMTID=nm-test-value; Max-Age=315360000; Expires=Sun, 14 Dec 2036 11:22:45 GMT; Path=/; Domain=music.163.com\r\n"
+                   L"Set-Cookie: MUSIC_U=music-u-test-value; Max-Age=1296000; Path=/; HttpOnly\r\n"
+                   L"Set-Cookie: __csrf=csrf-test-value; Path=/\r\n"
+                   L"Content-Type: application/json\r\n"
+                   L"\r\n";
+    const std::wstring musicU = Http::SetCookieValue (r, L"MUSIC_U");
+    const std::wstring csrf = Http::SetCookieValue (r, L"__csrf");
+    const std::wstring nmtid = Http::SetCookieValue (r, L"NMTID");
+    const std::wstring missing = Http::SetCookieValue (r, L"NOT_THERE");
+    Print (L"musicU", musicU == L"music-u-test-value" ? L"ok" : L"bad");
+    Print (L"csrf", csrf == L"csrf-test-value" ? L"ok" : L"bad");
+    Print (L"nmtid", nmtid == L"nm-test-value" ? L"ok" : L"bad");
+    Print (L"missingEmpty", missing.empty () ? L"ok" : L"bad");
+    const bool ok = musicU == L"music-u-test-value" && csrf == L"csrf-test-value" &&
+                    nmtid == L"nm-test-value" && missing.empty ();
+    Print (L"ok", ok ? L"true" : L"false");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main ()
@@ -316,7 +430,7 @@ int main ()
     wchar_t** argv = CommandLineToArgvW (GetCommandLineW (), &argc);
     if (! argv || argc < 2)
     {
-        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache|rsa|aes|analyze|beatgen ...");
+        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache|rsa|aes|analyze|beatgen|qr|qrkey|qrcheck ...");
         if (argv)
             LocalFree (argv);
         return 2;
@@ -347,6 +461,14 @@ int main ()
         rc = CmdBeatGen (argc, argv);
     else if (cmd == L"logmel")
         rc = CmdLogMel (argc, argv);
+    else if (cmd == L"qr")
+        rc = CmdQr (argc, argv);
+    else if (cmd == L"qrkey")
+        rc = CmdQrKey ();
+    else if (cmd == L"qrcheck")
+        rc = CmdQrCheck (argc, argv);
+    else if (cmd == L"setcookie")
+        rc = CmdSetCookie ();
     else
     {
         Print (L"error", L"unknown command: " + cmd);

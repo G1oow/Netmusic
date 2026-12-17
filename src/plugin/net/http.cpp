@@ -152,6 +152,23 @@ std::wstring FinalUrl (HINTERNET req)
     return s;
 }
 
+std::wstring RawHeaders (HINTERNET req)
+{
+    DWORD len = 0;
+    WinHttpQueryHeaders (req, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &len,
+                         WINHTTP_NO_HEADER_INDEX);
+    if (GetLastError () != ERROR_INSUFFICIENT_BUFFER || len == 0)
+        return {};
+    std::wstring buf (len / sizeof (wchar_t), L'\0');
+    if (! WinHttpQueryHeaders (req, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, buf.data (), &len,
+                               WINHTTP_NO_HEADER_INDEX))
+        return {};
+    buf.resize (len / sizeof (wchar_t));
+    while (! buf.empty () && buf.back () == L'\0')
+        buf.pop_back ();
+    return buf;
+}
+
 uint64_t ContentLength (HINTERNET req)
 {
     wchar_t buf[64] = {};
@@ -223,6 +240,7 @@ Result Get (const std::wstring& url, const std::wstring& headers, size_t maxByte
         return res;
     res.status = StatusCode (r.req.h);
     res.finalUrl = FinalUrl (r.req.h);
+    res.rawHeaders = RawHeaders (r.req.h);
     if (res.status != 200)
     {
         if (! ReadBody (r.req.h, 4096, res.body, res.error))
@@ -244,6 +262,7 @@ Result PostForm (const std::wstring& url, const std::wstring& headers, const std
         return res;
     res.status = StatusCode (r.req.h);
     res.finalUrl = FinalUrl (r.req.h);
+    res.rawHeaders = RawHeaders (r.req.h);
     if (res.status != 200)
     {
         if (! ReadBody (r.req.h, 4096, res.body, res.error))
@@ -458,6 +477,33 @@ std::string Md5Bytes (const void* data, size_t len)
     if (hAlg)
         BCryptCloseAlgorithmProvider (hAlg, 0);
     return out;
+}
+
+std::wstring SetCookieValue (const Result& result, const wchar_t* name)
+{
+    const std::wstring wanted = Text::ToLower (name);
+    const std::wstring& raw = result.rawHeaders;
+    size_t pos = 0;
+    while (pos < raw.size ())
+    {
+        const size_t lineEnd = raw.find (L"\r\n", pos);
+        const size_t end = lineEnd == std::wstring::npos ? raw.size () : lineEnd;
+        const std::wstring line = raw.substr (pos, end - pos);
+        pos = end + 2;
+        if (Text::ToLower (line).compare (0, 11, L"set-cookie:") != 0)
+            continue;
+        std::wstring pair = line.substr (11);
+        const size_t semi = pair.find (L';');
+        if (semi != std::wstring::npos)
+            pair.resize (semi);
+        pair = Text::Trim (pair);
+        const size_t eq = pair.find (L'=');
+        if (eq == std::wstring::npos)
+            continue;
+        if (Text::ToLower (Text::Trim (pair.substr (0, eq))) == wanted)
+            return Text::Trim (pair.substr (eq + 1));
+    }
+    return {};
 }
 
 } // namespace Netmusic::Http

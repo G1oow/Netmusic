@@ -46,6 +46,7 @@ constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
 constexpr UINT kMsgZoom = WM_APP + 0x64;
 constexpr UINT kMsgPage = WM_APP + 0x66;
 constexpr UINT kMsgBeatTest = WM_APP + 0x67;
+constexpr UINT kMsgQrTest = WM_APP + 0x69;
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -860,6 +861,95 @@ int main ()
         SendMessageW (children.host, kMsgBeatTest, 0, 0);
         PumpFor (40);
         std::filesystem::remove_all (beatDir, ec);
+    }
+
+    // Settings drawer QR login: deterministic states via the test hook (no network) plus the
+    // confirmed-cookie persistence path (config.json is restored afterwards).
+    if (children.host)
+    {
+        const std::filesystem::path cfgPath = repoRoot / L".runtime" / L"config.json";
+        std::error_code cfgEc;
+        const bool hadConfig = std::filesystem::exists (cfgPath, cfgEc);
+        const std::string cfgBefore = ReadFileBytes (cfgPath);
+        const std::string pngBeforeQr = ReadFileBytes (snapshotPath);
+
+        SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+        PumpFor (500);
+
+        const std::wstring qrKey = L"4aa71c2e-506e-45d6-8251-a93bbaf70277";
+        SendMessageW (children.host, kMsgQrTest, 1, reinterpret_cast<LPARAM> (qrKey.c_str ()));
+        PumpFor (100);
+        const std::string qrLog = readLog ();
+        check (! LastLineFor (qrLog, "event=qr-test scenario=1").empty (),
+               "QR waiting state hook logs event=qr-test scenario=1");
+        const std::string qrRectLine = LastLineFor (qrLog, "event=qr-rect");
+        const long long qrX = NumberFieldOf (qrRectLine, "x=");
+        const long long qrY = NumberFieldOf (qrRectLine, "y=");
+        const long long qrW = NumberFieldOf (qrRectLine, "w=");
+        const long long qrH = NumberFieldOf (qrRectLine, "h=");
+        check (qrX >= 0 && qrY > 48 && qrW >= 120 && qrH >= 120, "QR panel rect logged inside the drawer body");
+        std::printf ("[editortest] QR rect: %s\n", qrRectLine.c_str ());
+
+        SendMessageW (children.host, kMsgSnapshot, 0, 0);
+        const std::string qrPng = ReadFileBytes (snapshotPath);
+        const std::filesystem::path qrPngPath = repoRoot / L"build" / L"native-ui-qr.png";
+        WriteTextFile (qrPngPath, qrPng);
+        check (qrPng.size () > 1000, "QR waiting drawer snapshot rendered to PNG");
+        std::printf ("[editortest] qr snapshot: %s (%zu bytes)\n", WideToUtf8 (qrPngPath.wstring ()).c_str (),
+                     qrPng.size ());
+
+        SendMessageW (children.host, kMsgQrTest, 2, 0);
+        PumpFor (80);
+        SendMessageW (children.host, kMsgSnapshot, 0, 0);
+        const std::string scannedPng = ReadFileBytes (snapshotPath);
+        check (! LastLineFor (readLog (), "event=qr-test scenario=2").empty (),
+               "QR scanned state hook logs event=qr-test scenario=2");
+        check (scannedPng.size () > 1000 && scannedPng != qrPng,
+               "scanned state re-renders the QR drawer (status text changes)");
+
+        SendMessageW (children.host, kMsgQrTest, 3, 0);
+        PumpFor (80);
+        SendMessageW (children.host, kMsgSnapshot, 0, 0);
+        const std::string expiredPng = ReadFileBytes (snapshotPath);
+        check (! LastLineFor (readLog (), "event=qr-test scenario=3").empty (),
+               "QR expired state hook logs event=qr-test scenario=3");
+        check (expiredPng.size () > 1000 && expiredPng != scannedPng,
+               "expired state drops the QR image and renders status only");
+
+        SendMessageW (children.host, kMsgQrTest, 5, 0);
+        PumpFor (80);
+        SendMessageW (children.host, kMsgSnapshot, 0, 0);
+        const std::string errPng = ReadFileBytes (snapshotPath);
+        check (! LastLineFor (readLog (), "event=qr-test scenario=5").empty (),
+               "QR risk-control error state hook logs event=qr-test scenario=5");
+        check (errPng.size () > 1000 && errPng != expiredPng, "error state re-renders the QR status text");
+
+        SendMessageW (children.host, kMsgQrTest, 4, 0);
+        PumpFor (100);
+        const std::string confirmLog = LastLineFor (readLog (), "event=qr-login");
+        check (confirmLog.find ("ok=1") != std::string::npos,
+               "QR confirm saves the login state (event=qr-login ok=1)");
+        const std::string cfgAfter = ReadFileBytes (cfgPath);
+        check (cfgAfter.find ("MUSIC_U=editortest-fake-music-u") != std::string::npos &&
+                   cfgAfter.find ("__csrf=editortest-csrf") != std::string::npos,
+               "QR confirm persists MUSIC_U + __csrf into .runtime/config.json");
+        wchar_t cookieBuf[512] {};
+        if (children.cookieEdit)
+            GetWindowTextW (children.cookieEdit, cookieBuf, 512);
+        check (std::wstring (cookieBuf).find (L"MUSIC_U=editortest-fake-music-u") != std::wstring::npos,
+               "QR confirm writes the captured cookie into the cookie EDIT");
+        std::printf ("[editortest] qr login log: %s\n", confirmLog.c_str ());
+
+        // Restore config.json and close the drawer / reset QR state before the remaining tests.
+        if (hadConfig)
+            WriteTextFile (cfgPath, cfgBefore);
+        else
+            std::filesystem::remove (cfgPath, cfgEc);
+        SendMessageW (children.host, kMsgQrTest, 0, 0);
+        PumpFor (60);
+        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+        PumpFor (500);
+        WriteTextFile (snapshotPath, pngBeforeQr);
     }
 
     // OLE drag data object: CF_HDROP must expose the cached audio absolute path.

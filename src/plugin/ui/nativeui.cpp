@@ -6,6 +6,7 @@
 #include "fonts.h"
 #include "http.h"
 #include "netease.h"
+#include "qrcode.h"
 #include "runtime.h"
 #include "text.h"
 
@@ -46,6 +47,8 @@ constexpr UINT kMsgZoom = WM_APP + 0x64;
 constexpr UINT kMsgLinkEnter = WM_APP + 0x65;
 constexpr UINT kMsgPage = WM_APP + 0x66;      // test hook: wp = page index (0 = parse, 1 = beat)
 constexpr UINT kMsgBeatTest = WM_APP + 0x67;  // test hook: wp=1 -> track from lp (audio path) + analyze
+constexpr UINT kMsgQr = WM_APP + 0x68;      // worker -> UI: QR login key/status payload (QrMsg*)
+constexpr UINT kMsgQrTest = WM_APP + 0x69;  // test hook: wp = QR scenario (0..5), lp = optional text
 constexpr UINT_PTR kTimerDrawer = 1;
 constexpr UINT_PTR kTimerProgress = 2;
 constexpr UINT_PTR kTimerSync = 3;
@@ -917,6 +920,33 @@ enum class BeatState
     Done,
     Failed,
 };
+enum class QrState
+{
+    Idle,
+    Loading,
+    Waiting,
+    Scanned,
+    Confirmed,
+    Expired,
+    Error,
+};
+
+enum class QrMsgKind
+{
+    Key,
+    Status,
+};
+
+// Worker-thread message for the QR login flow (posted with kMsgQr; deleted by the UI thread).
+struct QrMsg
+{
+    QrMsgKind kind = QrMsgKind::Key;
+    uint64_t token = 0;
+    bool ok = false;
+    std::wstring key;
+    std::wstring error;
+    Netease::QrCheck check;
+};
 
 } // namespace
 
@@ -936,6 +966,7 @@ enum Widget
     WScrim,
     WSettingsClose,
     WCookieBox,
+    WQrLogin,
     WSave,
     WClearCache,
     WTabParse,
@@ -1068,6 +1099,18 @@ struct NativeUi::Impl
     std::thread beatThread;
     std::atomic<bool> beatCancel {false};
     double copyBpmUntilSec = 0.0;
+    // QR login state (settings drawer): key request + 2s status polling run on qrThread.
+    QrState qrState = QrState::Idle;
+    std::wstring qrKey;
+    std::wstring qrStatus;
+    std::wstring qrDetail;
+    std::wstring qrNickname;
+    QrCode::Matrix qrMatrix;
+    uint64_t qrToken = 0;
+    std::atomic<uint64_t> qrTokenLatest {0};
+    std::thread qrThread;
+    std::atomic<bool> qrCancel {false};
+    int qrLoggedCode = 0;
 
     std::wstring cookieHint;
     std::wstring qualityHint;
@@ -1129,6 +1172,10 @@ struct NativeUi::Impl
     D2D1_RECT_F rCookieBox {};
     D2D1_RECT_F rCookieEdit {};
     D2D1_RECT_F rCookieHint {};
+    D2D1_RECT_F rQrBtn {};
+    D2D1_RECT_F rQrBox {};
+    D2D1_RECT_F rQrText {};
+    D2D1_RECT_F rQrStatus {};
     D2D1_RECT_F rQualityLabel {};
     D2D1_RECT_F rQualityCombo {};
     D2D1_RECT_F rQualityHint {};
@@ -1541,14 +1588,45 @@ struct NativeUi::Impl
         const float labelH = 16.f;
         float by = 48.f + 16.f;
 
-        rCookieLabel = {bx, by, bx + bw, by + labelH};
+        IDWriteTextFormat* fQrBtn = gfx.Format (10.5f, 600, 4 | 8);
+        const float qrBtnW = std::max (72.f, gfx.Measure (L"刷新二维码", fQrBtn, 200.f).width + 24.f);
+        const float qrBtnH = 22.f;
+        rQrBtn = {bx + bw - qrBtnW, by + (labelH - qrBtnH) * 0.5f, bx + bw, by + (labelH + qrBtnH) * 0.5f};
+        rCookieLabel = {bx, by, rQrBtn.left - 8.f, by + labelH};
         by += labelH + 6.f;
         rCookieBox = {bx, by, bx + bw, by + 84.f};
         rCookieEdit = {bx + 10.f, by + 8.f, bx + bw - 10.f, by + 84.f - 8.f};
         by += 84.f + 6.f;
         const float ch = gfx.Measure (cookieHint, fHint, bw).height;
         rCookieHint = {bx, by, bx + bw, by + ch};
-        by += ch + 16.f;
+        by += ch + 12.f;
+
+        // QR login block (only when a QR flow is active): QR image + status, or status alone.
+        rQrBox = rQrText = rQrStatus = D2D1_RECT_F {};
+        if (qrState != QrState::Idle)
+        {
+            IDWriteTextFormat* fQrStatus = gfx.Format (11.5f, 600, 1);
+            IDWriteTextFormat* fQrDetail = gfx.Format (10.5f, 400, 1);
+            if (! qrMatrix.empty ())
+            {
+                const float qrSize = 144.f;
+                const float textW = std::max (48.f, bw - qrSize - 12.f);
+                const float statusH = std::max (16.f, gfx.Measure (qrStatus, fQrStatus, textW).height);
+                const float detailH = std::max (16.f, gfx.Measure (qrDetail, fQrDetail, textW).height);
+                const float rowH = std::max (qrSize, statusH + 4.f + detailH);
+                rQrBox = {bx, by, bx + qrSize, by + qrSize};
+                rQrText = {rQrBox.right + 12.f, by, bx + bw, by + rowH};
+                by += rowH + 10.f;
+            }
+            else
+            {
+                const float statusH = std::max (16.f, gfx.Measure (qrStatus, fQrStatus, bw).height);
+                const float detailH = std::max (16.f, gfx.Measure (qrDetail, fQrDetail, bw).height);
+                rQrStatus = {bx, by, bx + bw, by + statusH + 4.f + detailH};
+                by += statusH + 4.f + detailH + 12.f;
+            }
+        }
+        by += 4.f;
 
         rQualityLabel = {bx, by, bx + bw, by + labelH};
         by += labelH + 6.f;
@@ -2003,6 +2081,8 @@ struct NativeUi::Impl
                 return WSave;
             if (InRect (drawerRect (rClearCacheBtn), x, y))
                 return WClearCache;
+            if (InRect (drawerRect (rQrBtn), x, y) && qrState != QrState::Loading)
+                return WQrLogin;
             if (DrawerControlsReady () && InRect (drawerRect (rCookieBox), x, y))
                 return WCookieBox;
             return WNone;
@@ -2094,6 +2174,12 @@ struct NativeUi::Impl
     void CopyBpmAction ();
     std::wstring BpmText () const;
     void LogBeatPage ();
+    void StartQrLogin ();
+    void StopQrThread ();
+    void ResetQrState ();
+    void OnQrMessage (QrMsg* msg);
+    void ApplyQrConfirmed (const std::wstring& rawCookie);
+    void ApplyQrTestHook (int scenario, const wchar_t* text);
     void OnMouseMove (float x, float y);
     void OnMouseLeave ();
     void OnMouseWheel (int delta);
@@ -2371,6 +2457,7 @@ void NativeUi::Impl::Destroy ()
     if (beatThread.joinable ())
         beatThread.join ();
     if (hwnd)
+    StopQrThread ();
     {
         KillTimer (hwnd, kTimerDrawer);
         KillTimer (hwnd, kTimerProgress);
@@ -2380,6 +2467,8 @@ void NativeUi::Impl::Destroy ()
         MSG msg;
         while (PeekMessageW (&msg, hwnd, kMsgWorker, kMsgWorker, PM_REMOVE))
             delete reinterpret_cast<WorkerMsg*> (msg.lParam);
+        while (PeekMessageW (&msg, hwnd, kMsgQr, kMsgQr, PM_REMOVE))
+            delete reinterpret_cast<QrMsg*> (msg.lParam);
         HWND old = hwnd;
         hwnd = nullptr;
         DestroyWindow (old);
@@ -2914,6 +3003,322 @@ void NativeUi::Impl::FocusEditAt (HWND ctl, const D2D1_RECT_F& editRect, float x
     SendMessageW (ctl, EM_SETSEL, static_cast<WPARAM> (charIdx), static_cast<LPARAM> (charIdx));
 }
 
+void NativeUi::Impl::ResetQrState ()
+{
+    qrState = QrState::Idle;
+    qrKey.clear ();
+    qrStatus.clear ();
+    qrDetail.clear ();
+    qrNickname.clear ();
+    qrMatrix = QrCode::Matrix ();
+    qrLoggedCode = 0;
+}
+
+void NativeUi::Impl::StopQrThread ()
+{
+    qrCancel = true;
+    qrToken++;
+    qrTokenLatest = qrToken;
+    if (qrThread.joinable ())
+        qrThread.join ();
+    qrCancel = false;
+}
+
+void NativeUi::Impl::StartQrLogin ()
+{
+    if (! settingsOpen || qrState == QrState::Loading || ! hwnd)
+        return;
+    StopQrThread ();
+    qrToken++;
+    const uint64_t token = qrToken;
+    qrTokenLatest = token;
+    qrMatrix = QrCode::Matrix ();
+    qrKey.clear ();
+    qrNickname.clear ();
+    qrLoggedCode = 0;
+    qrState = QrState::Loading;
+    qrStatus = L"正在获取登录二维码…";
+    qrDetail = L"正在向网易云音乐申请二维码，请稍候。";
+    layoutDirty = true;
+    UpdateChildren ();
+    if (hwnd)
+        InvalidateRect (hwnd, nullptr, FALSE);
+    Log (L"event=qr-start");
+    const HWND target = hwnd;
+    qrCancel = false;
+    qrThread = std::thread ([this, token, target] () {
+        const Netease::QrKey key = Netease::FetchQrKey ();
+        if (qrTokenLatest.load () != token)
+            return;
+        QrMsg* first = new QrMsg ();
+        first->kind = QrMsgKind::Key;
+        first->token = token;
+        first->ok = key.ok;
+        first->key = key.key;
+        first->error = key.error;
+        if (! PostMessageW (target, kMsgQr, 0, reinterpret_cast<LPARAM> (first)))
+            delete first;
+        if (! key.ok)
+            return;
+        const std::wstring unikey = key.key;
+        while (! qrCancel.load () && qrTokenLatest.load () == token)
+        {
+            // Sleep in 100 ms slices so closing the drawer or destroying the UI returns promptly.
+            for (int i = 0; i < 20; ++i)
+            {
+                if (qrCancel.load () || qrTokenLatest.load () != token)
+                    return;
+                Sleep (100);
+            }
+            Netease::QrCheck check = Netease::CheckQrLogin (unikey);
+            if (qrTokenLatest.load () != token)
+                return;
+            const Netease::QrStatus pollState = check.status;
+            QrMsg* status = new QrMsg ();
+            status->kind = QrMsgKind::Status;
+            status->token = token;
+            status->check = std::move (check);
+            if (! PostMessageW (target, kMsgQr, 0, reinterpret_cast<LPARAM> (status)))
+                delete status;
+            if (pollState == Netease::QrStatus::Confirmed || pollState == Netease::QrStatus::Expired ||
+                pollState == Netease::QrStatus::Error)
+                return;
+        }
+    });
+}
+
+void NativeUi::Impl::ApplyQrConfirmed (const std::wstring& rawCookie)
+{
+    const std::wstring cookie = Text::NormalizeCookie (rawCookie);
+    if (cookie.empty () || cookie.find (L"MUSIC_U=") == std::wstring::npos)
+    {
+        qrState = QrState::Error;
+        qrStatus = L"登录成功但未取得 Cookie";
+        qrDetail = L"网易云音乐未返回 MUSIC_U，请重试或手动粘贴 Cookie。";
+        qrMatrix = QrCode::Matrix ();
+        Log (L"event=qr-login ok=0");
+        layoutDirty = true;
+        UpdateChildren ();
+        if (hwnd)
+            InvalidateRect (hwnd, nullptr, FALSE);
+        return;
+    }
+    Config next = config;
+    next.cookie = cookie;
+    std::wstring err;
+    if (! next.Save (&err))
+    {
+        qrState = QrState::Error;
+        qrStatus = L"登录成功但保存失败";
+        qrDetail = err.empty () ? std::wstring (L"写入 config.json 失败") : err;
+        qrMatrix = QrCode::Matrix ();
+        Log (L"event=qr-login ok=0");
+        layoutDirty = true;
+        UpdateChildren ();
+        if (hwnd)
+            InvalidateRect (hwnd, nullptr, FALSE);
+        return;
+    }
+    config = next;
+    if (editCookie)
+        SetWindowTextW (editCookie, config.cookie.c_str ());
+    qrState = QrState::Confirmed;
+    qrStatus = L"扫码登录成功";
+    qrDetail = L"登录态已保存到本机 config.json，可直接解析无损 FLAC。";
+    qrMatrix = QrCode::Matrix ();
+    saveStatus = L"扫码登录成功 · 已保存登录态";
+    saveStatusKind = 1;
+    Log (L"event=qr-login ok=1");
+    layoutDirty = true;
+    UpdateChildren ();
+    if (hwnd)
+        InvalidateRect (hwnd, nullptr, FALSE);
+}
+
+void NativeUi::Impl::OnQrMessage (QrMsg* msg)
+{
+    if (! msg)
+        return;
+    const uint64_t token = msg->token;
+    if (token == qrToken)
+    {
+        if (msg->kind == QrMsgKind::Key)
+        {
+            if (msg->ok && ! msg->key.empty ())
+            {
+                qrKey = msg->key;
+                qrMatrix = QrCode::Matrix ();
+                if (QrCode::Encode (Text::ToUtf8 (Netease::QrLoginUrl (qrKey)), qrMatrix))
+                {
+                    qrState = QrState::Waiting;
+                    qrStatus = L"请扫码登录";
+                    qrDetail =
+                        L"使用网易云音乐 App「扫一扫」扫描左侧二维码，并在手机上确认登录。过期后点击「刷新二维码」。";
+                    Log (L"event=qr-key ok=1 version=" + std::to_wstring (qrMatrix.version) + L" size=" +
+                         std::to_wstring (qrMatrix.size));
+                }
+                else
+                {
+                    qrState = QrState::Error;
+                    qrStatus = L"二维码生成失败";
+                    qrDetail = L"登录链接过长，无法编码；请重试或改用粘贴 Cookie 方式。";
+                    Log (L"event=qr-key ok=0 encode-failed");
+                }
+            }
+            else
+            {
+                qrState = QrState::Error;
+                qrStatus = L"获取二维码失败";
+                qrDetail = msg->error.empty () ? std::wstring (L"请稍后重试，或改用粘贴 Cookie 方式。") : msg->error;
+                Log (L"event=qr-key ok=0");
+            }
+        }
+        else
+        {
+            const Netease::QrCheck& check = msg->check;
+            if (check.code != qrLoggedCode)
+            {
+                qrLoggedCode = check.code;
+                Log (L"event=qr-status code=" + std::to_wstring (check.code));
+            }
+            bool changed = false;
+            switch (check.status)
+            {
+            case Netease::QrStatus::Waiting:
+                if (qrState == QrState::Loading)
+                {
+                    qrState = QrState::Waiting;
+                    qrStatus = L"请扫码登录";
+                    qrDetail =
+                        L"使用网易云音乐 App「扫一扫」扫描左侧二维码，并在手机上确认登录。过期后点击「刷新二维码」。";
+                    changed = true;
+                }
+                break;
+            case Netease::QrStatus::Scanned:
+                if (qrState != QrState::Scanned || qrNickname != check.nickname)
+                {
+                    qrState = QrState::Scanned;
+                    qrStatus = L"已扫码，请在手机上确认";
+                    qrDetail = L"在手机网易云音乐中点击「确认登录」；确认后会自动保存登录态。";
+                    qrNickname = check.nickname;
+                    changed = true;
+                }
+                break;
+            case Netease::QrStatus::Confirmed:
+                ApplyQrConfirmed (check.cookie);
+                delete msg;
+                return;
+            case Netease::QrStatus::Expired:
+                qrState = QrState::Expired;
+                qrStatus = L"二维码已过期";
+                qrDetail = L"请点击「刷新二维码」重新获取，然后再扫码。";
+                qrMatrix = QrCode::Matrix ();
+                changed = true;
+                break;
+            default:
+                qrState = QrState::Error;
+                qrStatus = L"扫码登录失败";
+                qrDetail = check.message.empty () ? std::wstring (L"请稍后重试，或改用粘贴 Cookie 方式。") : check.message;
+                qrMatrix = QrCode::Matrix ();
+                changed = true;
+                break;
+            }
+            if (changed)
+            {
+                layoutDirty = true;
+                UpdateChildren ();
+                if (hwnd)
+                    InvalidateRect (hwnd, nullptr, FALSE);
+            }
+            delete msg;
+            return;
+        }
+        layoutDirty = true;
+        UpdateChildren ();
+        if (hwnd)
+            InvalidateRect (hwnd, nullptr, FALSE);
+    }
+    delete msg;
+}
+
+void NativeUi::Impl::ApplyQrTestHook (int scenario, const wchar_t* text)
+{
+    // Deterministic test hook: renders QR drawer states and applies a fake confirmed cookie
+    // without touching the network; editortest restores config.json afterwards.
+    StopQrThread ();
+    const std::wstring arg = text ? std::wstring (text) : std::wstring ();
+    saveStatus.clear ();
+    saveStatusKind = 0;
+    if (scenario == 0)
+    {
+        ResetQrState ();
+    }
+    else if (scenario == 1 || scenario == 2)
+    {
+        qrKey = arg.empty () ? std::wstring (L"00000000-0000-4000-8000-000000000000") : arg;
+        qrMatrix = QrCode::Matrix ();
+        if (! QrCode::Encode (Text::ToUtf8 (Netease::QrLoginUrl (qrKey)), qrMatrix))
+        {
+            qrState = QrState::Error;
+            qrStatus = L"二维码生成失败";
+            qrDetail = L"登录链接过长，无法编码；请重试或改用粘贴 Cookie 方式。";
+        }
+        else if (scenario == 1)
+        {
+            qrState = QrState::Waiting;
+            qrStatus = L"请扫码登录";
+            qrDetail = L"使用网易云音乐 App「扫一扫」扫描左侧二维码，并在手机上确认登录。过期后点击「刷新二维码」。";
+        }
+        else
+        {
+            qrState = QrState::Scanned;
+            qrStatus = L"已扫码，请在手机上确认";
+            qrDetail = L"在手机网易云音乐中点击「确认登录」；确认后会自动保存登录态。";
+        }
+    }
+    else if (scenario == 3)
+    {
+        qrState = QrState::Expired;
+        qrStatus = L"二维码已过期";
+        qrDetail = L"请点击「刷新二维码」重新获取，然后再扫码。";
+        qrMatrix = QrCode::Matrix ();
+    }
+    else if (scenario == 4)
+    {
+        const std::wstring cookie = arg.empty ()
+                                        ? std::wstring (L"MUSIC_U=editortest-fake-music-u; __csrf=editortest-csrf")
+                                        : arg;
+        ApplyQrConfirmed (cookie);
+        return;
+    }
+    else if (scenario == 5)
+    {
+        qrState = QrState::Error;
+        qrStatus = L"获取二维码失败";
+        qrDetail = arg.empty ()
+                       ? std::wstring (L"网易云风控拦截（-462）：检测到网络环境存在风险，请稍后再试；可稍后重试或改用粘贴 Cookie")
+                       : arg;
+        qrMatrix = QrCode::Matrix ();
+    }
+    layoutDirty = true;
+    EnsureLayout ();
+    Log (L"event=qr-test scenario=" + std::to_wstring (scenario) + L" version=" + std::to_wstring (qrMatrix.version) +
+         L" size=" + std::to_wstring (qrMatrix.size));
+    if (! qrMatrix.empty ())
+    {
+        wchar_t buf[160];
+        std::swprintf (buf, 160, L"event=qr-rect x=%d y=%d w=%d h=%d",
+                       static_cast<int> (std::lround (rQrBox.left * scale)),
+                       static_cast<int> (std::lround (rQrBox.top * scale)),
+                       static_cast<int> (std::lround ((rQrBox.right - rQrBox.left) * scale)),
+                       static_cast<int> (std::lround ((rQrBox.bottom - rQrBox.top) * scale)));
+        Log (buf);
+    }
+    UpdateChildren ();
+    if (hwnd)
+        InvalidateRect (hwnd, nullptr, FALSE);
+}
+
 void NativeUi::Impl::OpenSettings ()
 {
     if (settingsOpen)
@@ -2939,6 +3344,12 @@ void NativeUi::Impl::CloseSettings ()
     settingsOpen = false;
     CollapseCombo (comboQuality);
     CollapseCombo (comboFont);
+    if (qrState != QrState::Idle || qrThread.joinable ())
+    {
+        StopQrThread ();
+        ResetQrState ();
+        Log (L"event=qr-cancel");
+    }
     StartDrawerAnim (0.f);
     UpdateChildren ();
     Log (L"event=close-settings");
@@ -3195,7 +3606,7 @@ void NativeUi::Impl::OnLButtonDown (float x, float y)
             FocusEditAt (editCookie, er, x, y);
             return;
         }
-        if (w == WSettingsClose || w == WSave || w == WClearCache)
+        if (w == WSettingsClose || w == WSave || w == WClearCache || w == WQrLogin)
         {
             active = w;
             SetCapture (hwnd);
@@ -3301,6 +3712,9 @@ void NativeUi::Impl::OnLButtonUp (float x, float y)
         break;
     case WClearCache:
         ClearCacheAction ();
+        break;
+    case WQrLogin:
+        StartQrLogin ();
         break;
     case WTabParse:
         SwitchPage (0);
@@ -4065,6 +4479,12 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             self->StartAnalysis (false);
         self->InvalidateUi ();
         return 0;
+    case kMsgQr:
+        self->OnQrMessage (reinterpret_cast<QrMsg*> (lp));
+        return 0;
+    case kMsgQrTest:
+        self->ApplyQrTestHook (static_cast<int> (wp), lp ? reinterpret_cast<const wchar_t*> (lp) : nullptr);
+        return 0;
     default:
         break;
     }
@@ -4579,6 +4999,79 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
             DrawUiText (rt, preview, shifted (rCookieEdit), gfx.Format (11.5f, 400, 1 | 2), Pal::TextSecondary);
     }
     DrawUiText (rt, cookieHint, shifted (rCookieHint), fHint, Pal::TextTertiary);
+    // QR login: compact button on the section-01 label row, QR image + status under the cookie hint.
+    {
+        const bool qrLoading = qrState == QrState::Loading;
+        const bool qrHover = ! qrLoading && hover == WQrLogin;
+        D2D1_RECT_F qb = shifted (rQrBtn);
+        if (! qrLoading && active == WQrLogin)
+        {
+            qb.top += 1.f;
+            qb.bottom += 1.f;
+        }
+        FillRound (rt, qb, 2.f, qrHover ? Pal::Elevated : Pal::Bg);
+        StrokeRound (rt, qb, 2.f, qrLoading ? Pal::Border : (qrHover ? Pal::Accent : Pal::BorderStrong), 1.f);
+        const std::wstring qrLabel = qrLoading
+                                         ? std::wstring (L"获取中…")
+                                         : (qrState == QrState::Idle ? std::wstring (L"扫码登录")
+                                                                     : std::wstring (L"刷新二维码"));
+        DrawUiText (rt, qrLabel, qb, gfx.Format (10.5f, 600, 4 | 8),
+                    qrLoading ? Pal::TextTertiary : (qrHover ? Pal::TextPrimary : Pal::TextSecondary));
+    }
+    if (qrState != QrState::Idle)
+    {
+        IDWriteTextFormat* fQrStatus = gfx.Format (11.5f, 600, 1);
+        IDWriteTextFormat* fQrDetail = gfx.Format (10.5f, 400, 1);
+        D2D1_COLOR_F qrStatusColor = Pal::TextPrimary;
+        if (qrState == QrState::Scanned)
+            qrStatusColor = Pal::Accent;
+        else if (qrState == QrState::Confirmed)
+            qrStatusColor = Pal::Success;
+        else if (qrState == QrState::Expired)
+            qrStatusColor = Pal::Warning;
+        else if (qrState == QrState::Error)
+            qrStatusColor = Pal::Danger;
+        else if (qrState == QrState::Loading)
+            qrStatusColor = Pal::TextSecondary;
+        if (! qrMatrix.empty ())
+        {
+            const D2D1_RECT_F qbox = shifted (rQrBox);
+            FillRound (rt, qbox, 2.f, Hex (0xFFFFFF));
+            StrokeRound (rt, qbox, 2.f, Pal::BorderStrong, 1.f);
+            const int n = qrMatrix.size;
+            const float quiet = 4.f;
+            const float pitch = (qbox.right - qbox.left) / (static_cast<float> (n) + quiet * 2.f);
+            const D2D1_COLOR_F dark = Hex (0x0C0C0D);
+            for (int y = 0; y < n; ++y)
+            {
+                for (int x = 0; x < n; ++x)
+                {
+                    if (! qrMatrix.at (x, y))
+                        continue;
+                    const float mx = qbox.left + (static_cast<float> (x) + quiet) * pitch;
+                    const float my = qbox.top + (static_cast<float> (y) + quiet) * pitch;
+                    FillRect (rt, D2D1_RECT_F {mx, my, mx + pitch, my + pitch}, dark);
+                }
+            }
+            const D2D1_RECT_F tr = shifted (rQrText);
+            const float tw = std::max (20.f, tr.right - tr.left);
+            const float sh = std::max (16.f, gfx.Measure (qrStatus, fQrStatus, tw).height);
+            DrawUiText (rt, qrStatus, D2D1_RECT_F {tr.left, tr.top, tr.right, tr.top + sh}, fQrStatus,
+                        qrStatusColor);
+            DrawUiText (rt, qrDetail, D2D1_RECT_F {tr.left, tr.top + sh + 4.f, tr.right, tr.bottom}, fQrDetail,
+                        Pal::TextSecondary);
+        }
+        else
+        {
+            const D2D1_RECT_F sr = shifted (rQrStatus);
+            const float sw = std::max (20.f, sr.right - sr.left);
+            const float sh = std::max (16.f, gfx.Measure (qrStatus, fQrStatus, sw).height);
+            DrawUiText (rt, qrStatus, D2D1_RECT_F {sr.left, sr.top, sr.right, sr.top + sh}, fQrStatus,
+                        qrStatusColor);
+            DrawUiText (rt, qrDetail, D2D1_RECT_F {sr.left, sr.top + sh + 4.f, sr.right, sr.bottom}, fQrDetail,
+                        Pal::TextSecondary);
+        }
+    }
 
     auto drawComboPreview = [&] (const D2D1_RECT_F& baseRect, HWND ctl)
     {

@@ -48,4 +48,42 @@ std::wstring ApiHeaders (const Config& config);
 bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring& error);
 bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::wstring& error);
 
+// --- QR login (weapi) -------------------------------------------------------
+// The QR endpoints reject the desktop marker cookie ("Cookie: os=pc") with risk-control code
+// -462, so these requests intentionally send no Cookie header at all.
+struct QrKey
+{
+    bool ok = false;
+    std::wstring key;
+    int code = 0;
+    std::wstring error;
+};
+
+enum class QrStatus
+{
+    Waiting,   // 801: QR shown, waiting for a phone scan
+    Scanned,   // 802: scanned, confirm on the phone
+    Confirmed, // 803: confirmed; cookie captured from the Set-Cookie response header
+    Expired,   // 800: QR unknown or expired
+    Error,
+};
+
+struct QrCheck
+{
+    QrStatus status = QrStatus::Error;
+    int code = 0;
+    std::wstring message;  // server message, or a human-readable error
+    std::wstring nickname; // present on 802/803 when the server includes it
+    std::wstring cookie;   // normalised "MUSIC_U=...; __csrf=..." on Confirmed, else empty
+};
+
+// Requests a fresh QR login key (the QR image encodes QrLoginUrl(key)).
+QrKey FetchQrKey ();
+
+// One poll of the QR login state for a key obtained from FetchQrKey().
+QrCheck CheckQrLogin (const std::wstring& unikey);
+
+// Text encoded into the QR image: https://music.163.com/login?codekey=<key>
+std::wstring QrLoginUrl (const std::wstring& unikey);
+
 } // namespace Netmusic::Netease

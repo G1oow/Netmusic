@@ -181,6 +181,54 @@ bool ParseUrlInfo (const Json::Value& root, UrlInfo& out)
     return true;
 }
 
+std::wstring JsonText (const Json::Value& root, const char* key)
+{
+    if (const auto* v = root.find (key))
+        return Text::ToWide (v->str ());
+    return {};
+}
+
+// QR login requests carry no Cookie header: the weapi QR endpoints answer the desktop marker
+// "Cookie: os=pc" (and stale session cookies) with risk-control code -462.
+std::wstring QrHeaders ()
+{
+    std::wstring h = L"User-Agent: " + Http::UserAgent () + L"\r\n";
+    h += L"Accept: */*\r\n";
+    h += L"Accept-Language: zh-CN,zh;q=0.9\r\n";
+    h += L"Content-Type: application/x-www-form-urlencoded\r\n";
+    h += L"Origin: https://music.163.com\r\n";
+    h += L"Referer: https://music.163.com/\r\n";
+    return h;
+}
+
+std::wstring BuildLoginCookie (const Http::Result& r, const Json::Value& root)
+{
+    const std::wstring musicU = Http::SetCookieValue (r, L"MUSIC_U");
+    if (musicU.empty ())
+    {
+        // Some responses mirror the cookie inside the JSON body.
+        const std::wstring bodyCookie = JsonText (root, "cookie");
+        if (bodyCookie.find (L"MUSIC_U=") != std::wstring::npos)
+            return Text::NormalizeCookie (bodyCookie);
+        return {};
+    }
+    std::wstring cookie = L"MUSIC_U=" + musicU;
+    const std::wstring csrf = Http::SetCookieValue (r, L"__csrf");
+    if (! csrf.empty ())
+        cookie += L"; __csrf=" + csrf;
+    return Text::NormalizeCookie (cookie);
+}
+
+std::wstring RiskControlText (int code, const std::wstring& serverMessage)
+{
+    if (code != -462)
+        return serverMessage;
+    std::wstring text = L"网易云风控拦截（-462）：";
+    text += serverMessage.empty () ? std::wstring (L"检测到网络环境存在风险，请稍后再试") : serverMessage;
+    text += L"；可稍后重试或改用粘贴 Cookie";
+    return text;
+}
+
 } // namespace
 
 std::wstring Track::ArtistsText () const
@@ -345,6 +393,106 @@ bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::
     if (! r2.ok && ! r2.error.empty ())
         error += L" / " + r2.error;
     return false;
+}
+
+std::wstring QrLoginUrl (const std::wstring& unikey)
+{
+    return std::wstring (kBase) + L"/login?codekey=" + Text::Trim (unikey);
+}
+
+QrKey FetchQrKey ()
+{
+    QrKey out;
+    Http::Result r = Http::PostForm (std::wstring (kBase) + L"/weapi/login/qrcode/unikey", QrHeaders (),
+                                     Weapi::EncryptRequest ("{\"type\":1}"), 64u << 10);
+    if (! r.ok)
+    {
+        out.error = L"请求二维码接口失败：" + (r.error.empty () ? std::wstring (L"网络异常") : r.error);
+        return out;
+    }
+    Json::Value root;
+    if (! Json::Parse (r.body, root))
+    {
+        out.error = L"二维码接口返回为空或不是有效 JSON";
+        return out;
+    }
+    if (const auto* v = root.find ("code"))
+        out.code = static_cast<int> (v->integer ());
+    if (out.code == 200)
+    {
+        out.key = JsonText (root, "unikey");
+        if (out.key.empty ())
+        {
+            out.error = L"接口未返回二维码 key";
+            return out;
+        }
+        out.ok = true;
+        return out;
+    }
+    std::wstring serverMessage = JsonText (root, "message");
+    if (serverMessage.empty ())
+        serverMessage = JsonText (root, "msg");
+    out.error = RiskControlText (out.code, serverMessage);
+    if (out.error.empty ())
+        out.error = L"接口返回 code=" + std::to_wstring (out.code);
+    return out;
+}
+
+QrCheck CheckQrLogin (const std::wstring& unikey)
+{
+    QrCheck out;
+    if (Text::Trim (unikey).empty ())
+    {
+        out.message = L"二维码 key 为空";
+        return out;
+    }
+    const std::string payload = "{\"key\":" + Json::Quote (Text::ToUtf8 (unikey)) + ",\"type\":1}";
+    Http::Result r = Http::PostForm (std::wstring (kBase) + L"/weapi/login/qrcode/client/login", QrHeaders (),
+                                     Weapi::EncryptRequest (payload), 64u << 10);
+    if (! r.ok)
+    {
+        out.message = L"请求登录状态失败：" + (r.error.empty () ? std::wstring (L"网络异常") : r.error);
+        return out;
+    }
+    Json::Value root;
+    if (! Json::Parse (r.body, root))
+    {
+        out.message = L"登录状态接口返回为空或不是有效 JSON";
+        return out;
+    }
+    if (const auto* v = root.find ("code"))
+        out.code = static_cast<int> (v->integer ());
+    std::wstring serverMessage = JsonText (root, "message");
+    if (serverMessage.empty ())
+        serverMessage = JsonText (root, "msg");
+    out.nickname = JsonText (root, "nickname");
+    switch (out.code)
+    {
+    case 800:
+        out.status = QrStatus::Expired;
+        out.message = serverMessage.empty () ? std::wstring (L"二维码不存在或已过期") : serverMessage;
+        break;
+    case 801:
+        out.status = QrStatus::Waiting;
+        out.message = serverMessage.empty () ? std::wstring (L"等待扫码") : serverMessage;
+        break;
+    case 802:
+        out.status = QrStatus::Scanned;
+        out.message = serverMessage.empty () ? std::wstring (L"已扫码，请在手机上确认") : serverMessage;
+        break;
+    case 803:
+        out.status = QrStatus::Confirmed;
+        out.message = serverMessage.empty () ? std::wstring (L"登录成功") : serverMessage;
+        out.cookie = BuildLoginCookie (r, root);
+        break;
+    default:
+        out.status = QrStatus::Error;
+        out.message = RiskControlText (out.code, serverMessage);
+        if (out.message.empty ())
+            out.message = L"接口返回 code=" + std::to_wstring (out.code);
+        break;
+    }
+    return out;
 }
 
 } // namespace Netmusic::Netease
