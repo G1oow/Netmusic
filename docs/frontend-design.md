@@ -164,8 +164,9 @@
 - 自顶向下：`01 登录态 Cookie`（标签行右侧 `扫码按钮`；编辑框高 84 + 提示；扫码激活时提示下方追加二维码块）→ `02 音质档位`（Combo 高 34 + 提示）→ `03 界面字体`（Combo 高 34 + 提示）→ `04 运行时目录`（只读等宽框）→ 按钮行（`保存设置` 56% / `清理缓存` 44%，间距 10，高 34）→ 保存状态文本。
 - 扫码登录按钮（`WQrLogin`）：位于 `01 登录态 Cookie` 标签行右侧，高 22、宽 ≥72；次级按钮态（`Bg` 底 + `BorderStrong` 1px 框，悬停 `Elevated` + `Accent` 框 + `TextPrimary` 字，按下 `+1px`）。文案：`Idle` 为 `扫码登录`，`Loading` 为 `获取中…`（禁用态 `TextTertiary`，不响应点击），其它激活状态为 `刷新二维码`。点击触发 `StartQrLogin()`（后台线程取 `unikey` 并每 2s 轮询），日志 `event=qr-start`。
 - 扫码登录块（仅 `qrState != Idle` 时占位）：`Waiting` / `Scanned` 且二维码可用时显示 `144×144` 白底方框（`#FFFFFF` 底 + `BorderStrong` 1px 框 + 4 模块静区 + `#0C0C0D` 深色模块，与右侧 12px 间距文案列并排）；`Loading` / `Expired` / `Confirmed` / `Error` 或编码失败时不显示方框，只占一块状态文案（`rQrStatus`：状态标题 + 说明）。状态标题语义色：等待 `TextPrimary`、已扫码 `Accent`、成功 `Success`、过期 `Warning`、失败 `Danger`、加载中 `TextSecondary`；说明统一 `10.5px / 400` `TextSecondary`，块高度随文案撑开抽屉滚动高度。
-  - 状态文案：`Loading`「正在获取登录二维码…」；`Waiting`「请扫码登录」+ 用 App 扫一扫并在手机确认的说明；`Scanned`「已扫码，请在手机上确认」；`Confirmed`「扫码登录成功」+ 已保存到 `config.json`；`Expired`「二维码已过期」；`Error`「获取二维码失败」+ 服务端/风控（-462）原因。
+  - 状态文案：`Loading`「正在获取登录二维码…」；`Waiting`「请扫码登录」+ 用 App 扫一扫并在手机确认的说明；`Scanned`「已扫码，请在手机上确认」；`Confirmed`「扫码登录成功」+ 已保存到 `config.json`；`Expired`「二维码已过期」；`Error`「获取二维码失败」+ 服务端/风控原因（如 8821 行为验证、-462 环境风险）。
   - 确认成功：写入 `config.cookie` → 保存 `.runtime/config.json` → Cookie 编辑框与顶栏「已设置登录态」同步更新；保存状态行显示 `扫码登录成功 · 已保存登录态`（`Success`），日志 `event=qr-login ok=1`。
+- 抽屉布局与滚动：QR 状态变化与抽屉开关先 `layoutDirty = true` → `EnsureLayout()` → `UpdateChildren()`（避免 D2D 色块与原生子窗口错位），关闭抽屉重置 QR 状态并重算布局；原生子控件（Cookie `EDIT`、关闭态 `ComboBox`、URL `EDIT`）上的 `WM_MOUSEWHEEL` 在抽屉打开时转发给抽屉滚动（展开的 ComboBox 仍优先滚列表），滚动变化记录 `event=drawer-scroll y=<n> max=<n>`。
 - 内容超出窗口高度时支持鼠标滚轮滚动，右侧显示 `3px` 滑块。关闭抽屉会取消并重置扫码流程（日志 `event=qr-cancel`）。
 
 ### 4.7 界面缩放（`config.zoom`）
@@ -304,7 +305,7 @@
   - 单击拖拽区中心：日志出现 `event=copy-file ok=1`，不出现 `event=drag-start`，剪贴板 `CF_HDROP` 暴露缓存路径；
   - 节拍页（`build/editortest.exe`）：`kMsgBeatTest`（`WM_APP+0x67`，`wp=1` + `lp=音频绝对路径`）设置曲目、切页并启动分析；断言 `event=page value=1`、`event=beat-page copy=<x>,<y>,<w>,<h>`、`event=analysis ok=1 bpmInt=120 tonic=0 minor=0 key=C 大调`（合成 120 BPM C 大调 WAV，见 `tools/testwav/testwav.h`）；节拍页 URL `EDIT` 隐藏（`visibleLinkEdits == 0`）；写出 `build/native-ui-beat.png`；按日志像素矩形点击复制按钮后断言 `event=copy-bpm ok=1 value=120.1` 且剪贴板 `CF_UNICODETEXT == "120.1"`（BPM 保留 1 位小数）；`kMsgPage 0` 切回解析页后 URL `EDIT` 恢复可见；
   - `kMsgZoom`（±1 步 = ±10%，不写 config）：`event=zoom value=110 layout=713x510 px=784x561`，EDIT 高度随缩放变化；`-1` 步恢复 `layout=784x561`。
-  - 扫码登录（`build/editortest.exe`）：`kMsgQrTest`（`WM_APP+0x69`，`wp` = 0 重置 / 1 等待 / 2 已扫码 / 3 过期 / 4 确认 / 5 错误，`lp` 可选文本）驱动抽屉状态；断言日志 `event=qr-test scenario=<n>`、`event=qr-rect x,y,w,h`（二维码像素矩形在抽屉主体内且面积足够），写出 `build/native-ui-qr.png`（可被外部 jsQR 解码为 `https://music.163.com/login?codekey=<unikey>`）；已扫码/过期/错误快照与上一状态不同；场景 4 用假 Cookie 触发真实持久化路径，断言 `event=qr-login ok=1`、`.runtime/config.json` 含 `MUSIC_U=editortest-fake-music-u` 与 `__csrf=editortest-csrf`、Cookie 编辑框同步回填，随后恢复 `config.json` 原内容并重置状态/关闭抽屉。
+  - 扫码登录（`build/editortest.exe`）：`kMsgQrTest`（`WM_APP+0x69`，`wp` = 0 重置 / 1 等待 / 2 已扫码 / 3 过期 / 4 确认 / 5 错误，`lp` 可选文本）驱动抽屉状态；断言日志 `event=qr-test scenario=<n>`、`event=qr-rect x,y,w,h`（二维码像素矩形在抽屉主体内且面积足够），写出 `build/native-ui-qr.png`（可被外部 jsQR 解码为 `https://music.163.com/login?codekey=<unikey>`）；已扫码/过期/错误快照与上一状态不同；向 Cookie `EDIT` 发送 `WM_MOUSEWHEEL` 断言 `event=drawer-scroll y>0` 且原生控件随滚动上移、反向滚回原位；关闭重开后 Cookie `EDIT` 位置与快照与首次打开一致（`layoutDirty`/`EnsureLayout` 顺序回归）；场景 4 用假 Cookie 触发真实持久化路径，断言 `event=qr-login ok=1`、`.runtime/config.json` 含 `MUSIC_U=editortest-fake-music-u` 与 `__csrf=editortest-csrf`、Cookie 编辑框同步回填，随后恢复 `config.json` 原内容并重置状态/关闭抽屉。
 
 ---
 
@@ -319,5 +320,5 @@
 - [ ] 缩放改动同步覆盖布局、鼠标换算、原生控件尺寸/字号、D2D `SetDpi`、Combo 行高与 EDIT 内边距，并写入 `config.zoom`。
 - [ ] 运行 `node scripts/build.mjs`、`build\probe.exe`、`build\editortest.exe` 全部通过，并检查新快照。
 - [ ] 节拍页：页签切换走 `SwitchPage()` 并隐藏解析页原生控件；BPM/调性只来自本地分析线程（token 防串台、销毁时 join）；`复制 BPM` 写入 `CF_UNICODETEXT` 并记录 `event=copy-bpm`；新增颜色仅引用 `Pal::*` 或既有禁用/暗红派生色。
-- [ ] 设置抽屉扫码登录：按钮 `WQrLogin` 在 `ComputeLayout()`/`HitTest()` 与绘制同步；二维码仅由本地 `QrCode::Encode()` 生成（内容 `https://music.163.com/login?codekey=<unikey>`），QR 请求不带 Cookie 头（`QrHeaders()`），803 时从 `Set-Cookie` 取 `MUSIC_U`/`__csrf` 写 `config.json` 并同步编辑框/顶栏；`qrToken` 防串台、关闭抽屉/销毁 join 线程；Cookie 值不写日志，快照 PNG 不包含 Cookie 文本；`kMsgQrTest` 全场景通过。
+- [ ] 设置抽屉扫码登录：按钮 `WQrLogin` 在 `ComputeLayout()`/`HitTest()` 与绘制同步；二维码仅由本地 `QrCode::Encode()` 生成（内容 `https://music.163.com/login?codekey=<unikey>`），QR 走旧版明文 `/api/login/qrcode/*`（`QrHeaders()` 固定 `Cookie: os=pc; appver=2.9.7` + Chrome/125，不发送已保存登录态；weapi 通道会在 802→803 触发 8821），803 时从 `Set-Cookie` 取 `MUSIC_U`/`__csrf` 写 `config.json` 并同步编辑框/顶栏；`qrToken` 防串台、关闭抽屉/销毁 join 线程；每次抽屉/QR 状态变化先 `EnsureLayout()` 再 `UpdateChildren()`，原生子控件滚轮转发给抽屉；Cookie 值不写日志，快照 PNG 不包含 Cookie 文本；`kMsgQrTest` 全场景通过。
 - [ ] 确认 `git status` 未纳入 `.toolchain/`、`.runtime/`、`dist/`、`build/`。

@@ -3040,6 +3040,7 @@ void NativeUi::Impl::StartQrLogin ()
     qrStatus = L"正在获取登录二维码…";
     qrDetail = L"正在向网易云音乐申请二维码，请稍候。";
     layoutDirty = true;
+    EnsureLayout ();
     UpdateChildren ();
     if (hwnd)
         InvalidateRect (hwnd, nullptr, FALSE);
@@ -3098,6 +3099,7 @@ void NativeUi::Impl::ApplyQrConfirmed (const std::wstring& rawCookie)
         qrMatrix = QrCode::Matrix ();
         Log (L"event=qr-login ok=0");
         layoutDirty = true;
+        EnsureLayout ();
         UpdateChildren ();
         if (hwnd)
             InvalidateRect (hwnd, nullptr, FALSE);
@@ -3114,6 +3116,7 @@ void NativeUi::Impl::ApplyQrConfirmed (const std::wstring& rawCookie)
         qrMatrix = QrCode::Matrix ();
         Log (L"event=qr-login ok=0");
         layoutDirty = true;
+        EnsureLayout ();
         UpdateChildren ();
         if (hwnd)
             InvalidateRect (hwnd, nullptr, FALSE);
@@ -3130,6 +3133,7 @@ void NativeUi::Impl::ApplyQrConfirmed (const std::wstring& rawCookie)
     saveStatusKind = 1;
     Log (L"event=qr-login ok=1");
     layoutDirty = true;
+    EnsureLayout ();
     UpdateChildren ();
     if (hwnd)
         InvalidateRect (hwnd, nullptr, FALSE);
@@ -3226,6 +3230,7 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
             if (changed)
             {
                 layoutDirty = true;
+                EnsureLayout ();
                 UpdateChildren ();
                 if (hwnd)
                     InvalidateRect (hwnd, nullptr, FALSE);
@@ -3234,6 +3239,7 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
             return;
         }
         layoutDirty = true;
+        EnsureLayout ();
         UpdateChildren ();
         if (hwnd)
             InvalidateRect (hwnd, nullptr, FALSE);
@@ -3296,7 +3302,7 @@ void NativeUi::Impl::ApplyQrTestHook (int scenario, const wchar_t* text)
         qrState = QrState::Error;
         qrStatus = L"获取二维码失败";
         qrDetail = arg.empty ()
-                       ? std::wstring (L"网易云风控拦截（-462）：检测到网络环境存在风险，请稍后再试；可稍后重试或改用粘贴 Cookie")
+                       ? std::wstring (L"网易云要求完成行为验证（8821）：请点击「刷新二维码」重试；或改用粘贴 Cookie")
                        : arg;
         qrMatrix = QrCode::Matrix ();
     }
@@ -3330,6 +3336,8 @@ void NativeUi::Impl::OpenSettings ()
     saveStatus.clear ();
     saveStatusKind = 0;
     drawerScroll = 0.f;
+    layoutDirty = true;
+    EnsureLayout ();
     StartDrawerAnim (1.f);
     UpdateChildren ();
     Log (L"event=open-settings");
@@ -3350,6 +3358,10 @@ void NativeUi::Impl::CloseSettings ()
         ResetQrState ();
         Log (L"event=qr-cancel");
     }
+    // The QR block changes the drawer height: recompute the layout before positioning children,
+    // otherwise the saved layout (with the QR gap) leaks into the next drawer open.
+    layoutDirty = true;
+    EnsureLayout ();
     StartDrawerAnim (0.f);
     UpdateChildren ();
     Log (L"event=close-settings");
@@ -3800,12 +3812,16 @@ void NativeUi::Impl::OnMouseWheel (int delta)
     if (drawerAnim <= 0.5f || ! hwnd)
         return;
     EnsureLayout ();
+    const float before = drawerScroll;
     const float steps = static_cast<float> (delta) / static_cast<float> (WHEEL_DELTA);
     drawerScroll -= steps * 48.f;
     if (drawerScroll < 0.f)
         drawerScroll = 0.f;
     if (drawerScroll > drawerScrollMax)
         drawerScroll = drawerScrollMax;
+    if (drawerScroll != before)
+        Log (L"event=drawer-scroll y=" + std::to_wstring (static_cast<int> (std::lround (drawerScroll))) +
+             L" max=" + std::to_wstring (static_cast<int> (std::lround (drawerScrollMax))));
     UpdateChildren ();
     InvalidateRect (hwnd, nullptr, FALSE);
 }
@@ -4119,12 +4135,20 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
     else if (isComboF)
         old = self->comboFontProc;
 
-    if ((isComboQ || isComboF) && msg == WM_MOUSEWHEEL)
+    if ((isLink || isCookie || isComboQ || isComboF) && msg == WM_MOUSEWHEEL)
     {
-        const bool expanded = isComboQ ? self->comboExpandedQuality : self->comboExpandedFont;
+        const bool expanded = isComboQ ? self->comboExpandedQuality
+                                       : (isComboF ? self->comboExpandedFont : false);
         if (expanded)
         {
             self->ScrollComboList (hwnd, static_cast<short> (HIWORD (wp)));
+            return 0;
+        }
+        // The wheel goes to the focused/hovered native control, not to the parent: forward it so
+        // the open settings drawer still scrolls while the Cookie EDIT or a closed ComboBox has focus.
+        if (self->settingsOpen && self->drawerAnim > 0.5f)
+        {
+            self->OnMouseWheel (static_cast<short> (HIWORD (wp)));
             return 0;
         }
     }

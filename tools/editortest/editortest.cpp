@@ -875,6 +875,11 @@ int main ()
 
         SendMessageW (children.host, kMsgOpenSettings, 1, 0);
         PumpFor (500);
+        RECT cookieRcOpen {};
+        if (children.cookieEdit)
+            GetWindowRect (children.cookieEdit, &cookieRcOpen);
+        SendMessageW (children.host, kMsgSnapshot, 0, 0);
+        const std::string openPng = ReadFileBytes (snapshotPath);
 
         const std::wstring qrKey = L"4aa71c2e-506e-45d6-8251-a93bbaf70277";
         SendMessageW (children.host, kMsgQrTest, 1, reinterpret_cast<LPARAM> (qrKey.c_str ()));
@@ -897,6 +902,31 @@ int main ()
         check (qrPng.size () > 1000, "QR waiting drawer snapshot rendered to PNG");
         std::printf ("[editortest] qr snapshot: %s (%zu bytes)\n", WideToUtf8 (qrPngPath.wstring ()).c_str (),
                      qrPng.size ());
+
+        // Mouse wheel routed to a native child (Cookie EDIT) must still scroll the open drawer;
+        // the child then moves with drawerScroll (covers controls that swallow WM_MOUSEWHEEL).
+        if (children.cookieEdit)
+        {
+            RECT before {};
+            GetWindowRect (children.cookieEdit, &before);
+            for (int i = 0; i < 3; ++i)
+                SendMessageW (children.cookieEdit, WM_MOUSEWHEEL, MAKEWPARAM (0, -WHEEL_DELTA), 0);
+            PumpFor (60);
+            const std::string scrollLine = LastLineFor (readLog (), "event=drawer-scroll");
+            const long long scrollY = NumberFieldOf (scrollLine, "y=");
+            check (scrollY > 0, "mouse wheel over the Cookie EDIT forwards to the drawer scroll");
+            RECT after {};
+            GetWindowRect (children.cookieEdit, &after);
+            check (after.top < before.top, "Cookie EDIT moves up with the drawer scroll");
+            std::printf ("[editortest] drawer scroll: %s (cookie top %ld -> %ld)\n", scrollLine.c_str (),
+                         before.top, after.top);
+            for (int i = 0; i < 3; ++i)
+                SendMessageW (children.cookieEdit, WM_MOUSEWHEEL, MAKEWPARAM (0, WHEEL_DELTA), 0);
+            PumpFor (60);
+            RECT back {};
+            GetWindowRect (children.cookieEdit, &back);
+            check (back.top == before.top, "wheel scroll back restores the Cookie EDIT position");
+        }
 
         SendMessageW (children.host, kMsgQrTest, 2, 0);
         PumpFor (80);
@@ -924,6 +954,29 @@ int main ()
                "QR risk-control error state hook logs event=qr-test scenario=5");
         check (errPng.size () > 1000 && errPng != expiredPng, "error state re-renders the QR status text");
 
+        // Close, reopen: the layout must be recomputed without the QR block (no stale gap, native
+        // children back in place) and the drawer must render exactly like the first open.
+        SendMessageW (children.host, kMsgQrTest, 0, 0);
+        PumpFor (60);
+        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+        PumpFor (500);
+        SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+        PumpFor (500);
+        RECT cookieRcReopen {};
+        if (children.cookieEdit)
+            GetWindowRect (children.cookieEdit, &cookieRcReopen);
+        check (cookieRcReopen.top == cookieRcOpen.top && cookieRcReopen.left == cookieRcOpen.left,
+               "reopened drawer restores the Cookie EDIT position (layout recomputed after QR)");
+        SendMessageW (children.host, kMsgSnapshot, 0, 0);
+        const std::string reopenPng = ReadFileBytes (snapshotPath);
+        check (reopenPng.size () > 1000 && reopenPng == openPng,
+               "reopened drawer snapshot matches the initial open (no stale QR gap)");
+
+        // Reopen for the confirmation path (fake cookie, config.json restored afterwards).
+        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+        PumpFor (500);
+        SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+        PumpFor (500);
         SendMessageW (children.host, kMsgQrTest, 4, 0);
         PumpFor (100);
         const std::string confirmLog = LastLineFor (readLog (), "event=qr-login");
@@ -940,7 +993,6 @@ int main ()
                "QR confirm writes the captured cookie into the cookie EDIT");
         std::printf ("[editortest] qr login log: %s\n", confirmLog.c_str ());
 
-        // Restore config.json and close the drawer / reset QR state before the remaining tests.
         if (hadConfig)
             WriteTextFile (cfgPath, cfgBefore);
         else

@@ -48,9 +48,10 @@ std::wstring ApiHeaders (const Config& config);
 bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring& error);
 bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::wstring& error);
 
-// --- QR login (weapi) -------------------------------------------------------
-// The QR endpoints reject the desktop marker cookie ("Cookie: os=pc") with risk-control code
-// -462, so these requests intentionally send no Cookie header at all.
+// --- QR login (legacy plaintext /api/login/qrcode/*) -------------------------
+// The QR endpoints must use the unencrypted legacy channel with the old desktop identity
+// cookie "os=pc; appver=2.9.7": the weapi channel (empty csrf_token) triggers risk control
+// code 8821 at the 802 -> 803 confirmation step (observed in the wild).
 struct QrKey
 {
     bool ok = false;

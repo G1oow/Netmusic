@@ -188,16 +188,21 @@ std::wstring JsonText (const Json::Value& root, const char* key)
     return {};
 }
 
-// QR login requests carry no Cookie header: the weapi QR endpoints answer the desktop marker
-// "Cookie: os=pc" (and stale session cookies) with risk-control code -462.
+// Legacy plaintext QR channel: the reference implementations (and a real-device check) show
+// that weapi-with-empty-csrf_token trips risk control (code 8821) at the 802 -> 803 confirm
+// step, while the unencrypted /api/login/qrcode/* endpoints accept the old desktop identity
+// cookie. Send exactly that identity cookie (never the stored session / NMTID) and a
+// Chrome/125 UA to look like the legacy client.
 std::wstring QrHeaders ()
 {
-    std::wstring h = L"User-Agent: " + Http::UserAgent () + L"\r\n";
+    std::wstring h = L"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                     L"Chrome/125.0.0.0 Safari/537.36\r\n";
     h += L"Accept: */*\r\n";
     h += L"Accept-Language: zh-CN,zh;q=0.9\r\n";
     h += L"Content-Type: application/x-www-form-urlencoded\r\n";
     h += L"Origin: https://music.163.com\r\n";
     h += L"Referer: https://music.163.com/\r\n";
+    h += L"Cookie: os=pc; appver=2.9.7\r\n";
     return h;
 }
 
@@ -403,8 +408,8 @@ std::wstring QrLoginUrl (const std::wstring& unikey)
 QrKey FetchQrKey ()
 {
     QrKey out;
-    Http::Result r = Http::PostForm (std::wstring (kBase) + L"/weapi/login/qrcode/unikey", QrHeaders (),
-                                     Weapi::EncryptRequest ("{\"type\":1}"), 64u << 10);
+    Http::Result r = Http::PostForm (std::wstring (kBase) + L"/api/login/qrcode/unikey", QrHeaders (), "type=1",
+                                     64u << 10);
     if (! r.ok)
     {
         out.error = L"请求二维码接口失败：" + (r.error.empty () ? std::wstring (L"网络异常") : r.error);
@@ -446,9 +451,9 @@ QrCheck CheckQrLogin (const std::wstring& unikey)
         out.message = L"二维码 key 为空";
         return out;
     }
-    const std::string payload = "{\"key\":" + Json::Quote (Text::ToUtf8 (unikey)) + ",\"type\":1}";
-    Http::Result r = Http::PostForm (std::wstring (kBase) + L"/weapi/login/qrcode/client/login", QrHeaders (),
-                                     Weapi::EncryptRequest (payload), 64u << 10);
+    const std::string formBody = "key=" + Weapi::EncodeURIComponent (Text::ToUtf8 (unikey)) + "&type=1";
+    Http::Result r = Http::PostForm (std::wstring (kBase) + L"/api/login/qrcode/client/login", QrHeaders (),
+                                     formBody, 64u << 10);
     if (! r.ok)
     {
         out.message = L"请求登录状态失败：" + (r.error.empty () ? std::wstring (L"网络异常") : r.error);
@@ -484,6 +489,10 @@ QrCheck CheckQrLogin (const std::wstring& unikey)
         out.status = QrStatus::Confirmed;
         out.message = serverMessage.empty () ? std::wstring (L"登录成功") : serverMessage;
         out.cookie = BuildLoginCookie (r, root);
+        break;
+    case 8821:
+        out.status = QrStatus::Error;
+        out.message = L"网易云要求完成行为验证（8821）：请点击「刷新二维码」重试；或改用粘贴 Cookie";
         break;
     default:
         out.status = QrStatus::Error;
