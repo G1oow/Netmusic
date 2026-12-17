@@ -86,6 +86,7 @@
 ### 3.1 字体族
 
 - 界面字体：跟随 `config.font`，为空回退 `Segoe UI`；`zh-CN` 区域，CJK 由系统字体回退负责。
+- **GDI 单字重家族名解析**：字体列表来自 `EnumFontFamiliesExW`，其中部分字重/字形是独立的 GDI 家族名（`MiSans Heavy`、`Segoe UI Semibold`、`Microsoft YaHei Light`、`MiSans-Regular` 等），而 DirectWrite 只识别排版家族（`MiSans` / `Segoe UI` / `Microsoft YaHei`）。`CreateTextFormat` 对未知家族名不报错，而是**静默回退默认字体**，导致 D2D 文本（抽屉预览、URL 框隐藏后的自绘文本等）与原生 `EDIT`/`COMBOBOX`（GDI `lfFaceName` 能选中该字面）字体不一致，切换时出现字体跳变。`UiGraphics::ResolveFamily()` 在 `Init()`/`SetFamily()` 时把选定名字解析为 `(DirectWrite 家族, 字重)`：先 `FindFamilyName` 直接命中；否则按 DWrite 家族名前缀 + 样式词（`Thin/ExtraLight/Light/SemiLight/Normal|Regular|Book/Medium/DemiBold|SemiBold/Bold/ExtraBold/Heavy|Black`，分隔符空格/`-`/`_`，兼容 GDI 31 字符截断的 `Semib`/`Semil` 前缀）匹配，命中后 `Format()` 对非 mono 文本统一使用该字重，从而与原生控件字面一致；日志记录 `event=font-family resolved=<家族> weight=<n> requested=<设定值>`。`Consolas`（`flags&32`）不受影响。
 - 等宽字体：`flags` 含 `32`（mono）时强制使用 `Consolas`，用于版本号、`URL` 前缀、数字标签、技术标注与路径。
 - 原生控件（`EDIT` / `COMBOBOX`）：`fontUi` 与 DirectWrite 排版一致使用 `config.font`（空则 `Segoe UI`），`lfWeight=FW_SEMIBOLD/NORMAL`，`CLEARTYPE_QUALITY`；单行链接框字号 `13px`，Cookie 多行框 `13px`，下拉项行高 `26px`、折叠框高 `32px`。
 
@@ -296,13 +297,14 @@
 
 ## 8. 资源与验证规范
 
-- 字体族动态枚举（`fonts.cpp`，`EnumFontFamiliesExW`），切换后通过 `ApplyFonts()` 重建 `HFONT` 与 `IDWriteTextFormat` 缓存。
+- 字体族动态枚举（`fonts.cpp`，`EnumFontFamiliesExW`），切换后通过 `ApplyFonts()` 重建 `HFONT` 与 `IDWriteTextFormat` 缓存；`UiGraphics::ResolveFamily()` 将 GDI 单字重家族名解析为 DirectWrite 家族 + 字重（`event=font-family resolved=<家族> weight=<n> requested=<设定值>`）。
 - 封面：后台线程 WinHTTP 下载 + WIC 解码（BGRA 预乘），主线程建位图并居中方形裁切（`PushAxisAlignedClip`）；无封面时显示 `Pal::InputWell` 底 + 对角细线 + `COVER` 标注。
 - 快照与回归验证（`build/editortest.exe`）：
   - 设置 `NETMUSIC_BRIDGE_LOG` 记录 `native-create/layout/fonts/controls/native-ready/keyboard-hook/open-settings/saveSettings/clearCache/fetchResult/drag-*/copy-file/zoom/snapshot` 等事件；
   - `NETMUSIC_SNAPSHOT` 写出待机态 PNG（`build/native-ui-snapshot.png`）；
   - 通过 `kMsgPreviewTrack` 触发解析成功态，两次采样 `build/native-ui-active.png` 应不同，验证斜纹滚动生效；
   - 验证原生 `EDIT`/`ComboBox` 数量与抽屉开关可见性、`CF_HDROP` 数据对象（`Drag::CreateDataObject` 与单击复制后的剪贴板 `CF_HDROP`）；
+  - 字体解析：断言日志 `event=font-family resolved=<家族> weight=<字重> requested=<设定字体>`；当前配置为 `MiSans Heavy` 时断言 `resolved=MiSans weight=900`（防止 GDI 单字重家族名在 DirectWrite 静默回退默认字体）；
   - URL 框：原生 `EDIT` 高度 ≥ 28 px 且 `ES_MULTILINE | ES_AUTOHSCROLL`、无 `ES_WANTRETURN`；`EM_GETRECT().left ≥ 6`、`top ≥ 3`（垂直居中 + 左右边距）；长链接 `EM_GETLINECOUNT == 1`（不换行）；点击前缀/边距（宿主 `WLinkBox` 命中）后 `GetFocus() == editLink`；`WM_CHAR 0x01` 触发全选；宿主窗口挂 `Ctrl+A`/`Backspace`/`Delete`/`Enter` 加速键时用 `SendInput` 注入，断言全选与退格/删除生效、Enter 触发 `event=fetchResult`，且加速键回调命中 0 次（验证线程 `WH_KEYBOARD` 钩子先于宿主抢占）；`SetCursorPos` 到 EDIT 上并发送 `WM_MOUSEMOVE` 后快照与待机快照不同（橙色 Glow 生效），移到别处+`WM_MOUSELEAVE` 后快照恢复；打开设置抽屉时链接 `EDIT` 隐藏（`visibleLinkEdits == 0`、`GetWindowRgn == ERROR` 无残留区域）且文本保留，抽屉打开期间快照随 URL 文本变化（证明文本改由 D2D 绘制、不会被原生控件盖住抽屉），关闭后链接 `EDIT` 恢复可见；点击抽屉遮罩上的 URL 框关闭抽屉并在动画结束后聚焦 `editLink`；字体 ComboBox 展开后向组合框/下拉列表发送 `WM_MOUSEWHEEL` 会改变 `LB_GETTOPINDEX`；
   - 单击拖拽区中心：日志出现 `event=copy-file ok=1`，不出现 `event=drag-start`，剪贴板 `CF_HDROP` 暴露缓存路径；
   - 节拍页（`build/editortest.exe`）：`kMsgBeatTest`（`WM_APP+0x67`，`wp=1` + `lp=音频绝对路径`）设置曲目、切页并启动分析；断言 `event=page value=1`、`event=beat-page copy=<x>,<y>,<w>,<h>`、`event=analysis ok=1 bpmInt=120 tonic=0 minor=0 key=C 大调`（合成 120 BPM C 大调 WAV，见 `tools/testwav/testwav.h`）；节拍页 URL `EDIT` 隐藏（`visibleLinkEdits == 0`）；写出 `build/native-ui-beat.png`；按日志像素矩形点击复制按钮后断言 `event=copy-bpm ok=1 value=120.1` 且剪贴板 `CF_UNICODETEXT == "120.1"`（BPM 保留 1 位小数）；`kMsgPage 0` 切回解析页后 URL `EDIT` 恢复可见；

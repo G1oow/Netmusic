@@ -758,7 +758,9 @@ public:
                                       __uuidof (IWICImagingFactory), reinterpret_cast<void**> (&wic_))) ||
             ! wic_)
             return false;
+        dwrite_->GetSystemFontCollection (systemFonts_.Put (), FALSE);
         gDwriteFactory = dwrite_;
+        ResolveFamily ();
         return true;
     }
 
@@ -766,6 +768,7 @@ public:
     {
         ReleaseTarget ();
         ClearFormats ();
+        systemFonts_.Reset ();
         if (gDwriteFactory == dwrite_)
             gDwriteFactory = nullptr;
         if (dwrite_)
@@ -794,6 +797,7 @@ public:
         if (next != family_)
         {
             family_ = next;
+            ResolveFamily ();
             ClearFormats ();
         }
     }
@@ -810,15 +814,16 @@ public:
     // flags: 1 wrap, 2 ellipsis, 4 alignCenter, 8 valignCenter, 16 alignTrailing, 32 mono
     IDWriteTextFormat* Format (float sizeDip, int weight, int flags)
     {
-        const FmtKey key {static_cast<int> (std::lround (sizeDip * 10.f)), weight, flags};
+        const int effectiveWeight = (flags & 32) == 0 && familyWeight_ > 0 ? familyWeight_ : weight;
+        const FmtKey key {static_cast<int> (std::lround (sizeDip * 10.f)), effectiveWeight, flags};
         auto it = formats_.find (key);
         if (it != formats_.end ())
             return it->second;
         if (! dwrite_)
             return nullptr;
-        const std::wstring family = (flags & 32) ? std::wstring (L"Consolas") : family_;
+        const std::wstring family = (flags & 32) ? std::wstring (L"Consolas") : resolvedFamily_;
         IDWriteTextFormat* fmt = nullptr;
-        if (FAILED (dwrite_->CreateTextFormat (family.c_str (), nullptr, static_cast<DWRITE_FONT_WEIGHT> (weight),
+        if (FAILED (dwrite_->CreateTextFormat (family.c_str (), nullptr, static_cast<DWRITE_FONT_WEIGHT> (effectiveWeight),
                                                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, sizeDip,
                                                L"zh-CN", &fmt)) ||
             ! fmt)
@@ -918,8 +923,133 @@ public:
 
     ID2D1RenderTarget* Target () const { return rt_; }
     ID2D1SolidColorBrush* SolidBrush () const { return solidBrush_.Get (); }
+    const std::wstring& ResolvedFamily () const { return resolvedFamily_; }
+    int ResolvedWeight () const { return familyWeight_; }
 
 private:
+    static int StyleTokenWeight (const std::wstring& token)
+    {
+        std::wstring t;
+        t.reserve (token.size ());
+        for (wchar_t ch : token)
+            t.push_back (static_cast<wchar_t> (towlower (ch)));
+        if (t == L"thin")
+            return 100;
+        if (t == L"extralight" || t == L"ultralight")
+            return 200;
+        if (t == L"light")
+            return 300;
+        if (t == L"semilight" || t == L"demilight")
+            return 350;
+        if (t == L"normal" || t == L"regular" || t == L"book" || t == L"roman")
+            return 400;
+        if (t == L"medium")
+            return 500;
+        if (t == L"demibold" || t == L"semibold")
+            return 600;
+        if (t == L"bold")
+            return 700;
+        if (t == L"extrabold" || t == L"ultrabold")
+            return 800;
+        if (t == L"heavy" || t == L"black")
+            return 900;
+        if (t == L"extrablack" || t == L"ultrablack" || t == L"extraheavy")
+            return 950;
+        // GDI truncates face names to 31 characters, so a trailing style token can be cut short.
+        if (t.size () >= 4 && t.rfind (L"semib", 0) == 0)
+            return 600;
+        if (t.size () >= 4 && t.rfind (L"semil", 0) == 0)
+            return 350;
+        return 0;
+    }
+
+    static int StyleWeight (const std::wstring& style)
+    {
+        size_t i = 0;
+        while (i < style.size ())
+        {
+            while (i < style.size () && (style[i] == L' ' || style[i] == L'-' || style[i] == L'_'))
+                ++i;
+            size_t j = i;
+            while (j < style.size () && style[j] != L' ' && style[j] != L'-' && style[j] != L'_')
+                ++j;
+            if (j > i)
+            {
+                const int w = StyleTokenWeight (style.substr (i, j - i));
+                if (w > 0)
+                    return w;
+            }
+            i = j;
+        }
+        return 0;
+    }
+
+    bool HasFamily (const std::wstring& name) const
+    {
+        if (! systemFonts_ || name.empty ())
+            return false;
+        UINT32 index = 0;
+        BOOL exists = FALSE;
+        if (FAILED (systemFonts_->FindFamilyName (name.c_str (), &index, &exists)))
+            return false;
+        return exists != FALSE;
+    }
+
+    // GDI's font list (EnumFontFamiliesExW) exposes several faces as standalone family names
+    // ("MiSans Heavy", "Segoe UI Semibold", "Microsoft YaHei Light", "MiSans-Regular") while
+    // DirectWrite only knows the typographic family ("MiSans", "Segoe UI", "Microsoft YaHei").
+    // CreateTextFormat succeeds for an unknown family but silently renders the default font, so
+    // D2D text fell back to Segoe UI while native EDIT/COMBOBOX controls (GDI lfFaceName) used
+    // the configured face; text changed font whenever the UI switched between the D2D preview
+    // and the native control (drawer slide, URL box hidden under the drawer). Resolve the
+    // selected GDI face to (DirectWrite family, face weight) once per family change.
+    void ResolveFamily ()
+    {
+        resolvedFamily_ = family_;
+        familyWeight_ = 0;
+        if (! systemFonts_ || family_.empty () || HasFamily (family_))
+            return;
+        std::wstring bestFamily;
+        int bestWeight = 0;
+        const UINT32 count = systemFonts_->GetFontFamilyCount ();
+        for (UINT32 i = 0; i < count; ++i)
+        {
+            IDWriteFontFamily* fam = nullptr;
+            if (FAILED (systemFonts_->GetFontFamily (i, &fam)) || ! fam)
+                continue;
+            IDWriteLocalizedStrings* names = nullptr;
+            if (SUCCEEDED (fam->GetFamilyNames (&names)) && names)
+            {
+                for (UINT32 k = 0; k < names->GetCount (); ++k)
+                {
+                    UINT32 len = 0;
+                    if (FAILED (names->GetStringLength (k, &len)) || len == 0 || len >= family_.size ())
+                        continue;
+                    std::wstring name (len + 1, L'\0');
+                    if (FAILED (names->GetString (k, name.data (), len + 1)))
+                        continue;
+                    name.resize (len);
+                    if (_wcsnicmp (family_.c_str (), name.c_str (), len) != 0)
+                        continue;
+                    const wchar_t sep = family_[len];
+                    if (sep != L' ' && sep != L'-' && sep != L'_')
+                        continue;
+                    const int w = StyleWeight (family_.substr (len + 1));
+                    if (w <= 0 || name.size () <= bestFamily.size ())
+                        continue;
+                    bestFamily = name;
+                    bestWeight = w;
+                }
+                names->Release ();
+            }
+            fam->Release ();
+        }
+        if (! bestFamily.empty ())
+        {
+            resolvedFamily_ = bestFamily;
+            familyWeight_ = bestWeight;
+        }
+    }
     struct FmtKey
     {
         int size10;
@@ -942,6 +1072,9 @@ private:
     float dpi_ = 0.f;
     Com<ID2D1SolidColorBrush> solidBrush_;
     std::wstring family_ = L"Segoe UI";
+    std::wstring resolvedFamily_ = L"Segoe UI"; // DirectWrite family name used for text formats
+    int familyWeight_ = 0; // GDI face style weight (0 = honor each Format() weight)
+    Com<IDWriteFontCollection> systemFonts_;
     std::map<FmtKey, IDWriteTextFormat*> formats_;
 };
 
@@ -1777,6 +1910,9 @@ struct NativeUi::Impl
         if (comboFont)
             SendMessageW (comboFont, WM_SETFONT, reinterpret_cast<WPARAM> (fontUi), TRUE);
         gfx.SetFamily (config.font);
+        Log (L"event=font-family resolved=" + gfx.ResolvedFamily () +
+             L" weight=" + std::to_wstring (gfx.ResolvedWeight ()) + L" requested=" +
+             (config.font.empty () ? std::wstring (L"(default)") : config.font));
     }
 
     void PopulateCombos ()

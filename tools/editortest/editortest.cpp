@@ -430,6 +430,27 @@ int main ()
     check (controlsLine.find ("edit=2") != std::string::npos && controlsLine.find ("combo=2") != std::string::npos,
            "native controls created (2 Edit + 2 ComboBox)");
 
+    // D2D text must resolve the GDI face name (EnumFontFamiliesExW lists weight-specific faces
+    // such as "MiSans Heavy") to the DirectWrite family + weight; otherwise CreateTextFormat
+    // silently falls back to the default font and D2D text differs from the native EDIT controls.
+    {
+        const std::string ffLine = LastLineFor (log, "event=font-family");
+        check (! ffLine.empty (), "GDI font face resolution logged (event=font-family)");
+        const std::string ffResolved = FieldOf (ffLine, "resolved=");
+        const std::string ffWeight = FieldOf (ffLine, "weight=");
+        const std::size_t reqPos = ffLine.find ("requested=");
+        std::string ffRequested =
+            reqPos == std::string::npos ? std::string () : ffLine.substr (reqPos + 10);
+        while (! ffRequested.empty () && (ffRequested.back () == '\r' || ffRequested.back () == '\n'))
+            ffRequested.pop_back ();
+        if (ffRequested == "MiSans Heavy")
+            check (ffResolved == "MiSans" && ffWeight == "900",
+                   "GDI face MiSans Heavy resolves to DirectWrite family MiSans at weight 900");
+        else
+            check (! ffResolved.empty () && ! ffWeight.empty (),
+                   "configured face resolves to a DirectWrite family + weight");
+    }
+
     ChildInfo children = CollectChildren (hwnd);
     check (children.host != nullptr, "native UI child window present");
     check (children.edits == 2, "two native EDIT controls exist");
