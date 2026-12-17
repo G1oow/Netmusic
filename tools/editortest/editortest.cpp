@@ -446,24 +446,25 @@ int main ()
         SendMessageW (children.host, kMsgOpenSettings, 1, 0);
         PumpFor (500);
         children = CollectChildren (hwnd);
-        check (children.visibleCookieEdits == 1 && children.visibleLinkEdits == 1,
-               "settings drawer shows the cookie EDIT and keeps the URL EDIT visible");
+        check (children.visibleCookieEdits == 1 && children.visibleLinkEdits == 0,
+               "settings drawer hides the native URL EDIT so it cannot paint over the drawer");
         if (linkEdit)
         {
             wchar_t buf[256] {};
             GetWindowTextW (linkEdit, buf, 256);
             check (std::wstring (buf) == keptUrl, "opening settings keeps the typed URL text");
-            RECT rc {};
-            GetWindowRect (linkEdit, &rc);
-            RECT rgnBox {};
             HRGN rgn = CreateRectRgn (0, 0, 0, 0);
             const int rt = GetWindowRgn (linkEdit, rgn);
-            GetRgnBox (rgn, &rgnBox);
             DeleteObject (rgn);
-            const int editW = static_cast<int> (rc.right - rc.left);
-            const int clipW = static_cast<int> (rgnBox.right - rgnBox.left);
-            check ((rt == SIMPLEREGION || rt == COMPLEXREGION) && clipW > 0 && clipW < editW,
-                   "URL EDIT is clipped left of the open drawer instead of hidden");
+            check (rt == ERROR, "URL EDIT carries no window region (region clipping is gone)");
+            SendMessageW (children.host, kMsgSnapshot, 0, 0);
+            const std::string openWithUrlPng = ReadFileBytes (snapshotPath);
+            SetWindowTextW (linkEdit, L"");
+            SendMessageW (children.host, kMsgSnapshot, 0, 0);
+            const std::string openEmptyPng = ReadFileBytes (snapshotPath);
+            SetWindowTextW (linkEdit, keptUrl.c_str ());
+            check (! openWithUrlPng.empty () && openWithUrlPng != openEmptyPng,
+                   "URL text is rendered by Direct2D while the drawer hides the native EDIT");
         }
 
         // Font combo dropdown: mouse wheel must scroll the open list (both when the wheel reaches
@@ -507,17 +508,37 @@ int main ()
                "closing settings restores the link EDIT");
         if (linkEdit)
         {
-            RECT rgnBox {};
             HRGN rgn = CreateRectRgn (0, 0, 0, 0);
             const int rt = GetWindowRgn (linkEdit, rgn);
             DeleteObject (rgn);
-            (void) rgnBox;
-            check (rt == ERROR, "closing settings clears the URL EDIT clip region");
+            check (rt == ERROR, "closing settings leaves the URL EDIT unclipped");
             wchar_t buf[256] {};
             GetWindowTextW (linkEdit, buf, 256);
             check (std::wstring (buf) == keptUrl, "closing settings preserves the URL text");
             SetWindowTextW (linkEdit, L"");
             PumpFor (20);
+        }
+
+        // The URL EDIT is hidden under the open drawer, so its visible left part is a scrim target:
+        // clicking it closes the drawer and then focuses the URL EDIT at the click point.
+        if (linkEdit)
+        {
+            SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+            PumpFor (500);
+            children = CollectChildren (hwnd);
+            RECT boxRc {};
+            GetWindowRect (linkEdit, &boxRc);
+            POINT pt {(boxRc.left + boxRc.right) / 2 - 240, (boxRc.top + boxRc.bottom) / 2};
+            ScreenToClient (children.host, &pt);
+            SetFocus (children.host);
+            SendMessageW (children.host, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM (pt.x, pt.y));
+            SendMessageW (children.host, WM_LBUTTONUP, 0, MAKELPARAM (pt.x, pt.y));
+            PumpFor (500);
+            children = CollectChildren (hwnd);
+            check (children.visibleCookieEdits == 0 && children.visibleLinkEdits == 1,
+                   "clicking the URL box under the drawer scrim closes the drawer");
+            check (GetFocus () == children.linkEdit,
+                   "clicking the URL box while the drawer is open focuses the URL EDIT");
         }
     }
 
@@ -555,6 +576,7 @@ int main ()
         {
             POINT oldCur {};
             GetCursorPos (&oldCur);
+            SendMessageW (children.host, kMsgSnapshot, 0, 0);
             const std::string idlePng = ReadFileBytes (snapshotPath);
             RECT er {};
             GetWindowRect (children.linkEdit, &er);

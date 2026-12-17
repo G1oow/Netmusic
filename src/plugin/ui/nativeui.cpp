@@ -991,8 +991,9 @@ struct NativeUi::Impl
     WNDPROC comboFontListProc = nullptr;
     bool comboExpandedQuality = false;
     bool comboExpandedFont = false;
-    bool linkRegionActive = false; // editLink clipped by a drawer-overlap window region
-    int linkClipWidthPx = -1;      // last clip width in px (-1 = unknown)
+    bool pendingLinkFocus = false; // scrim click on the URL box focuses the EDIT once the drawer is gone
+    float pendingLinkX = 0.f;
+    float pendingLinkY = 0.f;
     HFONT fontUi = nullptr;
     HFONT fontMono = nullptr;
     HBRUSH brushInputWell = nullptr;
@@ -1795,65 +1796,14 @@ struct NativeUi::Impl
         return n > 0 ? std::wstring (buf, static_cast<size_t> (n)) : std::wstring ();
     }
 
-    // Keeps the native URL EDIT visible while the settings drawer slides in: instead of hiding the
-    // control (which made already typed links vanish from the uncovered left side), clip it with a
-    // window region so the drawer covers only its overlapping right part.
-    void ClearLinkClip ()
+    // The URL EDIT is a native child window: Windows paints it above the parent's Direct2D frame,
+    // and WS_CLIPCHILDREN keeps the parent from repainting the child's window rect at all. So a
+    // window region (or any clipping) left the EDIT's old pixels sitting on top of the drawer and
+    // hid its content behind the URL box. Hide the control for the whole drawer lifetime instead
+    // and have RenderSearch paint the same box text in Direct2D (the drawer is drawn after it).
+    bool DrawerHidesLinkEdit () const
     {
-        if (editLink && linkRegionActive)
-            SetWindowRgn (editLink, nullptr, FALSE);
-        linkRegionActive = false;
-        linkClipWidthPx = -1;
-    }
-
-    void ClipLinkToDrawer ()
-    {
-        if (! editLink || ! hwnd)
-            return;
-        if (page != 0)
-        {
-            ClearLinkClip ();
-            return;
-        }
-        RECT rc {};
-        GetWindowRect (editLink, &rc);
-        POINT origin {rc.left, rc.top};
-        ScreenToClient (hwnd, &origin);
-        const int editW = std::max (1, static_cast<int> (rc.right - rc.left));
-        const int editH = std::max (1, static_cast<int> (rc.bottom - rc.top));
-        const int editX = origin.x;
-        const float a = std::max (0.f, std::min (1.f, drawerAnim));
-        const int drawerLeftPx =
-            static_cast<int> (std::lround ((W - drawerWidth * a) * (scale > 0.f ? scale : 1.f)));
-        const int clipW = a > 0.001f ? std::clamp (drawerLeftPx - editX, 0, editW) : editW;
-        if (clipW >= editW)
-        {
-            const bool wasClipped = linkRegionActive;
-            if (linkRegionActive)
-            {
-                SetWindowRgn (editLink, nullptr, FALSE);
-                linkRegionActive = false;
-            }
-            if (wasClipped)
-                InvalidateRect (editLink, nullptr, FALSE);
-            linkClipWidthPx = editW;
-            return;
-        }
-        HRGN rgn = CreateRectRgn (0, 0, clipW, editH);
-        if (! rgn)
-            return;
-        if (! SetWindowRgn (editLink, rgn, FALSE))
-        {
-            DeleteObject (rgn);
-            return;
-        }
-        linkRegionActive = true;
-        if (linkClipWidthPx >= 0 && clipW > linkClipWidthPx)
-        {
-            RECT strip {linkClipWidthPx, 0, clipW, editH};
-            InvalidateRect (editLink, &strip, FALSE);
-        }
-        linkClipWidthPx = clipW;
+        return page == 0 && (animating || drawerAnim > 0.001f);
     }
 
     void UpdateChildren ()
@@ -1861,14 +1811,18 @@ struct NativeUi::Impl
         if (! hwnd || ! initialized)
             return;
         EnsureLayout ();
-        const bool linkVisible = page == 0;
+        const bool linkVisible = page == 0 && ! DrawerHidesLinkEdit ();
         if (editLink)
         {
             if (! linkVisible)
             {
                 if (IsWindowVisible (editLink))
+                {
+                    // Hiding the focused control would hand focus to an arbitrary window.
+                    if (GetFocus () == editLink)
+                        SetFocus (hwnd);
                     ShowWindow (editLink, SW_HIDE);
-                ClearLinkClip ();
+                }
             }
             else
             {
@@ -1876,7 +1830,6 @@ struct NativeUi::Impl
                 ApplyLinkEditFormatting ();
                 if (! IsWindowVisible (editLink))
                     ShowWindow (editLink, SW_SHOW);
-                ClipLinkToDrawer ();
             }
         }
         const bool showDrawer = DrawerControlsReady ();
@@ -3330,6 +3283,7 @@ void NativeUi::Impl::OpenSettings ()
     if (settingsOpen)
         return;
     settingsOpen = true;
+    pendingLinkFocus = false;
     if (editCookie)
         SetWindowTextW (editCookie, config.cookie.c_str ());
     PopulateCombos ();
@@ -3607,6 +3561,14 @@ void NativeUi::Impl::OnLButtonDown (float x, float y)
     {
         if (w == WScrim)
         {
+            // The URL EDIT is hidden behind the drawer, so a scrim click over the URL box closes
+            // the drawer and then puts the caret where the click landed (same as before the fix).
+            if (page == 0 && InRect (rLinkBox, x, y))
+            {
+                pendingLinkFocus = true;
+                pendingLinkX = x;
+                pendingLinkY = y;
+            }
             CloseSettings ();
             return;
         }
@@ -3976,10 +3938,12 @@ void NativeUi::Impl::OnTimer (UINT_PTR id)
             drawerAnim = drawerTarget;
             FinishDrawerTimer ();
             UpdateChildren ();
-        }
-        else
-        {
-            ClipLinkToDrawer ();
+            if (pendingLinkFocus && ! settingsOpen)
+            {
+                pendingLinkFocus = false;
+                if (editLink && IsWindowVisible (editLink))
+                    FocusEditAt (editLink, rLinkEdit, pendingLinkX, pendingLinkY);
+            }
         }
         if (hwnd)
         {
@@ -4176,12 +4140,6 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
             }
         }
         return old ? CallWindowProcW (old, hwnd, msg, wp, lp) : DefWindowProcW (hwnd, msg, wp, lp);
-    }
-    if (isLink && msg == WM_LBUTTONDOWN && (self->settingsOpen || self->drawerAnim > 0.02f))
-    {
-        // Clicking the still-visible URL field under the drawer scrim behaves like clicking the
-        // scrim: close the settings drawer, then let the EDIT handle the click normally.
-        self->CloseSettings ();
     }
 
     if ((isLink || isCookie) && msg == WM_KEYDOWN)
@@ -4632,6 +4590,19 @@ void NativeUi::Impl::RenderSearch (ID2D1RenderTarget* rt)
                 linkFocused ? Pal::Accent : (linkHovered ? Pal::TextSecondary : Pal::TextTertiary));
     const D2D1_COLOR_F boxBorder = (linkFocused || linkHovered) ? Pal::Accent : Pal::Border;
     StrokeRound (rt, rLinkBox, 2.f, boxBorder, (linkFocused || linkHovered) ? 1.5f : 1.f);
+    if (DrawerHidesLinkEdit ())
+    {
+        // The native EDIT is hidden while the drawer is up: paint its content here instead, in the
+        // same inset the EDIT formats its text into. The drawer renders later in this frame, so it
+        // still covers whatever part of the box it overlaps.
+        const std::wstring linkText = GetControlText (editLink);
+        const D2D1_RECT_F tr {rLinkEdit.left + 8.f, rLinkEdit.top, rLinkEdit.right, rLinkEdit.bottom};
+        IDWriteTextFormat* fLink = gfx.Format (11.5f, 400, 2 | 8);
+        if (! linkText.empty ())
+            DrawUiText (rt, linkText, tr, fLink, Pal::TextPrimary);
+        else if (! linkFocused)
+            DrawUiText (rt, kLinkPlaceholder, tr, fLink, Pal::TextTertiary);
+    }
     if (LinkHasText ())
     {
         const bool hovered = hover == WClear;
