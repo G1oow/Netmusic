@@ -352,6 +352,64 @@ std::wstring SanitizeSingleLine (const std::wstring& s)
 thread_local ID2D1RenderTarget* gActiveBrushRt = nullptr;
 thread_local ID2D1SolidColorBrush* gActiveBrush = nullptr;
 
+// DirectWrite text layouts are immutable and independent of the render target, so cache them
+// per thread across frames. Recreating a layout (shaping + line breaking) for every text run
+// on every animation frame made the drawer slide re-lay-out / re-rasterize all UI text each tick.
+thread_local IDWriteFactory* gDwriteFactory = nullptr;
+
+struct TextLayoutKey
+{
+    IDWriteTextFormat* fmt = nullptr;
+    std::wstring text;
+    int width64 = 0;
+    int height64 = 0;
+    bool operator< (const TextLayoutKey& o) const
+    {
+        if (fmt != o.fmt)
+            return fmt < o.fmt;
+        if (width64 != o.width64)
+            return width64 < o.width64;
+        if (height64 != o.height64)
+            return height64 < o.height64;
+        return text < o.text;
+    }
+};
+
+thread_local std::map<TextLayoutKey, IDWriteTextLayout*> gTextLayouts;
+
+void ClearTextLayoutCache ()
+{
+    for (auto& kv : gTextLayouts)
+        if (kv.second)
+            kv.second->Release ();
+    gTextLayouts.clear ();
+}
+
+IDWriteTextLayout* AcquireTextLayout (IDWriteTextFormat* fmt, const std::wstring& text, float maxWidth,
+                                      float maxHeight)
+{
+    if (! gDwriteFactory || ! fmt || text.empty () || maxWidth <= 0.f || maxHeight <= 0.f)
+        return nullptr;
+    TextLayoutKey key;
+    key.fmt = fmt;
+    key.width64 = std::max (1, static_cast<int> (std::lround (maxWidth * 64.f)));
+    key.height64 = std::max (1, static_cast<int> (std::lround (maxHeight * 64.f)));
+    key.text = text;
+    auto it = gTextLayouts.find (key);
+    if (it != gTextLayouts.end ())
+        return it->second;
+    if (gTextLayouts.size () >= 512)
+        ClearTextLayoutCache ();
+    IDWriteTextLayout* layout = nullptr;
+    if (FAILED (gDwriteFactory->CreateTextLayout (text.c_str (), static_cast<UINT32> (text.size ()), fmt,
+                                                  static_cast<float> (key.width64) / 64.f,
+                                                  static_cast<float> (key.height64) / 64.f, &layout)) ||
+        ! layout)
+        return nullptr;
+    gTextLayouts.emplace (std::move (key), layout);
+    return layout;
+}
+
 class ScopedSolidBrush
 {
 public:
@@ -529,6 +587,11 @@ void DrawUiText (ID2D1RenderTarget* rt, const std::wstring& text, const D2D1_REC
     ID2D1SolidColorBrush* brush = AcquireBrush (rt, c, fallback);
     if (! brush)
         return;
+    if (IDWriteTextLayout* layout = AcquireTextLayout (fmt, text, r.right - r.left, r.bottom - r.top))
+    {
+        rt->DrawTextLayout (D2D1_POINT_2F {r.left, r.top}, layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        return;
+    }
     rt->DrawText (text.c_str (), static_cast<UINT32> (text.size ()), fmt, &r, brush,
                   D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
@@ -695,6 +758,7 @@ public:
                                       __uuidof (IWICImagingFactory), reinterpret_cast<void**> (&wic_))) ||
             ! wic_)
             return false;
+        gDwriteFactory = dwrite_;
         return true;
     }
 
@@ -702,6 +766,8 @@ public:
     {
         ReleaseTarget ();
         ClearFormats ();
+        if (gDwriteFactory == dwrite_)
+            gDwriteFactory = nullptr;
         if (dwrite_)
         {
             dwrite_->Release ();
@@ -734,6 +800,7 @@ public:
 
     void ClearFormats ()
     {
+        ClearTextLayoutCache ();
         for (auto& kv : formats_)
             if (kv.second)
                 kv.second->Release ();
@@ -783,14 +850,11 @@ public:
             return D2D1_SIZE_F {0.f, 0.f};
         if (maxWidth < 1.f)
             maxWidth = 1.f;
-        IDWriteTextLayout* layout = nullptr;
-        if (FAILED (dwrite_->CreateTextLayout (text.c_str (), static_cast<UINT32> (text.size ()), fmt, maxWidth, 10000.f,
-                                               &layout)) ||
-            ! layout)
+        IDWriteTextLayout* layout = AcquireTextLayout (fmt, text, maxWidth, 10000.f);
+        if (! layout)
             return D2D1_SIZE_F {0.f, 0.f};
         DWRITE_TEXT_METRICS m {};
         layout->GetMetrics (&m);
-        layout->Release ();
         D2D1_SIZE_F s {m.widthIncludingTrailingWhitespace, m.height};
         if (s.width <= 0.f)
             s.width = m.width;
@@ -4959,8 +5023,20 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
     const float a = drawerAnim;
     if (a <= 0.001f)
         return;
-    const float drawerX = W - drawerWidth * a;
-    const float deltaX = drawerX - (W - drawerWidth);
+    const float closedX = W - drawerWidth;
+    float drawerX = W - drawerWidth * a;
+    if (animating)
+    {
+        // Snap only the animated slide offset to whole device pixels: the resting geometry stays
+        // exact, but every animation frame then draws the drawer text at the same sub-pixel phase
+        // as the final frame. A continuously changing fractional offset makes DirectWrite snap /
+        // re-rasterize every glyph run on every tick (glyph spacing wobbles inside a word and the
+        // text switches between ClearType and greyscale as the fractional clip crosses the pixel
+        // grid), which is what showed up as the labels jumping and re-rasterizing while sliding.
+        const float s = scale > 0.f ? scale : 1.f;
+        drawerX = closedX + std::round ((drawerX - closedX) * s) / s;
+    }
+    const float deltaX = drawerX - closedX;
     FillRect (rt, D2D1_RECT_F {0.f, 0.f, W, H}, Hex (0x000000, 0.68f * a));
     FillRect (rt, D2D1_RECT_F {drawerX, 0.f, drawerX + drawerWidth, H}, Hex (0x121214));
     FillRect (rt, D2D1_RECT_F {drawerX, 0.f, drawerX + 1.f, H}, Pal::BorderStrong);

@@ -226,12 +226,14 @@
 - 斜纹定时器（`kTimerDropAnim`）在 `animating || drawerAnim >= 0.999` 时跳过相位推进与重绘，避免与抽屉动画重复 `InvalidateRect`。
 - **防卡顿核心规则**：动画期间**不移动/不显示**抽屉内的原生 Win32 子窗口；`UpdateChildren()` 仅在非动画且 `settingsOpen && !animating && drawerAnim >= 0.999`（`DrawerControlsReady()`）时显示真实 `EDIT`/`COMBOBOX`；动画过程由 D2D 直接绘制占位预览（Cookie 文本预览、Combo 当前文本 + `▾`）。**URL 输入框的 `EDIT` 在抽屉打开期间整体隐藏**（`DrawerHidesLinkEdit()` = `page == 0 && (animating || drawerAnim > 0.001)`）：原生子窗口永远画在父窗口 D2D 之上，而宿主 `WS_CLIPCHILDREN` 会让父窗口完全不重绘子窗口矩形，所以任何区域裁剪（曾用的 `SetWindowRgn`）都会把旧像素留在抽屉上方、遮住抽屉内容；改为隐藏控件 + `RenderSearch` 用 D2D 绘制同一文本框内容（`Pal::TextPrimary` / 空态 `Pal::TextTertiary` 占位，左内边距 8 DIP、`11.5f` 400 `2|8`），抽屉在同一帧后绘制自然覆盖重叠部分；关闭抽屉动画结束的 `UpdateChildren()` 再恢复控件（已输入内容由控件自身保留）；抽屉遮罩上点击 URL 框先关闭抽屉，动画结束后由 `pendingLinkFocus/pendingLinkX/Y` 调 `FocusEditAt()` 定位光标。
 - 遮罩：`#000000` @ `0.68 × a` 全屏压暗；抽屉从右侧 `W - drawerWidth × a` 滑入。
+- **像素对齐**：`RenderDrawer` 只把动画中的滑动偏移 `round((drawerX - closedX) * scale) / scale` 量化到整设备像素（静止时几何保持原值）——否则每帧的亚像素偏移会让 DirectWrite 每帧重栅格化字形（字距在词内抖动，且在 ClearType/灰度抗锯齿间反复切换），也就是滑动时「字体反复跳 / 重新栅格化」的根因。
 
 ### 6.3 渲染性能约束
 
 - 每帧通过 `ScopedSolidBrush` 复用 `ID2D1HwndRenderTarget` 绑定的唯一 `ID2D1SolidColorBrush`（只做 `SetColor`），禁止在绘制辅助函数内每帧创建/销毁画刷。
 - 使用 `D2D1_PRESENT_OPTIONS_NONE`（与显示器垂直同步同步呈现）：抽屉动画每 15 ms 出帧，若用 `IMMEDIATELY` 会与 60 Hz 刷新错拍而产生不规则闪烁/撕裂。
 - `ID2D1StrokeStyle* dashStyle`、所有 `IDWriteTextFormat`、封面位图均缓存复用；仅在 `D2DERR_RECREATE_TARGET` 时重建。
+- `DrawUiText` / `Measure` 共用线程级 `IDWriteTextLayout` 缓存（键 = `IDWriteTextFormat*` + 文本 + 矩形宽高按 `1/64 DIP` 量化，上限 512 条，随 `ClearFormats()` 清空）：动画期间整页每帧重绘只复用已有 layout，不逐帧重新排版（shaping + 断行）。
 - 构建必须为 Release（`/O2 /DNDEBUG /DRELEASE=1`）；性能问题应先排查上述渲染/子窗口操作，而非归因于 Debug/Release。
 
 ---
@@ -316,7 +318,7 @@
 - [ ] 布局改动同步更新 `ComputeLayout()` 与 `HitTest()`，热区不小于可视控件范围。
 - [ ] 输入框支持整框点击（原生 `EDIT` 覆盖框内大部分 + `WLinkBox` 覆盖前缀/边距）、单行语义与垂直居中（`EM_SETRECTNP` / 自绘占位；占位与文字同矩形同字体）、`Ctrl+A/C/X/V/Z` 与 `Enter/Backspace/Delete`（`WM_CHAR 0x01` 兜底 + 线程 `WH_KEYBOARD` 钩子回放并防宿主加速键抢占），粘贴路径经过单行清洗。
 - [ ] 拖拽区单击复制 `CF_HDROP` 到剪贴板、按住超过拖动阈值才进入 OLE 拖拽，两条路径共用缓存目录校验。
-- [ ] 动效使用高精度计时与立即绘制、缓存画刷；动画期间不每帧移动原生子窗口，不让斜纹定时器与抽屉动画重复重绘。
+- [ ] 动效使用高精度计时与立即绘制、缓存画刷与 `IDWriteTextLayout`；动画位移按整设备像素对齐（避免逐帧重栅格化字形）；动画期间不每帧移动原生子窗口，不让斜纹定时器与抽屉动画重复重绘。
 - [ ] 缩放改动同步覆盖布局、鼠标换算、原生控件尺寸/字号、D2D `SetDpi`、Combo 行高与 EDIT 内边距，并写入 `config.zoom`。
 - [ ] 运行 `node scripts/build.mjs`、`build\probe.exe`、`build\editortest.exe` 全部通过，并检查新快照。
 - [ ] 节拍页：页签切换走 `SwitchPage()` 并隐藏解析页原生控件；BPM/调性只来自本地分析线程（token 防串台、销毁时 join）；`复制 BPM` 写入 `CF_UNICODETEXT` 并记录 `event=copy-bpm`；新增颜色仅引用 `Pal::*` 或既有禁用/暗红派生色。
