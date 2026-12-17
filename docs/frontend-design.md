@@ -133,7 +133,7 @@
 | 区块 | 位置/高度 | 关键尺寸 |
 |---|---|---|
 | 顶栏 `Topbar` | `y=0..48` | 品牌 X=16；竖分隔线 X=brandRight+12；**页签 `解析` / `节拍`** 紧随分隔线（每个宽 ≥58、高 28、间距 6，激活页签 `Surface` 底 + `BorderStrong` 1px 边框 + 底部 2px 朱红条，悬停 `Elevated`）；版本标注 `VST3 // 0.1.0` 位于页签右侧 12（与左侧缩放步进器重叠时隐藏）；`设置` 按钮高 28、宽 ≥58；登录状态块距设置 8；缩放步进器位于登录状态块左侧 10，`−`/`+` 按钮 24×24，数值框（等宽 `100%`）宽 ≥42、高 28 |
-| 搜索行 `Search` | `top=62`，高 `38` | 输入框最小宽 `110`、高 `38`；`URL` 前缀宽 `40`；`×` 清除热区 `24×24`；`粘贴` 宽 ≥62；`解析` 宽 ≥78；三块水平间距各 `6`；原生 `EDIT` 覆盖框内绝大部分（左=前缀+2、右=框右−30、上下各缩 4，高 30 DIP）；该 EDIT 以 `ES_MULTILINE | ES_AUTOHSCROLL`（无 `ES_WANTRETURN`）模拟单行并用 `EM_SETRECTNP` 垂直居中文本（左右内边距 8/6 DIP、上内边距 `(h − tmHeight)/2`），空态占位文案由 EDIT 子类 `WM_PAINT` 用同一字体与格式矩形自绘（仅未聚焦且为空时显示），不再使用原生 cue banner |
+| 搜索行 `Search` | `top=62`，高 `38` | 输入框最小宽 `110`、高 `38`；`URL` 前缀宽 `40`；`×` 清除热区 `24×24`；`粘贴` 宽 ≥62；`解析` 宽 ≥78；三块水平间距各 `6`；原生 `EDIT` 覆盖框内绝大部分（左=前缀+2、右=框右−30、上下各缩 4，高 30 DIP）；该 EDIT 以 `ES_MULTILINE | ES_AUTOHSCROLL`（无 `ES_WANTRETURN`）模拟单行并用 `EM_SETRECTNP` 垂直居中文本（左右内边距 8/6 DIP、上内边距 `(h − tmHeight)/2`），空态占位文案由 EDIT 子类 `WM_PAINT` 用同一字体与格式矩形自绘（仅未聚焦且为空时显示），不再使用原生 cue banner；**悬停整框（含原生 EDIT 区域）时边框切换为 `Pal::Accent` 1.5px 并叠加 3 层外扩 1px 橙红光晕**（偏移 1/2/3 DIP，`WithAlpha(Pal::Accent, 0.34/0.17/0.07)`） |
 | 状态条 `Status`（仅 `busy`） | 紧接搜索行下 `+12`，高 `52` | 左侧 `3px` 朱红竖条；进度轨位于 `top+35..38`（高 `3px`）；取消按钮高 `26` |
 | 横幅 `Banner`（可选） | 状态条/搜索行下 | 最小高 `36`，上限 `150`；左侧 `3px` 语义色条 + 58px 标签列；右侧关闭热区 `22×20` |
 | 主内容区 | 剩余可用高度 `avail`（最小 `120`） | 见下述待机/已解析面板 |
@@ -191,7 +191,7 @@
   - 常规边框与分隔线：`1px`；
   - 焦点/激活边框：`1.5px`；
   - 悬停/拖拽高亮：`1.5–2px`。
-- **状态表达**：用 `3px` 左侧色条（横幅、状态条）+ `1px` 边框 + 标签/色块，不使用发光光晕或彩色投影。
+- **状态表达**：用 `3px` 左侧色条（横幅、状态条）+ `1px` 边框 + 标签/色块，不使用发光光晕或彩色投影；唯一例外是 URL 输入框悬停的橙色主题 Glow（见 4.2）。
 - **角标**：卡片/空态面板/顶角使用 `7px` 长 `1px` 宽的 `DrawCornerTicks`，仅作工业测绘感点缀。
 - **按钮按压反馈**：按下时 `top/bottom +1px`（`pr.top += 1.f` 类似），不使用缩放/弹跳动画。
 - **无 ICON 框原则**：顶栏不使用图标框，空态不用圆框 `♪`，拖拽区不用 `↓` 方框，横幅不用圆形 `!`/`i` 图标。状态指示用 `5×5` 方块 LED 或小文字标签替代。
@@ -219,13 +219,13 @@
 - 缓动：三次方 ease-out（`1 - (1-k)^3`），`NowSeconds()`（QPC）按真实时间推进，丢帧不改变总时长。
 - 节拍：15 ms `SetTimer`；动画期间 `timeBeginPeriod(1)`（结束/销毁时配对 `timeEndPeriod(1)`），避免 `WM_TIMER` 被 15.6 ms 系统节拍量化。每帧 `RedrawWindow(RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE | RDW_NOCHILDREN)` 立即出帧（不等队列），末帧重绘含子窗口。
 - 斜纹定时器（`kTimerDropAnim`）在 `animating || drawerAnim >= 0.999` 时跳过相位推进与重绘，避免与抽屉动画重复 `InvalidateRect`。
-- **防卡顿核心规则**：动画期间**不移动/不显示**原生 Win32 子窗口；`UpdateChildren()` 仅在非动画且 `settingsOpen && !animating && drawerAnim >= 0.999`（`DrawerControlsReady()`）时显示真实 `EDIT`/`COMBOBOX`；动画过程由 D2D 直接绘制占位预览（Cookie 文本预览、Combo 当前文本 + `▾`）。
+- **防卡顿核心规则**：动画期间**不移动/不显示**抽屉内的原生 Win32 子窗口；`UpdateChildren()` 仅在非动画且 `settingsOpen && !animating && drawerAnim >= 0.999`（`DrawerControlsReady()`）时显示真实 `EDIT`/`COMBOBOX`；动画过程由 D2D 直接绘制占位预览（Cookie 文本预览、Combo 当前文本 + `▾`）。**URL 输入框的 `EDIT` 始终保留在解析页**（不再随抽屉打开隐藏），抽屉滑入时用 `SetWindowRgn` 窗口区域把它裁到抽屉左缘（`ClipLinkToDrawer()`，每帧按 `W - drawerWidth × drawerAnim` 更新；增大区域时只失效新增条带）；关闭抽屉清除区域，保持已输入内容不丢失。
 - 遮罩：`#000000` @ `0.68 × a` 全屏压暗；抽屉从右侧 `W - drawerWidth × a` 滑入。
 
 ### 6.3 渲染性能约束
 
 - 每帧通过 `ScopedSolidBrush` 复用 `ID2D1HwndRenderTarget` 绑定的唯一 `ID2D1SolidColorBrush`（只做 `SetColor`），禁止在绘制辅助函数内每帧创建/销毁画刷。
-- 启用 `D2D1_PRESENT_OPTIONS_IMMEDIATELY`，避免与宿主垂直同步时额外增加一帧延迟。
+- 使用 `D2D1_PRESENT_OPTIONS_NONE`（与显示器垂直同步同步呈现）：抽屉动画每 15 ms 出帧，若用 `IMMEDIATELY` 会与 60 Hz 刷新错拍而产生不规则闪烁/撕裂。
 - `ID2D1StrokeStyle* dashStyle`、所有 `IDWriteTextFormat`、封面位图均缓存复用；仅在 `D2DERR_RECREATE_TARGET` 时重建。
 - 构建必须为 Release（`/O2 /DNDEBUG /DRELEASE=1`）；性能问题应先排查上述渲染/子窗口操作，而非归因于 Debug/Release。
 
@@ -241,7 +241,7 @@
   - 输入框整区（`WLinkBox`、`WCookieBox`）：`IDC_IBEAM`。
 - **URL 输入框整框可点**：原生 `EDIT` 覆盖 URL 框内大部分面积（前缀右侧到 `×` 左侧、上下各留 4 DIP，高 30 DIP），点框内文字区即原生 EDIT 命中；`WLinkBox` 仍覆盖前缀 `URL` 和余下边距，点击后聚焦 `editLink`，用 `EM_CHARFROMPOS` / `EM_SETSEL` 根据鼠标 X/Y 将插入符定位到对应字符（点击左/右端则定位首/尾）；Cookie 输入框同理。链接框 EDIT 为 `ES_MULTILINE | ES_AUTOHSCROLL`（无 `ES_WANTRETURN`、无滚动条），长链接单行横向滚动（`EM_GETLINECOUNT == 1`），`ApplyLinkEditFormatting()` 通过 `EM_SETRECTNP` 设置左右边距与垂直居中，占位文案（`kLinkPlaceholder`）在 `WM_PAINT` 中用 `fontUi` 在格式矩形内 `DrawTextW` 绘制：与输入文字同字体、同矩形，因此提示与文字位置完全一致；占位仅在文本为空且未聚焦时显示（聚焦/输入后随 `EN_CHANGE`、`WM_SETFOCUS`/`WM_KILLFOCUS` 触发的 `InvalidateRect(editLink)` 更新）。
 - `WClear`（仅输入非空时生效）清空输入并将焦点移回 `editLink`。
-- 悬停状态仅在变化时触发重绘（`UpdateHover` / `OnMouseLeave`）。
+- 悬停状态仅在变化时触发重绘（`UpdateHover` / `OnMouseLeave`）。URL 框悬停由原生 `EDIT` 子类转发 `WM_MOUSEMOVE`/`WM_MOUSELEAVE`（用 `GetCursorPos` 换算到宿主坐标再 `UpdateHover`，整框统一 `WLinkBox`），避免指针进入输入区时悬停态丢失；`OnMouseLeave` 也按真实光标位置复核。
 
 ### 7.2 键盘与剪贴板
 
@@ -258,7 +258,7 @@
 - 链接框 `Enter` 触发 `StartResolve()`；`Esc` 关闭抽屉/隐藏横幅。
 - 链接框拦截 `WM_PASTE`：读取剪贴板文本并用 `SanitizeSingleLine` 清洗为单行（换行/制表转空格 + Trim）后再 `EM_REPLACESEL`。
 - 「粘贴」按钮（`PasteLinkAction`）：读取剪贴板 `CF_UNICODETEXT`，清洗后填入 URL 框，焦点与插入符置尾；剪贴板为空或不可读时显示提示横幅并聚焦输入框。
-- 组合框（品质/字体）：`CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED`，子类化拦截点击/Enter/Space/F4/上下键展开；自绘列表项使用 `Pal::Elevated` / `Pal::Surface`、选中项左侧 `3px` 朱红竖条、焦点态 `1px` 朱红边框。
+- 组合框（品质/字体）：`CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED`，子类化拦截点击/Enter/Space/F4/上下键展开；自绘列表项使用 `Pal::Elevated` / `Pal::Surface`、选中项左侧 `3px` 朱红竖条、焦点态 `1px` 朱红边框。展开后的 `WM_MOUSEWHEEL` 由组合框子类与下拉列表（`ComboLBox`）子类接管（`ScrollComboList`：`CB_GETCOMBOBOXINFO` 取 `hwndList`，按可见行数用 `LB_SETTOPINDEX` 每次滚动 `min(3, visible/3)` 行），并优先于抽屉滚轮处理。
 
 ### 7.3 拖拽区
 
@@ -296,7 +296,7 @@
   - `NETMUSIC_SNAPSHOT` 写出待机态 PNG（`build/native-ui-snapshot.png`）；
   - 通过 `kMsgPreviewTrack` 触发解析成功态，两次采样 `build/native-ui-active.png` 应不同，验证斜纹滚动生效；
   - 验证原生 `EDIT`/`ComboBox` 数量与抽屉开关可见性、`CF_HDROP` 数据对象（`Drag::CreateDataObject` 与单击复制后的剪贴板 `CF_HDROP`）；
-  - URL 框：原生 `EDIT` 高度 ≥ 28 px 且 `ES_MULTILINE | ES_AUTOHSCROLL`、无 `ES_WANTRETURN`；`EM_GETRECT().left ≥ 6`、`top ≥ 3`（垂直居中 + 左右边距）；长链接 `EM_GETLINECOUNT == 1`（不换行）；点击前缀/边距（宿主 `WLinkBox` 命中）后 `GetFocus() == editLink`；`WM_CHAR 0x01` 触发全选；宿主窗口挂 `Ctrl+A`/`Backspace`/`Delete`/`Enter` 加速键时用 `SendInput` 注入，断言全选与退格/删除生效、Enter 触发 `event=fetchResult`，且加速键回调命中 0 次（验证线程 `WH_KEYBOARD` 钩子先于宿主抢占）；
+  - URL 框：原生 `EDIT` 高度 ≥ 28 px 且 `ES_MULTILINE | ES_AUTOHSCROLL`、无 `ES_WANTRETURN`；`EM_GETRECT().left ≥ 6`、`top ≥ 3`（垂直居中 + 左右边距）；长链接 `EM_GETLINECOUNT == 1`（不换行）；点击前缀/边距（宿主 `WLinkBox` 命中）后 `GetFocus() == editLink`；`WM_CHAR 0x01` 触发全选；宿主窗口挂 `Ctrl+A`/`Backspace`/`Delete`/`Enter` 加速键时用 `SendInput` 注入，断言全选与退格/删除生效、Enter 触发 `event=fetchResult`，且加速键回调命中 0 次（验证线程 `WH_KEYBOARD` 钩子先于宿主抢占）；`SetCursorPos` 到 EDIT 上并发送 `WM_MOUSEMOVE` 后快照与待机快照不同（橙色 Glow 生效），移到别处+`WM_MOUSELEAVE` 后快照恢复；打开设置抽屉时链接 `EDIT` 仍可见（`GetWindowRgn` 为窄于控件宽度的矩形区域）且文本保留，关闭后区域清除；字体 ComboBox 展开后向组合框/下拉列表发送 `WM_MOUSEWHEEL` 会改变 `LB_GETTOPINDEX`；
   - 单击拖拽区中心：日志出现 `event=copy-file ok=1`，不出现 `event=drag-start`，剪贴板 `CF_HDROP` 暴露缓存路径；
   - 节拍页（`build/editortest.exe`）：`kMsgBeatTest`（`WM_APP+0x67`，`wp=1` + `lp=音频绝对路径`）设置曲目、切页并启动分析；断言 `event=page value=1`、`event=beat-page copy=<x>,<y>,<w>,<h>`、`event=analysis ok=1 bpmInt=120 tonic=0 minor=0 key=C 大调`（合成 120 BPM C 大调 WAV，见 `tools/testwav/testwav.h`）；节拍页 URL `EDIT` 隐藏（`visibleLinkEdits == 0`）；写出 `build/native-ui-beat.png`；按日志像素矩形点击复制按钮后断言 `event=copy-bpm ok=1 value=120.1` 且剪贴板 `CF_UNICODETEXT == "120.1"`（BPM 保留 1 位小数）；`kMsgPage 0` 切回解析页后 URL `EDIT` 恢复可见；
   - `kMsgZoom`（±1 步 = ±10%，不写 config）：`event=zoom value=110 layout=713x510 px=784x561`，EDIT 高度随缩放变化；`-1` 步恢复 `layout=784x561`。

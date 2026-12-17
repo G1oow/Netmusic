@@ -438,16 +438,86 @@ int main ()
 
     if (children.host)
     {
+        HWND linkEdit = children.linkEdit;
+        const std::wstring keptUrl = L"https://music.163.com/song?id=1333340512";
+        if (linkEdit)
+            SetWindowTextW (linkEdit, keptUrl.c_str ());
         SendMessageW (children.host, kMsgOpenSettings, 1, 0);
         PumpFor (500);
         children = CollectChildren (hwnd);
-        check (children.visibleCookieEdits == 1 && children.visibleLinkEdits == 0,
-               "settings drawer shows the cookie EDIT control");
+        check (children.visibleCookieEdits == 1 && children.visibleLinkEdits == 1,
+               "settings drawer shows the cookie EDIT and keeps the URL EDIT visible");
+        if (linkEdit)
+        {
+            wchar_t buf[256] {};
+            GetWindowTextW (linkEdit, buf, 256);
+            check (std::wstring (buf) == keptUrl, "opening settings keeps the typed URL text");
+            RECT rc {};
+            GetWindowRect (linkEdit, &rc);
+            RECT rgnBox {};
+            HRGN rgn = CreateRectRgn (0, 0, 0, 0);
+            const int rt = GetWindowRgn (linkEdit, rgn);
+            GetRgnBox (rgn, &rgnBox);
+            DeleteObject (rgn);
+            const int editW = static_cast<int> (rc.right - rc.left);
+            const int clipW = static_cast<int> (rgnBox.right - rgnBox.left);
+            check ((rt == SIMPLEREGION || rt == COMPLEXREGION) && clipW > 0 && clipW < editW,
+                   "URL EDIT is clipped left of the open drawer instead of hidden");
+        }
+
+        // Font combo dropdown: mouse wheel must scroll the open list (both when the wheel reaches
+        // the focused combo and when it is routed to the dropdown list window).
+        HWND comboFont = linkEdit ? GetDlgItem (children.host, 103) : nullptr;
+        check (comboFont != nullptr, "font ComboBox control found by dialog id");
+        if (comboFont)
+        {
+            const LPARAM clickPt = MAKELPARAM (6, 6);
+            SendMessageW (comboFont, WM_LBUTTONDOWN, MK_LBUTTON, clickPt);
+            SendMessageW (comboFont, WM_LBUTTONUP, 0, clickPt);
+            PumpFor (160);
+            COMBOBOXINFO info {};
+            info.cbSize = sizeof (info);
+            SendMessageW (comboFont, CB_GETCOMBOBOXINFO, 0, reinterpret_cast<LPARAM> (&info));
+            check (info.hwndList != nullptr, "font ComboBox dropdown list opened");
+            if (info.hwndList)
+            {
+                const int before =
+                    static_cast<int> (SendMessageW (info.hwndList, LB_GETTOPINDEX, 0, 0));
+                SendMessageW (comboFont, WM_MOUSEWHEEL, MAKEWPARAM (0, -WHEEL_DELTA), 0);
+                PumpFor (40);
+                const int afterCombo =
+                    static_cast<int> (SendMessageW (info.hwndList, LB_GETTOPINDEX, 0, 0));
+                check (afterCombo > before, "wheel over the font ComboBox scrolls its open list");
+                SendMessageW (info.hwndList, WM_MOUSEWHEEL, MAKEWPARAM (0, WHEEL_DELTA), 0);
+                PumpFor (40);
+                const int afterList =
+                    static_cast<int> (SendMessageW (info.hwndList, LB_GETTOPINDEX, 0, 0));
+                check (afterList < afterCombo,
+                       "wheel over the dropdown list scrolls the font list back up");
+                SendMessageW (comboFont, WM_KEYDOWN, VK_ESCAPE, 0);
+                PumpFor (120);
+            }
+        }
+
         SendMessageW (children.host, kMsgOpenSettings, 0, 0);
         PumpFor (500);
         children = CollectChildren (hwnd);
         check (children.visibleLinkEdits == 1 && children.visibleCookieEdits == 0,
                "closing settings restores the link EDIT");
+        if (linkEdit)
+        {
+            RECT rgnBox {};
+            HRGN rgn = CreateRectRgn (0, 0, 0, 0);
+            const int rt = GetWindowRgn (linkEdit, rgn);
+            DeleteObject (rgn);
+            (void) rgnBox;
+            check (rt == ERROR, "closing settings clears the URL EDIT clip region");
+            wchar_t buf[256] {};
+            GetWindowTextW (linkEdit, buf, 256);
+            check (std::wstring (buf) == keptUrl, "closing settings preserves the URL text");
+            SetWindowTextW (linkEdit, L"");
+            PumpFor (20);
+        }
     }
 
     // URL input: the native EDIT fills the box interior (large click target), and clicks on the
@@ -478,6 +548,32 @@ int main ()
         check (lineCount == 1, "long URL stays on a single line (no wrapping)");
         SetWindowTextW (children.linkEdit, L"");
         PumpFor (20);
+
+        // Hovering the clickable URL box (native EDIT area) draws the accent hover glow; moving
+        // away removes it again.
+        {
+            POINT oldCur {};
+            GetCursorPos (&oldCur);
+            const std::string idlePng = ReadFileBytes (snapshotPath);
+            RECT er {};
+            GetWindowRect (children.linkEdit, &er);
+            SetCursorPos ((er.left + er.right) / 2, (er.top + er.bottom) / 2);
+            SendMessageW (children.linkEdit, WM_MOUSEMOVE, 0, 0);
+            PumpFor (30);
+            SendMessageW (children.host, kMsgSnapshot, 0, 0);
+            const std::string hoverPng = ReadFileBytes (snapshotPath);
+            check (! idlePng.empty () && hoverPng != idlePng,
+                   "hovering the URL box (over the EDIT) renders the accent glow");
+            POINT away {400, 300};
+            ClientToScreen (children.host, &away);
+            SetCursorPos (away.x, away.y);
+            SendMessageW (children.linkEdit, WM_MOUSELEAVE, 0, 0);
+            PumpFor (30);
+            SendMessageW (children.host, kMsgSnapshot, 0, 0);
+            const std::string clearedPng = ReadFileBytes (snapshotPath);
+            check (clearedPng == idlePng, "leaving the URL box removes the hover glow");
+            SetCursorPos (oldCur.x, oldCur.y);
+        }
 
         SetFocus (children.host);
         const LPARAM padPoint = MAKELPARAM (30, 80); // URL prefix strip, outside the EDIT

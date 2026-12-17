@@ -52,6 +52,7 @@ constexpr UINT_PTR kTimerSync = 3;
 constexpr UINT_PTR kTimerDropAnim = 4;
 constexpr float kStripePeriodY = 28.f;
 const wchar_t* const kPropName = L"NetmusicNativeUi";
+const wchar_t* const kPropComboCtl = L"NetmusicNativeCombo";
 const wchar_t* const kLinkPlaceholder = L"粘贴网易云音乐分享链接或整段分享文案";
 constexpr int kIdLink = 101;
 constexpr int kIdQuality = 102;
@@ -811,7 +812,7 @@ public:
             hp.hwnd = hwnd;
             hp.pixelSize.width = pxW;
             hp.pixelSize.height = pxH;
-            hp.presentOptions = D2D1_PRESENT_OPTIONS_IMMEDIATELY;
+            hp.presentOptions = D2D1_PRESENT_OPTIONS_NONE;
             if (FAILED (d2d_->CreateHwndRenderTarget (&props, &hp, &rt_)) || ! rt_)
             {
                 rt_ = nullptr;
@@ -955,8 +956,12 @@ struct NativeUi::Impl
     WNDPROC editCookieProc = nullptr;
     WNDPROC comboQualityProc = nullptr;
     WNDPROC comboFontProc = nullptr;
+    WNDPROC comboQualityListProc = nullptr;
+    WNDPROC comboFontListProc = nullptr;
     bool comboExpandedQuality = false;
     bool comboExpandedFont = false;
+    bool linkRegionActive = false; // editLink clipped by a drawer-overlap window region
+    int linkClipWidthPx = -1;      // last clip width in px (-1 = unknown)
     HFONT fontUi = nullptr;
     HFONT fontMono = nullptr;
     HBRUSH brushInputWell = nullptr;
@@ -1712,18 +1717,80 @@ struct NativeUi::Impl
         return n > 0 ? std::wstring (buf, static_cast<size_t> (n)) : std::wstring ();
     }
 
+    // Keeps the native URL EDIT visible while the settings drawer slides in: instead of hiding the
+    // control (which made already typed links vanish from the uncovered left side), clip it with a
+    // window region so the drawer covers only its overlapping right part.
+    void ClearLinkClip ()
+    {
+        if (editLink && linkRegionActive)
+            SetWindowRgn (editLink, nullptr, FALSE);
+        linkRegionActive = false;
+        linkClipWidthPx = -1;
+    }
+
+    void ClipLinkToDrawer ()
+    {
+        if (! editLink || ! hwnd)
+            return;
+        if (page != 0)
+        {
+            ClearLinkClip ();
+            return;
+        }
+        RECT rc {};
+        GetWindowRect (editLink, &rc);
+        POINT origin {rc.left, rc.top};
+        ScreenToClient (hwnd, &origin);
+        const int editW = std::max (1, static_cast<int> (rc.right - rc.left));
+        const int editH = std::max (1, static_cast<int> (rc.bottom - rc.top));
+        const int editX = origin.x;
+        const float a = std::max (0.f, std::min (1.f, drawerAnim));
+        const int drawerLeftPx =
+            static_cast<int> (std::lround ((W - drawerWidth * a) * (scale > 0.f ? scale : 1.f)));
+        const int clipW = a > 0.001f ? std::clamp (drawerLeftPx - editX, 0, editW) : editW;
+        if (clipW >= editW)
+        {
+            const bool wasClipped = linkRegionActive;
+            if (linkRegionActive)
+            {
+                SetWindowRgn (editLink, nullptr, FALSE);
+                linkRegionActive = false;
+            }
+            if (wasClipped)
+                InvalidateRect (editLink, nullptr, FALSE);
+            linkClipWidthPx = editW;
+            return;
+        }
+        HRGN rgn = CreateRectRgn (0, 0, clipW, editH);
+        if (! rgn)
+            return;
+        if (! SetWindowRgn (editLink, rgn, FALSE))
+        {
+            DeleteObject (rgn);
+            return;
+        }
+        linkRegionActive = true;
+        if (linkClipWidthPx >= 0 && clipW > linkClipWidthPx)
+        {
+            RECT strip {linkClipWidthPx, 0, clipW, editH};
+            InvalidateRect (editLink, &strip, FALSE);
+        }
+        linkClipWidthPx = clipW;
+    }
+
     void UpdateChildren ()
     {
         if (! hwnd || ! initialized)
             return;
         EnsureLayout ();
-        const bool linkVisible = page == 0 && ! settingsOpen && ! animating && drawerAnim <= 0.001f;
+        const bool linkVisible = page == 0;
         if (editLink)
         {
             if (! linkVisible)
             {
                 if (IsWindowVisible (editLink))
                     ShowWindow (editLink, SW_HIDE);
+                ClearLinkClip ();
             }
             else
             {
@@ -1731,6 +1798,7 @@ struct NativeUi::Impl
                 ApplyLinkEditFormatting ();
                 if (! IsWindowVisible (editLink))
                     ShowWindow (editLink, SW_SHOW);
+                ClipLinkToDrawer ();
             }
         }
         const bool showDrawer = DrawerControlsReady ();
@@ -1773,12 +1841,68 @@ struct NativeUi::Impl
         if (! flag || *flag)
             return;
         *flag = true;
+        InstallComboListHook (ctl);
         RECT rc {};
         GetWindowRect (ctl, &rc);
         const int w = rc.right - rc.left;
         const int closedH = static_cast<int> (std::lround (34.f * scale));
         SetWindowPos (ctl, nullptr, 0, 0, w, closedH + static_cast<int> (std::lround (280.f * scale)),
                       SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    // The native ComboBox dropdown does not scroll its list on WM_MOUSEWHEEL (the wheel goes to the
+    // focused combo and selects in the closed field instead). Scroll the open list explicitly.
+    void ScrollComboList (HWND ctl, int delta)
+    {
+        if (! ctl || delta == 0)
+            return;
+        COMBOBOXINFO info {};
+        info.cbSize = sizeof (info);
+        if (! SendMessageW (ctl, CB_GETCOMBOBOXINFO, 0, reinterpret_cast<LPARAM> (&info)) || ! info.hwndList)
+            return;
+        const int count = static_cast<int> (SendMessageW (info.hwndList, LB_GETCOUNT, 0, 0));
+        if (count <= 0)
+            return;
+        const int top = static_cast<int> (SendMessageW (info.hwndList, LB_GETTOPINDEX, 0, 0));
+        int itemH = static_cast<int> (SendMessageW (info.hwndList, LB_GETITEMHEIGHT, 0, 0));
+        if (itemH <= 0)
+            itemH = std::max (1, static_cast<int> (std::lround (26.f * scale)));
+        RECT rc {};
+        GetClientRect (info.hwndList, &rc);
+        const int visible = std::max (1, static_cast<int> (rc.bottom - rc.top) / itemH);
+        int steps = delta / WHEEL_DELTA;
+        if (steps == 0)
+            steps = delta > 0 ? 1 : -1;
+        const int perStep = std::max (1, std::min (3, visible / 3));
+        const int maxTop = std::max (0, count - visible);
+        const int next = std::clamp (top - steps * perStep, 0, maxTop);
+        if (next == top)
+            return;
+        SendMessageW (info.hwndList, LB_SETTOPINDEX, static_cast<WPARAM> (next), 0);
+        InvalidateRect (info.hwndList, nullptr, FALSE);
+    }
+
+    void InstallComboListHook (HWND combo)
+    {
+        if (! combo)
+            return;
+        WNDPROC* slot = nullptr;
+        if (combo == comboQuality)
+            slot = &comboQualityListProc;
+        else if (combo == comboFont)
+            slot = &comboFontListProc;
+        if (! slot)
+            return;
+        COMBOBOXINFO info {};
+        info.cbSize = sizeof (info);
+        if (! SendMessageW (combo, CB_GETCOMBOBOXINFO, 0, reinterpret_cast<LPARAM> (&info)) || ! info.hwndList)
+            return;
+        if (GetPropW (info.hwndList, kPropName) == this)
+            return;
+        SetPropW (info.hwndList, kPropName, this);
+        SetPropW (info.hwndList, kPropComboCtl, combo);
+        *slot = reinterpret_cast<WNDPROC> (
+            SetWindowLongPtrW (info.hwndList, GWLP_WNDPROC, reinterpret_cast<LONG_PTR> (&Impl::ComboListProc)));
     }
 
     void CollapseCombo (HWND ctl)
@@ -1930,6 +2054,7 @@ struct NativeUi::Impl
     }
 
     static LRESULT CALLBACK SubclassProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK ComboListProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     bool Create (HWND parent, int widthPx, int heightPx);
@@ -3229,6 +3354,20 @@ void NativeUi::Impl::OnMouseMove (float x, float y)
 void NativeUi::Impl::OnMouseLeave ()
 {
     trackingMouse = false;
+    if (hwnd && IsWindowVisible (hwnd))
+    {
+        // Re-evaluate against the real cursor position: moving from the parent onto a child
+        // (e.g. the URL EDIT that covers most of the box) fires WM_MOUSELEAVE on the parent even
+        // though the pointer is still inside the same clickable region.
+        POINT pt {};
+        if (GetCursorPos (&pt))
+        {
+            ScreenToClient (hwnd, &pt);
+            const float s = scale > 0.f ? scale : 1.f;
+            UpdateHover (pt.x / s, pt.y / s);
+            return;
+        }
+    }
     if (hover != WNone)
     {
         hover = WNone;
@@ -3239,6 +3378,11 @@ void NativeUi::Impl::OnMouseLeave ()
 
 void NativeUi::Impl::OnMouseWheel (int delta)
 {
+    if (comboExpandedQuality || comboExpandedFont)
+    {
+        ScrollComboList (comboExpandedQuality ? comboQuality : comboFont, delta);
+        return;
+    }
     if (drawerAnim <= 0.5f || ! hwnd)
         return;
     EnsureLayout ();
@@ -3403,6 +3547,10 @@ void NativeUi::Impl::OnTimer (UINT_PTR id)
             FinishDrawerTimer ();
             UpdateChildren ();
         }
+        else
+        {
+            ClipLinkToDrawer ();
+        }
         if (hwnd)
         {
             // Paint the frame right away instead of waiting behind queued messages; this keeps
@@ -3557,6 +3705,47 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
     else if (isComboF)
         old = self->comboFontProc;
 
+    if ((isComboQ || isComboF) && msg == WM_MOUSEWHEEL)
+    {
+        const bool expanded = isComboQ ? self->comboExpandedQuality : self->comboExpandedFont;
+        if (expanded)
+        {
+            self->ScrollComboList (hwnd, static_cast<short> (HIWORD (wp)));
+            return 0;
+        }
+    }
+    if (isLink && (msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE))
+    {
+        // The native EDIT covers most of the clickable URL box, so the parent only sees its own
+        // mouse moves around the prefix/padding. Forward the edit's hover to the parent hit test so
+        // the whole box gets the same hover state (and glow) while the pointer is over the EDIT.
+        if (msg == WM_MOUSEMOVE)
+        {
+            TRACKMOUSEEVENT tme {};
+            tme.cbSize = sizeof (tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent (&tme);
+        }
+        if (self->hwnd)
+        {
+            POINT pt {};
+            if (GetCursorPos (&pt))
+            {
+                ScreenToClient (self->hwnd, &pt);
+                const float s = self->scale > 0.f ? self->scale : 1.f;
+                self->UpdateHover (pt.x / s, pt.y / s);
+            }
+        }
+        return old ? CallWindowProcW (old, hwnd, msg, wp, lp) : DefWindowProcW (hwnd, msg, wp, lp);
+    }
+    if (isLink && msg == WM_LBUTTONDOWN && (self->settingsOpen || self->drawerAnim > 0.02f))
+    {
+        // Clicking the still-visible URL field under the drawer scrim behaves like clicking the
+        // scrim: close the settings drawer, then let the EDIT handle the click normally.
+        self->CloseSettings ();
+    }
+
     if ((isLink || isCookie) && msg == WM_KEYDOWN)
     {
         const auto keyDown = [] (int vk) {
@@ -3670,6 +3859,25 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
             InvalidateRect (hwnd, nullptr, TRUE); // toggles the custom placeholder on focus change
         return r;
     }
+    return old ? CallWindowProcW (old, hwnd, msg, wp, lp) : DefWindowProcW (hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK NativeUi::Impl::ComboListProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    Impl* self = reinterpret_cast<Impl*> (GetPropW (hwnd, kPropName));
+    HWND combo = reinterpret_cast<HWND> (GetPropW (hwnd, kPropComboCtl));
+    if (! self || ! combo)
+        return DefWindowProcW (hwnd, msg, wp, lp);
+    if (msg == WM_MOUSEWHEEL)
+    {
+        self->ScrollComboList (combo, static_cast<short> (HIWORD (wp)));
+        return 0;
+    }
+    WNDPROC old = nullptr;
+    if (combo == self->comboQuality)
+        old = self->comboQualityListProc;
+    else if (combo == self->comboFont)
+        old = self->comboFontListProc;
     return old ? CallWindowProcW (old, hwnd, msg, wp, lp) : DefWindowProcW (hwnd, msg, wp, lp);
 }
 
@@ -3956,16 +4164,30 @@ void NativeUi::Impl::RenderSearch (ID2D1RenderTarget* rt)
 {
     const bool linkFocused = editLink && GetFocus () == editLink;
     const bool linkHovered = hover == WLinkBox;
+    if (linkHovered)
+    {
+        // Hover glow: layered accent strokes radiating outside the box frame (D2D has no blur filter
+        // here, so three 1px rings at 1/2/3px offsets approximate a soft orange halo).
+        const float offsets[3] = {1.f, 2.f, 3.f};
+        const float alphas[3] = {0.34f, 0.17f, 0.07f};
+        for (int i = 0; i < 3; ++i)
+        {
+            const float e = offsets[i];
+            const D2D1_RECT_F glow {rLinkBox.left - e, rLinkBox.top - e, rLinkBox.right + e,
+                                    rLinkBox.bottom + e};
+            StrokeRound (rt, glow, 2.f + e, WithAlpha (Pal::Accent, alphas[i]), 1.f);
+        }
+    }
     FillRound (rt, rLinkBox, 2.f, Pal::InputWell);
     const float prefixW = 40.f;
     const D2D1_RECT_F prefixRect {rLinkBox.left + 1.f, rLinkBox.top + 1.f, rLinkBox.left + prefixW, rLinkBox.bottom - 1.f};
     FillRect (rt, prefixRect, Hex (0x121215));
     FillRect (rt, D2D1_RECT_F {rLinkBox.left + prefixW, rLinkBox.top + 1.f, rLinkBox.left + prefixW + 1.f, rLinkBox.bottom - 1.f},
-              linkFocused ? WithAlpha (Pal::Accent, 0.55f) : Pal::Border);
+              linkFocused || linkHovered ? WithAlpha (Pal::Accent, 0.55f) : Pal::Border);
     DrawUiText (rt, L"URL", prefixRect, gfx.Format (9.5f, 700, 4 | 8 | 32),
                 linkFocused ? Pal::Accent : (linkHovered ? Pal::TextSecondary : Pal::TextTertiary));
-    const D2D1_COLOR_F boxBorder = linkFocused ? Pal::Accent : (linkHovered ? Pal::BorderStrong : Pal::Border);
-    StrokeRound (rt, rLinkBox, 2.f, boxBorder, linkFocused ? 1.5f : 1.f);
+    const D2D1_COLOR_F boxBorder = (linkFocused || linkHovered) ? Pal::Accent : Pal::Border;
+    StrokeRound (rt, rLinkBox, 2.f, boxBorder, (linkFocused || linkHovered) ? 1.5f : 1.f);
     if (LinkHasText ())
     {
         const bool hovered = hover == WClear;
