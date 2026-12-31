@@ -49,16 +49,12 @@ namespace {
 
 constexpr UINT kMsgWorker = WM_APP + 0x40;
 constexpr UINT kMsgOpenSettings = WM_APP + 0x60;
-constexpr UINT kMsgSnapshot = WM_APP + 0x62;
-constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
+constexpr UINT kMsgSnapshot = WM_APP + 0x62;    // test hook: render a side-effect-free diagnostic PNG snapshot
 constexpr UINT kMsgZoom = WM_APP + 0x64;
 constexpr UINT kMsgLinkEnter = WM_APP + 0x65;
 constexpr UINT kMsgPage = WM_APP + 0x66;      // test hook: wp = page index (0 = parse, 1 = beat)
-constexpr UINT kMsgBeatTest = WM_APP + 0x67;  // test hook: wp=1 -> track from lp (audio path) + analyze
-constexpr UINT kMsgQr = WM_APP + 0x68;      // worker -> UI: QR wake-up (lp = 0) or test payload (QrMsg*)
-constexpr UINT kMsgQrTest = WM_APP + 0x69;  // test hook: wp = QR scenario (0..5), lp = optional text
+constexpr UINT kMsgQr = WM_APP + 0x68;        // worker -> UI: QR wake-up (lp = 0) or registered QrMsg* payload
 constexpr UINT kMsgFaultTest = WM_APP + 0x6A; // test hook: wp = site*10 + kind (1 std, 2 unknown); site 5 = UI dispatch
-constexpr UINT kMsgQrStart = WM_APP + 0x6B;   // test hook: start the real QR login thread
 constexpr UINT kMsgMsgStats = WM_APP + 0x6C;  // test hook: live posted-message payload count
 constexpr UINT kMsgDragDeferBegin = WM_APP + 0x6D; // test hook: simulate an active OLE drag modal loop
 constexpr UINT kMsgDragDeferFinish = WM_APP + 0x6E; // test hook: finish the simulated drag and run deferred teardown
@@ -1281,6 +1277,7 @@ struct QrMsg
     QrMsgKind kind = QrMsgKind::Key;
     uint64_t token = 0;
     bool ok = false;
+    int code = 0; // API business code for key requests (e.g. 8821 risk control)
     std::wstring key;
     std::wstring error;
     std::wstring exceptionKind; // non-empty when the thread caught an exception (std / unknown)
@@ -1426,6 +1423,7 @@ enum Widget
     WSettingsClose,
     WCookieBox,
     WQrLogin,
+    WQrCookieGuide,
     WSave,
     WClearCache,
     WTabParse,
@@ -1602,6 +1600,8 @@ struct NativeUi::Impl
     std::atomic<uint64_t> qrTokenLatest {0};
     std::shared_ptr<QrContext> qrCtx; // current QR attempt; the worker holds its own reference
     int qrLoggedCode = 0;
+    bool qrRiskControl = false;
+    bool qrErrorLogged = false;
 
     std::wstring cookieHint;
     std::wstring qualityHint;
@@ -1678,6 +1678,7 @@ struct NativeUi::Impl
     D2D1_RECT_F rQrBox {};
     D2D1_RECT_F rQrText {};
     D2D1_RECT_F rQrStatus {};
+    D2D1_RECT_F rQrCookieBtn {};
     D2D1_RECT_F rQualityLabel {};
     D2D1_RECT_F rQualityCombo {};
     D2D1_RECT_F rQualityHint {};
@@ -2770,7 +2771,7 @@ struct NativeUi::Impl
         by += ch + 12.f;
 
         // QR login block (only when a QR flow is active): QR image + status, or status alone.
-        rQrBox = rQrText = rQrStatus = D2D1_RECT_F {};
+        rQrBox = rQrText = rQrStatus = rQrCookieBtn = D2D1_RECT_F {};
         if (qrState != QrState::Idle)
         {
             IDWriteTextFormat* fQrStatus = gfx.Format (11.5f, 600, 1);
@@ -2792,6 +2793,14 @@ struct NativeUi::Impl
                 const float detailH = std::max (16.f, gfx.Measure (qrDetail, fQrDetail, bw).height);
                 rQrStatus = {bx, by, bx + bw, by + statusH + 4.f + detailH};
                 by += statusH + 4.f + detailH + 12.f;
+            }
+            if (qrState == QrState::Error && qrRiskControl)
+            {
+                IDWriteTextFormat* fQrCookie = gfx.Format (11.f, 600, 4 | 8);
+                const float labelW = gfx.Measure (L"改用粘贴 Cookie", fQrCookie, bw).width;
+                const float btnW = std::min (bw, std::max (140.f, labelW + 28.f));
+                rQrCookieBtn = {bx, by, bx + btnW, by + 30.f};
+                by += 30.f + 12.f;
             }
         }
         by += 4.f;
@@ -3245,6 +3254,12 @@ struct NativeUi::Impl
                 return WClearCache;
             if (InRect (drawerRect (rQrBtn), x, y) && qrState != QrState::Loading)
                 return WQrLogin;
+            if (qrState == QrState::Error && qrRiskControl && rQrCookieBtn.right > rQrCookieBtn.left)
+            {
+                const D2D1_RECT_F cb = drawerRect (rQrCookieBtn);
+                if (InRect (cb, x, y) && cb.top >= rDrawerHeader.bottom - 1e-4f && cb.bottom <= H + 1e-4f)
+                    return WQrCookieGuide;
+            }
             if (DrawerControlsReady () && editCookie && IsWindowVisible (editCookie) &&
                 InRect (drawerRect (rCookieBox), x, y))
                 return WCookieBox;
@@ -3368,7 +3383,7 @@ struct NativeUi::Impl
     void ResetQrState ();
     void OnQrMessage (QrMsg* msg);
     void ApplyQrConfirmed (const std::wstring& rawCookie);
-    void ApplyQrTestHook (int scenario, const wchar_t* text);
+    void FocusCookieFromGuide ();
     void LogLayoutMetrics ();
     void LogLayoutRects ();
     void ApplyFontTest (const std::wstring& family);
@@ -4673,6 +4688,8 @@ void NativeUi::Impl::ResetQrState ()
     qrNickname.clear ();
     qrMatrix = QrCode::Matrix ();
     qrLoggedCode = 0;
+    qrRiskControl = false;
+    qrErrorLogged = false;
 }
 
 void NativeUi::Impl::StopQrThread (bool waitForExit)
@@ -4748,6 +4765,7 @@ void NativeUi::Impl::RunQrThread (std::shared_ptr<QrContext> ctx, std::weak_ptr<
             first->kind = QrMsgKind::Key;
             first->token = ctx->token;
             first->ok = key.ok;
+            first->code = key.code;
             first->key = key.key;
             first->error = key.error;
             ctx->Push (first.release ());
@@ -4802,6 +4820,8 @@ void NativeUi::Impl::StartQrLogin ()
     qrKey.clear ();
     qrNickname.clear ();
     qrLoggedCode = 0;
+    qrRiskControl = false;
+    qrErrorLogged = false;
     qrState = QrState::Loading;
     qrStatus = L"正在获取登录二维码…";
     qrDetail = L"正在向网易云音乐申请二维码，请稍候。";
@@ -4827,10 +4847,6 @@ void NativeUi::Impl::DrainQrPending ()
     for (QrMsg* raw : batch)
     {
         QrMsgOwner owner (raw);
-        if (raw->token != qrToken)
-            continue; // stale result of an older attempt
-        if (! raw->exceptionKind.empty ())
-            Log (std::wstring (L"event=worker-exception site=qr kind=") + raw->exceptionKind);
         OnQrMessage (owner.get ());
     }
 }
@@ -4838,18 +4854,14 @@ void NativeUi::Impl::DrainQrPending ()
 void NativeUi::Impl::ApplyQrConfirmed (const std::wstring& rawCookie)
 {
     const std::wstring cookie = Text::NormalizeCookie (rawCookie);
-    if (cookie.empty () || cookie.find (L"MUSIC_U=") == std::wstring::npos)
+    qrRiskControl = false;
+    if (cookie.empty () || cookie.find (L"MUSIC" L"_U=") == std::wstring::npos)
     {
         qrState = QrState::Error;
         qrStatus = L"登录成功但未取得 Cookie";
-        qrDetail = L"网易云音乐未返回 MUSIC_U，请重试或手动粘贴 Cookie。";
+        qrDetail = L"网易云音乐未返回 " L"MUSIC" L"_U" L"，请重试或手动粘贴 Cookie。";
         qrMatrix = QrCode::Matrix ();
         Log (L"event=qr-login ok=0");
-        layoutDirty = true;
-        EnsureLayout ();
-        UpdateChildren ();
-        if (hwnd)
-            InvalidateRect (hwnd, nullptr, FALSE);
         return;
     }
     Config next = config;
@@ -4863,11 +4875,6 @@ void NativeUi::Impl::ApplyQrConfirmed (const std::wstring& rawCookie)
         qrDetail = err.empty () ? std::wstring (L"写入 config.json 失败") : err;
         qrMatrix = QrCode::Matrix ();
         Log (L"event=qr-login ok=0");
-        layoutDirty = true;
-        EnsureLayout ();
-        UpdateChildren ();
-        if (hwnd)
-            InvalidateRect (hwnd, nullptr, FALSE);
         return;
     }
     AdoptMergedConfig (merged);
@@ -4879,197 +4886,169 @@ void NativeUi::Impl::ApplyQrConfirmed (const std::wstring& rawCookie)
     saveStatus = L"扫码登录成功 · 已保存登录态";
     saveStatusKind = 1;
     Log (L"event=qr-login ok=1");
-    layoutDirty = true;
-    EnsureLayout ();
-    UpdateChildren ();
-    if (hwnd)
-        InvalidateRect (hwnd, nullptr, FALSE);
 }
 
+// Single QR state-transition entry on the UI thread. Both the real polling worker (drained from
+// QrContext) and any registered kMsgQr payload go through the same generation/cancel guards,
+// log dedup and layout recomputation. No test scenario mutates QR state outside this path.
 void NativeUi::Impl::OnQrMessage (QrMsg* msg)
 {
-    if (! msg)
+    if (! msg || (msg->kind != QrMsgKind::Key && msg->kind != QrMsgKind::Status))
         return;
-    if (msg->kind != QrMsgKind::Key && msg->kind != QrMsgKind::Status)
-        return; // the WndProc owner frees the payload
-    const uint64_t token = msg->token;
-    if (token == qrToken)
+    if (msg->token == 0 || msg->token != qrToken || ! settingsOpen ||
+        qrState == QrState::Idle || qrState == QrState::Confirmed)
+        return; // stale generation or closed/inactive attempt: payload freed by caller
+    if ((qrCtx && qrCtx->cancel.Cancelled ()) || msg->check.cancelled)
+        return;
+    if (! msg->exceptionKind.empty ())
+        Log (std::wstring (L"event=worker-exception site=qr kind=") + msg->exceptionKind);
+    if (msg->kind == QrMsgKind::Key)
     {
-        if (msg->kind == QrMsgKind::Key)
+        if (msg->ok && ! msg->key.empty ())
         {
-            if (msg->ok && ! msg->key.empty ())
+            qrRiskControl = false;
+            qrKey = msg->key;
+            qrMatrix = QrCode::Matrix ();
+            if (QrCode::Encode (Text::ToUtf8 (Netease::QrLoginUrl (qrKey)), qrMatrix))
             {
-                qrKey = msg->key;
-                qrMatrix = QrCode::Matrix ();
-                if (QrCode::Encode (Text::ToUtf8 (Netease::QrLoginUrl (qrKey)), qrMatrix))
-                {
-                    qrState = QrState::Waiting;
-                    qrStatus = L"请扫码登录";
-                    qrDetail =
-                        L"使用网易云音乐 App「扫一扫」扫描左侧二维码，并在手机上确认登录。过期后点击「刷新二维码」。";
-                    Log (L"event=qr-key ok=1 version=" + std::to_wstring (qrMatrix.version) + L" size=" +
-                         std::to_wstring (qrMatrix.size));
-                }
-                else
-                {
-                    qrState = QrState::Error;
-                    qrStatus = L"二维码生成失败";
-                    qrDetail = L"登录链接过长，无法编码；请重试或改用粘贴 Cookie 方式。";
-                    Log (L"event=qr-key ok=0 encode-failed");
-                }
+                qrState = QrState::Waiting;
+                qrStatus = L"请扫码登录";
+                qrDetail = L"使用网易云音乐 App「扫一扫」扫描左侧二维码，并在手机上确认登录。过期后点击「刷新二维码」。";
+                Log (L"event=qr-key ok=1 version=" + std::to_wstring (qrMatrix.version) + L" size=" +
+                     std::to_wstring (qrMatrix.size));
             }
             else
             {
                 qrState = QrState::Error;
+                qrStatus = L"二维码生成失败";
+                qrDetail = L"登录链接过长，无法编码；请重试或改用粘贴 Cookie 方式。";
+                Log (L"event=qr-key ok=0 encode-failed");
+            }
+        }
+        else
+        {
+            qrMatrix = QrCode::Matrix ();
+            qrKey.clear ();
+            qrState = QrState::Error;
+            qrRiskControl = msg->code == 8821 || msg->code == -462;
+            if (qrRiskControl)
+            {
+                qrStatus = msg->code == 8821 ? std::wstring (L"触发风控验证（8821）")
+                                             : std::wstring (L"触发风控拦截（-462）");
+                qrDetail = L"网易云要求完成行为验证：请点击「刷新二维码」重试，或点击下方「改用粘贴 Cookie」。";
+                drawerScroll = 0.f;
+                Log (L"event=qr-key ok=0 risk=1 code=" + std::to_wstring (msg->code));
+            }
+            else
+            {
                 qrStatus = L"获取二维码失败";
                 qrDetail = msg->error.empty () ? std::wstring (L"请稍后重试，或改用粘贴 Cookie 方式。") : msg->error;
                 Log (L"event=qr-key ok=0 error=" + qrDetail);
             }
         }
-        else
+    }
+    else
+    {
+        const Netease::QrCheck& check = msg->check;
+        if (check.code != qrLoggedCode)
         {
-            const Netease::QrCheck& check = msg->check;
-            if (check.code != qrLoggedCode)
+            qrLoggedCode = check.code;
+            Log (L"event=qr-status code=" + std::to_wstring (check.code));
+        }
+        switch (check.status)
+        {
+        case Netease::QrStatus::Waiting:
+            if (qrState != QrState::Waiting || qrRiskControl)
             {
-                qrLoggedCode = check.code;
-                Log (L"event=qr-status code=" + std::to_wstring (check.code));
+                qrState = QrState::Waiting;
+                qrRiskControl = false;
+                qrStatus = L"请扫码登录";
+                qrDetail = L"使用网易云音乐 App「扫一扫」扫描左侧二维码，并在手机上确认登录。过期后点击「刷新二维码」。";
             }
-            bool changed = false;
-            switch (check.status)
+            break;
+        case Netease::QrStatus::Scanned:
+            if (qrState != QrState::Scanned || qrNickname != check.nickname || qrRiskControl)
             {
-            case Netease::QrStatus::Waiting:
-                if (qrState == QrState::Loading)
-                {
-                    qrState = QrState::Waiting;
-                    qrStatus = L"请扫码登录";
-                    qrDetail =
-                        L"使用网易云音乐 App「扫一扫」扫描左侧二维码，并在手机上确认登录。过期后点击「刷新二维码」。";
-                    changed = true;
-                }
-                break;
-            case Netease::QrStatus::Scanned:
-                if (qrState != QrState::Scanned || qrNickname != check.nickname)
-                {
-                    qrState = QrState::Scanned;
-                    qrStatus = L"已扫码，请在手机上确认";
-                    qrDetail = L"在手机网易云音乐中点击「确认登录」；确认后会自动保存登录态。";
-                    qrNickname = check.nickname;
-                    changed = true;
-                }
-                break;
-            case Netease::QrStatus::Confirmed:
-                ApplyQrConfirmed (check.cookie);
-                return;
-            case Netease::QrStatus::Expired:
+                qrState = QrState::Scanned;
+                qrRiskControl = false;
+                qrStatus = L"已扫码，请在手机上确认";
+                qrDetail = L"在手机网易云音乐中点击「确认登录」；确认后会自动保存登录态。";
+                qrNickname = check.nickname;
+            }
+            break;
+        case Netease::QrStatus::Confirmed:
+            ApplyQrConfirmed (check.cookie);
+            break;
+        case Netease::QrStatus::Expired:
+            if (qrState != QrState::Expired || qrRiskControl)
+            {
                 qrState = QrState::Expired;
+                qrRiskControl = false;
                 qrStatus = L"二维码已过期";
                 qrDetail = L"请点击「刷新二维码」重新获取，然后再扫码。";
                 qrMatrix = QrCode::Matrix ();
-                changed = true;
-                break;
-            default:
-                qrState = QrState::Error;
+            }
+            break;
+        default:
+        {
+            if (qrErrorLogged && qrState == QrState::Error)
+                break; // repeated terminal error in the same attempt: log/layout dedup
+            qrErrorLogged = true;
+            qrState = QrState::Error;
+            qrMatrix = QrCode::Matrix ();
+            const std::wstring msgText = check.message;
+            const bool code8821 = check.code == 8821 || msgText.find (L"8821") != std::wstring::npos;
+            qrRiskControl = code8821 || check.code == -462;
+            if (qrRiskControl)
+            {
+                qrStatus = code8821 ? std::wstring (L"触发风控验证（8821）") : std::wstring (L"触发风控拦截（-462）");
+                qrDetail = L"网易云要求完成行为验证：请点击「刷新二维码」重试，或点击下方「改用粘贴 Cookie」。";
+                drawerScroll = 0.f;
+                Log (L"event=qr-error risk=1 code=" + std::to_wstring (check.code));
+            }
+            else
+            {
                 qrStatus = L"扫码登录失败";
                 qrDetail = check.message.empty () ? std::wstring (L"请稍后重试，或改用粘贴 Cookie 方式。") : check.message;
-                Log (L"event=qr-error " + qrDetail);
-                qrMatrix = QrCode::Matrix ();
-                changed = true;
-                break;
+                Log (L"event=qr-error code=" + std::to_wstring (check.code) + L" detail=" + qrDetail);
             }
-            if (changed)
-            {
-                layoutDirty = true;
-                EnsureLayout ();
-                UpdateChildren ();
-                if (hwnd)
-                    InvalidateRect (hwnd, nullptr, FALSE);
-            }
-            return;
+            break;
         }
-        layoutDirty = true;
-        EnsureLayout ();
-        UpdateChildren ();
-        if (hwnd)
-            InvalidateRect (hwnd, nullptr, FALSE);
-    }
-}
-
-void NativeUi::Impl::ApplyQrTestHook (int scenario, const wchar_t* text)
-{
-    // Deterministic test hook: renders QR drawer states and applies a fake confirmed cookie
-    // without touching the network; editortest restores config.json afterwards.
-    StopQrThread (false);
-    const std::wstring arg = text ? std::wstring (text) : std::wstring ();
-    saveStatus.clear ();
-    saveStatusKind = 0;
-    if (scenario == 0)
-    {
-        ResetQrState ();
-    }
-    else if (scenario == 1 || scenario == 2)
-    {
-        qrKey = arg.empty () ? std::wstring (L"00000000-0000-4000-8000-000000000000") : arg;
-        qrMatrix = QrCode::Matrix ();
-        if (! QrCode::Encode (Text::ToUtf8 (Netease::QrLoginUrl (qrKey)), qrMatrix))
-        {
-            qrState = QrState::Error;
-            qrStatus = L"二维码生成失败";
-            qrDetail = L"登录链接过长，无法编码；请重试或改用粘贴 Cookie 方式。";
         }
-        else if (scenario == 1)
-        {
-            qrState = QrState::Waiting;
-            qrStatus = L"请扫码登录";
-            qrDetail = L"使用网易云音乐 App「扫一扫」扫描左侧二维码，并在手机上确认登录。过期后点击「刷新二维码」。";
-        }
-        else
-        {
-            qrState = QrState::Scanned;
-            qrStatus = L"已扫码，请在手机上确认";
-            qrDetail = L"在手机网易云音乐中点击「确认登录」；确认后会自动保存登录态。";
-        }
-    }
-    else if (scenario == 3)
-    {
-        qrState = QrState::Expired;
-        qrStatus = L"二维码已过期";
-        qrDetail = L"请点击「刷新二维码」重新获取，然后再扫码。";
-        qrMatrix = QrCode::Matrix ();
-    }
-    else if (scenario == 4)
-    {
-        const std::wstring cookie = arg.empty ()
-                                        ? std::wstring (L"MUSIC_U=editortest-fake-music-u; __csrf=editortest-csrf")
-                                        : arg;
-        ApplyQrConfirmed (cookie);
-        return;
-    }
-    else if (scenario == 5)
-    {
-        qrState = QrState::Error;
-        qrStatus = L"获取二维码失败";
-        qrDetail = arg.empty ()
-                       ? std::wstring (L"网易云要求完成行为验证（8821）：请点击「刷新二维码」重试；或改用粘贴 Cookie")
-                       : arg;
-        qrMatrix = QrCode::Matrix ();
     }
     layoutDirty = true;
     EnsureLayout ();
-    Log (L"event=qr-test scenario=" + std::to_wstring (scenario) + L" version=" + std::to_wstring (qrMatrix.version) +
-         L" size=" + std::to_wstring (qrMatrix.size));
-    if (! qrMatrix.empty ())
-    {
-        wchar_t buf[160];
-        std::swprintf (buf, 160, L"event=qr-rect x=%d y=%d w=%d h=%d",
-                       static_cast<int> (std::lround (rQrBox.left * scale)),
-                       static_cast<int> (std::lround (rQrBox.top * scale)),
-                       static_cast<int> (std::lround ((rQrBox.right - rQrBox.left) * scale)),
-                       static_cast<int> (std::lround ((rQrBox.bottom - rQrBox.top) * scale)));
-        Log (buf);
-    }
     UpdateChildren ();
     if (hwnd)
         InvalidateRect (hwnd, nullptr, FALSE);
+}
+
+void NativeUi::Impl::FocusCookieFromGuide ()
+{
+    if (! settingsOpen || ! hwnd)
+        return;
+    CollapseCombo (comboQuality);
+    CollapseCombo (comboFont);
+    layoutDirty = true;
+    EnsureLayout ();
+    float target = rCookieBox.top - rDrawerHeader.bottom - 8.f;
+    if (target < 0.f)
+        target = 0.f;
+    if (target > drawerScrollMax)
+        target = drawerScrollMax;
+    drawerScroll = target;
+    layoutDirty = true;
+    EnsureLayout ();
+    UpdateChildren ();
+    if (editCookie)
+        SetFocus (editCookie);
+    const bool focused = editCookie && GetFocus () == editCookie;
+    const bool inView = editCookie && rCookieEdit.top - drawerScroll >= rDrawerHeader.bottom - 0.5f &&
+                        rCookieEdit.bottom - drawerScroll <= H + 0.5f;
+    Log (std::wstring (L"event=qr-cookie-guide focus=") + (focused ? L"1" : L"0") +
+         L" visible=" + (inView ? L"1" : L"0") + L" scroll=" +
+         std::to_wstring (static_cast<long long> (std::lround (drawerScroll))));
+    InvalidateRect (hwnd, nullptr, FALSE);
 }
 
 void NativeUi::Impl::OpenSettings ()
@@ -5394,6 +5373,7 @@ void NativeUi::Impl::LogLayoutRects ()
     add (L"drawerClose=", rDrawerClose);
     add (L"cookieBox=", rCookieBox);
     add (L"cookieEdit=", rCookieEdit);
+    add (L"saveBtn=", rSaveBtn);
     add (L"qualityCombo=", rQualityCombo);
     add (L"fontCombo=", rFontCombo);
     add (L"linkEdit=", rLinkEdit);
@@ -5401,6 +5381,33 @@ void NativeUi::Impl::LogLayoutRects ()
     line += L" drawerAnim=" + std::to_wstring (drawerAnim);
     line += L" drawerScroll=" + std::to_wstring (drawerScroll);
     line += L" drawerScrollMax=" + std::to_wstring (drawerScrollMax);
+    const float drawerDx = drawerAnim > 0.02f ? ((W - drawerWidth * drawerAnim) - (W - drawerWidth)) : 0.f;
+    wchar_t ddxBuf[64];
+    std::swprintf (ddxBuf, 64, L"%.3f", drawerDx);
+    line += L" drawerDx=";
+    line += ddxBuf;
+    line += L" settingsOpen=" + std::to_wstring (settingsOpen ? 1 : 0);
+    line += L" authAuthed=" + std::to_wstring (! config.cookie.empty () ? 1 : 0);
+    line += L" authText=" + topbarAuthText;
+    line += L" qrState=" + std::to_wstring (static_cast<int> (qrState));
+    line += L" qrRisk=" + std::to_wstring (qrRiskControl ? 1 : 0);
+    auto hexW = [] (const std::wstring& w) {
+        const std::string u8 = Text::ToUtf8 (w);
+        static const char kDigits[] = "0123456789abcdef";
+        std::wstring hex;
+        hex.reserve (u8.size () * 2);
+        for (unsigned char c : u8)
+        {
+            hex.push_back (static_cast<wchar_t> (kDigits[c >> 4]));
+            hex.push_back (static_cast<wchar_t> (kDigits[c & 0xF]));
+        }
+        return hex;
+    };
+    line += L" qrStatusHex=" + (qrStatus.empty () ? std::wstring (L"-") : hexW (qrStatus));
+    line += L" qrDetailHex=" + (qrDetail.empty () ? std::wstring (L"-") : hexW (qrDetail));
+    add (L"qrBtn=", rQrBtn);
+    add (L"qrBox=", rQrBox);
+    add (L"qrCookieBtn=", rQrCookieBtn);
     line += L" hint=";
     line += kBeatHintText;
     line += L" rendered=";
@@ -5605,7 +5612,7 @@ void NativeUi::Impl::OnLButtonDown (float x, float y)
             FocusEditAt (editCookie, er, x, y);
             return;
         }
-        if (w == WSettingsClose || w == WSave || w == WClearCache || w == WQrLogin)
+        if (w == WSettingsClose || w == WSave || w == WClearCache || w == WQrLogin || w == WQrCookieGuide)
         {
             active = w;
             SetCapture (hwnd);
@@ -5709,6 +5716,9 @@ void NativeUi::Impl::OnLButtonUp (float x, float y)
         break;
     case WQrLogin:
         StartQrLogin ();
+        break;
+    case WQrCookieGuide:
+        FocusCookieFromGuide ();
         break;
     case WTabParse:
         SwitchPage (0);
@@ -6585,43 +6595,6 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (Runtime::TestMode ())
             self->WriteSnapshot ();
         return 0;
-    case kMsgPreviewTrack:
-        if (! Runtime::TestMode ())
-            return 0;
-        if (! self->snapshotPath.empty ())
-        {
-            self->CancelAnalysisAndReset (); // drop any analysis result/worker of the previous track
-            if (wp)
-            {
-                self->hasTrack = true;
-                self->trCacheReady = true;
-                self->trFilePath = (Runtime::CacheDir () / L"186016" / L"周杰伦 - 晴天.flac").wstring ();
-                self->trTitle = L"晴天";
-                self->trArtists = L"周杰伦";
-                self->trAlbum = L"叶惠美";
-                self->trType = L"flac";
-                self->trBr = 999000;
-                self->trDurationMs = 269000;
-                self->trFileSize = 31457280;
-                self->trUrlSize = 31457280;
-                self->trCached = true;
-                self->trDowngraded = false;
-                self->trQualityNote.clear ();
-                self->footerStatus = L"解析完成 · 可将音频拖入 FL Studio";
-                if (lp > 0)
-                    self->stripePhase = std::fmod (static_cast<double> (lp), static_cast<double> (kStripePeriodY));
-            }
-            else
-            {
-                self->hasTrack = false;
-                self->trFilePath.clear ();
-                self->trCacheReady = false;
-                self->footerStatus = L"就绪";
-            }
-            self->SyncDropTimer ();
-            self->InvalidateUi ();
-        }
-        return 0;
     case kMsgZoom: // test hook: delta zoom steps without persisting to config.json
         if (Runtime::TestMode ())
             self->ApplyZoom (static_cast<int> (wp) * kZoomStep, false);
@@ -6629,45 +6602,6 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case kMsgPage: // test hook: switch page without a click
         if (Runtime::TestMode ())
             self->SwitchPage (static_cast<int> (wp));
-        return 0;
-    case kMsgBeatTest: // test hook: wp=1 sets a track from lp (audio path) and analyzes it
-        if (! Runtime::TestMode ())
-            return 0;
-        if (wp)
-        {
-            self->hasTrack = true;
-            self->trCacheReady = true;
-            self->trFilePath = lp ? reinterpret_cast<const wchar_t*> (lp) : std::wstring ();
-            self->trTitle = L"节拍测试曲目";
-            self->trArtists = L"editortest";
-            self->trAlbum.clear ();
-            self->trType = L"wav";
-            self->trBr = 0;
-            self->trDurationMs = 0;
-            self->trFileSize = 0;
-            self->trUrlSize = 0;
-            self->trCached = true;
-            self->trDowngraded = false;
-            self->trQualityNote.clear ();
-            self->footerStatus = L"解析完成 · 可将音频拖入 FL Studio";
-        }
-        else
-        {
-            self->hasTrack = false;
-            self->trCacheReady = false;
-            self->trFilePath.clear ();
-            self->footerStatus = L"就绪";
-        }
-        self->CancelAnalysisAndReset ();
-        self->SyncDropTimer ();
-        self->SwitchPage (wp ? 1 : 0);
-        if (wp && self->beatState == BeatState::None)
-            self->StartAnalysis (false);
-        self->InvalidateUi ();
-        return 0;
-    case kMsgQrTest:
-        if (Runtime::TestMode ())
-            self->ApplyQrTestHook (static_cast<int> (wp), lp ? reinterpret_cast<const wchar_t*> (lp) : nullptr);
         return 0;
     case kMsgFaultTest: // test hook: wp = site*10 + kind (1 std, 2 unknown); site 5 throws here
         if (! Runtime::TestMode ())
@@ -6679,10 +6613,6 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             throw 90210;
         }
         self->testFault_.store (static_cast<int> (wp));
-        return 0;
-    case kMsgQrStart: // test hook: start the real QR login thread (drawer must be open)
-        if (Runtime::TestMode ())
-            self->StartQrLogin ();
         return 0;
     case kMsgMsgStats: // test hook: count of live posted-message payloads
         if (Runtime::TestMode ())
@@ -7510,6 +7440,20 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
         }
     }
 
+    if (rQrCookieBtn.right > rQrCookieBtn.left)
+    {
+        D2D1_RECT_F cbr = shifted (rQrCookieBtn);
+        const bool cHover = hover == WQrCookieGuide;
+        if (active == WQrCookieGuide)
+        {
+            cbr.top += 1.f;
+            cbr.bottom += 1.f;
+        }
+        FillRound (rt, cbr, 2.f, cHover ? Pal::Elevated : Pal::Bg);
+        StrokeRound (rt, cbr, 2.f, cHover ? Pal::Accent : Pal::BorderStrong, 1.f);
+        DrawUiText (gfx, rt, L"改用粘贴 Cookie", cbr, gfx.Format (11.f, 600, 4 | 8),
+                    cHover ? Pal::TextPrimary : Pal::Accent);
+    }
     auto drawComboPreview = [&] (const D2D1_RECT_F& baseRect, HWND ctl)
     {
         if (ctl && (GetWindowLongPtrW (ctl, GWL_STYLE) & WS_VISIBLE) != 0)

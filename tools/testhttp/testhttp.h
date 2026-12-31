@@ -153,6 +153,29 @@ public:
         routes_.push_back (std::move (entry));
     }
 
+    // Replaces an existing route with the same prefix (or appends a new one) and resets its
+    // sequence cursor. Lets one loopback server serve different scripted bodies across scenarios.
+    void SetRoute (const std::string& pathPrefix, Response resp)
+    {
+        SetRouteSequence (pathPrefix, {std::move (resp)});
+    }
+
+    void SetRouteSequence (const std::string& pathPrefix, std::vector<Response> seq)
+    {
+        std::lock_guard<std::mutex> lk (routeMutex_);
+        for (auto& r : routes_)
+        {
+            if (r.prefix != pathPrefix)
+                continue;
+            r.responses = std::move (seq);
+            r.next = 0;
+            return;
+        }
+        RouteEntry entry;
+        entry.prefix = pathPrefix;
+        entry.responses = std::move (seq);
+        routes_.push_back (std::move (entry));
+    }
     std::vector<Request> Requests () const
     {
         std::lock_guard<std::mutex> lk (requestMutex_);

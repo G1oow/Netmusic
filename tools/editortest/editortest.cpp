@@ -50,15 +50,11 @@ int gFailures = 0;
 constexpr UINT kMsgWorker = WM_APP + 0x40;
 constexpr UINT kMsgOpenSettings = WM_APP + 0x60;
 constexpr UINT kMsgSnapshot = WM_APP + 0x62;
-constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
 constexpr UINT kMsgZoom = WM_APP + 0x64;
 constexpr UINT kMsgPage = WM_APP + 0x66;
-constexpr UINT kMsgBeatTest = WM_APP + 0x67;
 constexpr UINT kMsgLinkEnter = WM_APP + 0x65;
 constexpr UINT kMsgQr = WM_APP + 0x68;
-constexpr UINT kMsgQrTest = WM_APP + 0x69;
 constexpr UINT kMsgFaultTest = WM_APP + 0x6A;
-constexpr UINT kMsgQrStart = WM_APP + 0x6B;
 constexpr UINT kMsgMsgStats = WM_APP + 0x6C;
 constexpr UINT kMsgDragDeferBegin = WM_APP + 0x6D;
 constexpr UINT kMsgDragDeferFinish = WM_APP + 0x6E;
@@ -77,6 +73,12 @@ constexpr UINT kMsgMainCoverSampleTest = WM_APP + 0x7A; // test hook: main-targe
 constexpr UINT kMsgRenderFailTest = WM_APP + 0x7B;     // test hook: EndDraw failure recovery path (T12)
 constexpr UINT kMsgProjectStateInfo = WM_APP + 0x7D; // test hook: log project/UI restore state (T13)
 constexpr UINT kMsgQueueBeatResultTest = WM_APP + 0x7E; // test hook: queue valid-token Analysis msg (T13 P1)
+// Removed backdoor message IDs (WM_APP+0x63 / 0x67 / 0x69 / 0x6B): sent only in negative tests
+// proving they no longer trigger any handler in the plugin.
+constexpr UINT kRemovedMsgPreviewTrack = WM_APP + 0x63;
+constexpr UINT kRemovedMsgBeatTest = WM_APP + 0x67;
+constexpr UINT kRemovedMsgQrTest = WM_APP + 0x69;
+constexpr UINT kRemovedMsgQrStart = WM_APP + 0x6B;
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -134,6 +136,106 @@ bool WriteTextFile (const std::filesystem::path& path, const std::string& conten
         return false;
     out.write (content.data (), static_cast<std::streamsize> (content.size ()));
     return static_cast<bool> (out);
+}
+
+std::string WideHex (const std::wstring& w)
+{
+    if (w.empty ())
+        return "-";
+    const std::string u8 = WideToUtf8 (w);
+    static const char kDigits[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve (u8.size () * 2);
+    for (unsigned char c : u8)
+    {
+        hex.push_back (kDigits[c >> 4]);
+        hex.push_back (kDigits[c & 0xF]);
+    }
+    return hex;
+}
+
+bool BytesContainWide (const std::string& hay, const wchar_t* needle)
+{
+    std::string pat;
+    for (const wchar_t* p = needle; *p; ++p)
+    {
+        const unsigned short u = static_cast<unsigned short> (*p);
+        pat.push_back (static_cast<char> (u & 0xFF));
+        pat.push_back (static_cast<char> ((u >> 8) & 0xFF));
+    }
+    return ! pat.empty () && hay.find (pat) != std::string::npos;
+}
+
+struct TestProjectTrackSpec
+{
+    bool hasTrack = false;
+    int64_t songId = 0;
+    std::wstring cacheRelPath;
+    std::wstring title = L"Local Track";
+    std::wstring artists = L"Local Artist";
+    std::wstring album = L"Local Album";
+    std::wstring ext = L"wav";
+    int32_t br = 320000;
+    std::wstring qualityTag = L"wav";
+    int64_t durationMs = 180000;
+    uint64_t fileSize = 0;
+    std::wstring qualityNote;
+    bool downgraded = false;
+    bool analysisDone = false;
+    double bpm = 0.0;
+    int32_t tonic = -1;
+    bool minor = false;
+    bool bpmFromModel = false;
+    bool keyFromModel = false;
+};
+
+// Serializes the exact LE wire format of WriteProjectState so tests can drive the real VST3
+// IComponent::setState restore path instead of test-only track injection messages.
+std::vector<uint8_t> BuildProjectStateBytes (const TestProjectTrackSpec& s)
+{
+    std::vector<uint8_t> out;
+    auto u32 = [&] (uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            out.push_back (static_cast<uint8_t> ((v >> (i * 8)) & 0xFFu));
+    };
+    auto u64 = [&] (uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+            out.push_back (static_cast<uint8_t> ((v >> (i * 8)) & 0xFFu));
+    };
+    auto str = [&] (const std::wstring& w) {
+        u32 (static_cast<uint32_t> (w.size ()));
+        for (wchar_t c : w)
+        {
+            out.push_back (static_cast<uint8_t> (static_cast<unsigned short> (c) & 0xFFu));
+            out.push_back (static_cast<uint8_t> ((static_cast<unsigned short> (c) >> 8) & 0xFFu));
+        }
+    };
+    uint32_t flags = 0;
+    if (s.hasTrack) flags |= 1u << 0;
+    if (s.downgraded) flags |= 1u << 1;
+    if (s.analysisDone) flags |= 1u << 2;
+    if (s.minor) flags |= 1u << 3;
+    if (s.bpmFromModel) flags |= 1u << 4;
+    if (s.keyFromModel) flags |= 1u << 5;
+    u32 (0x4A504D4Eu);
+    u32 (1u);
+    u32 (flags);
+    u64 (static_cast<uint64_t> (s.songId));
+    u64 (static_cast<uint64_t> (s.durationMs));
+    u64 (s.fileSize);
+    u32 (static_cast<uint32_t> (s.br));
+    u32 (static_cast<uint32_t> (s.tonic));
+    uint64_t bits = 0;
+    std::memcpy (&bits, &s.bpm, sizeof (bits));
+    u64 (bits);
+    str (s.cacheRelPath);
+    str (s.title);
+    str (s.artists);
+    str (s.album);
+    str (s.ext);
+    str (s.qualityTag);
+    str (s.qualityNote);
+    return out;
 }
 
 // Real native-child HWND pixel capture (distinct from offscreen D2D layer snapshots via kMsgSnapshot):
@@ -1403,6 +1505,164 @@ int main ()
         PumpFor (20);
     }
 
+    // ---- Shared real-UI helpers (T14): layout rect lookup, real mouse clicks on rendered
+    // buttons, and real IComponent::setState track restore (no track/beat test message hooks). ----
+    auto layoutNow = [&] (HWND target = nullptr) -> std::string {
+        HWND h = target ? target : children.host;
+        const size_t before = readLog ().size ();
+        SendMessageW (h, kMsgLayoutRects, 0, 0);
+        const std::string full = readLog ();
+        const std::string tail = full.size () > before ? full.substr (before) : std::string ();
+        std::string l = LastLineFor (tail, "event=layout-rects");
+        while (! l.empty () && (l.back () == '\r' || l.back () == '\n'))
+            l.pop_back ();
+        return l;
+    };
+    auto rectField = [] (const std::string& line, const char* key, double out[4]) -> bool {
+        out[0] = out[1] = out[2] = out[3] = 0.0;
+        const std::string s = FieldOf (line, std::string (" ") + key + "=");
+        return std::sscanf (s.c_str (), "%lf,%lf,%lf,%lf", &out[0], &out[1], &out[2], &out[3]) == 4;
+    };
+    auto rectFieldOk = [&rectField] (const std::string& line, const char* key) -> bool {
+        double r[4] = {0, 0, 0, 0};
+        return rectField (line, key, r) && r[2] > r[0] + 0.5 && r[3] > r[1] + 0.5;
+    };
+    auto clickRectInLine = [&] (HWND host, const std::string& line, const char* rectKey, bool drawerItem) -> bool {
+        if (! host || line.empty ())
+            return false;
+        double r[4] = {0, 0, 0, 0};
+        if (! rectField (line, rectKey, r) || r[2] <= r[0] || r[3] <= r[1])
+            return false;
+        int pxW = 0, pxH = 0;
+        std::sscanf (FieldOf (line, "px=").c_str (), "%dx%d", &pxW, &pxH);
+        const double dipW = std::strtod (FieldOf (line, " w=").c_str (), nullptr);
+        const double scale = (dipW > 0.0 && pxW > 0) ? static_cast<double> (pxW) / dipW : 1.0;
+        const double dx = drawerItem ? std::strtod (FieldOf (line, " drawerDx=").c_str (), nullptr) : 0.0;
+        const double scroll = (drawerItem && std::strcmp (rectKey, "drawerClose") != 0)
+                                  ? std::strtod (FieldOf (line, " drawerScroll=").c_str (), nullptr)
+                                  : 0.0;
+        const int cx = static_cast<int> (std::lround (((r[0] + r[2]) * 0.5 + dx) * scale));
+        const int cy = static_cast<int> (std::lround (((r[1] + r[3]) * 0.5 - scroll) * scale));
+        const LPARAM pt = MAKELPARAM (cx, cy);
+        SendMessageW (host, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+        SendMessageW (host, WM_LBUTTONUP, 0, pt);
+        PumpFor (40);
+        return true;
+    };
+    auto drawerAnimVal = [&] (const std::string& line) {
+        return std::strtod (FieldOf (line, " drawerAnim=").c_str (), nullptr);
+    };
+    auto openDrawerReal = [&] () -> bool {
+        if (! children.host)
+            return false;
+        PumpUntil ([&] () { return drawerAnimVal (layoutNow ()) <= 1e-6; }, 3000);
+        if (FieldOf (layoutNow (), " settingsOpen=") != "1")
+            clickRectInLine (children.host, layoutNow (), "settings", false);
+        const bool openOk = PumpUntil ([&] () {
+            const std::string l = layoutNow ();
+            return FieldOf (l, " settingsOpen=") == "1" && drawerAnimVal (l) >= 0.999999;
+        }, 5000);
+        // DrawerControlsReady() also requires !animating; wait until editCookie is actually placed & shown.
+        HWND ck = GetDlgItem (children.host, 104);
+        PumpUntil ([&] () { return OwnWindowShown (ck); }, 2000);
+        PumpFor (40);
+        return openOk && OwnWindowShown (ck);
+    };
+    auto closeDrawerReal = [&] () -> bool {
+        if (! children.host)
+            return false;
+        if (FieldOf (layoutNow (), " settingsOpen=") == "1")
+        {
+            PumpUntil ([&] () { return drawerAnimVal (layoutNow ()) >= 0.999; }, 3000);
+            clickRectInLine (children.host, layoutNow (), "drawerClose", true);
+        }
+        return PumpUntil ([&] () {
+            const std::string l = layoutNow ();
+            return FieldOf (l, " settingsOpen=") == "0" && drawerAnimVal (l) <= 0.001;
+        }, 5000);
+    };
+    auto scrollDrawerToTopOn = [&] (HWND nativeHost) {
+        for (int i = 0; i < 12; ++i)
+        {
+            const std::string l = layoutNow (nativeHost);
+            if (std::strtod (FieldOf (l, " drawerScroll=").c_str (), nullptr) <= 0.5)
+                break;
+            SendMessageW (nativeHost, WM_MOUSEWHEEL, MAKEWPARAM (0, WHEEL_DELTA), 0);
+            PumpFor (25);
+        }
+        PumpFor (30);
+    };
+    auto clickQrLoginButtonReal = [&] () -> bool {
+        if (! children.host)
+            return false;
+        PumpUntil ([&] () { return drawerAnimVal (layoutNow ()) >= 0.999; }, 3000);
+        scrollDrawerToTopOn (children.host);
+        const std::string l = layoutNow ();
+        double r[4] = {0, 0, 0, 0}, hdr[4] = {0, 0, 0, 0};
+        if (! rectField (l, "qrBtn", r) || ! rectField (l, "drawerHeader", hdr) || r[1] < hdr[3] - 0.5)
+            return false;
+        return clickRectInLine (children.host, l, "qrBtn", true);
+    };
+    auto clickQrGuideButtonReal = [&] () -> bool {
+        const std::string l = layoutNow ();
+        return clickRectInLine (children.host, l, "qrCookieBtn", true);
+    };
+    auto clickQrBtnOn = [&] (HWND nativeHost) -> bool {
+        if (! nativeHost)
+            return false;
+        PumpUntil ([&] () { return drawerAnimVal (layoutNow (nativeHost)) >= 0.999; }, 3000);
+        scrollDrawerToTopOn (nativeHost);
+        const std::string l = layoutNow (nativeHost);
+        double r[4] = {0, 0, 0, 0}, hdr[4] = {0, 0, 0, 0};
+        if (! rectField (l, "qrBtn", r) || ! rectField (l, "drawerHeader", hdr) || r[1] < hdr[3] - 0.5)
+            return false;
+        return clickRectInLine (nativeHost, l, "qrBtn", true);
+    };
+    long long localTrackSeq = 920100;
+    auto applyProjectSpecOnMain = [&] (const TestProjectTrackSpec& spec, const char* restoreNeedle) -> bool {
+        if (! comp || ! children.host)
+            return false;
+        const size_t from = readLog ().size ();
+        TestMemStream ms (BuildProjectStateBytes (spec));
+        if (comp->setState (&ms) != kResultOk)
+            return false;
+        const bool ok = PumpUntil ([&] () { return readLog ().find (restoreNeedle, from) != std::string::npos; },
+                                  5000);
+        PumpFor (40);
+        return ok;
+    };
+    auto applyLocalTrackOnMain = [&] (const std::wstring& wavInCache) -> bool {
+        std::error_code ec;
+        const uint64_t sz = std::filesystem::file_size (wavInCache, ec);
+        if (ec)
+            return false;
+        TestProjectTrackSpec s;
+        s.hasTrack = true;
+        s.songId = ++localTrackSeq;
+        s.cacheRelPath = std::filesystem::relative (wavInCache, sandbox.cacheDir, ec).generic_wstring ();
+        s.fileSize = sz;
+        s.bpm = 0.0;
+        s.tonic = -1;
+        s.analysisDone = false;
+        return applyProjectSpecOnMain (s, "event=state-restore ok=1 cache=1 hasTrack=1");
+    };
+    // Mirrors the old beat-test postconditions through production paths: restored cached track,
+    // parse -> beat page transition (logs page=1 and beat-page) and automatic StartAnalysis(false).
+    auto startBeatFromLocalWav = [&] (const std::wstring& wavInCache) -> bool {
+        if (! applyLocalTrackOnMain (wavInCache))
+            return false;
+        SendMessageW (children.host, kMsgPage, 0, 0);
+        PumpFor (20);
+        SendMessageW (children.host, kMsgPage, 1, 0);
+        PumpFor (40);
+        return true;
+    };
+    auto clearMainTrack = [&] () -> bool {
+        const bool ok = applyProjectSpecOnMain (TestProjectTrackSpec (), "event=state-restore ok=1 cache=0 hasTrack=0");
+        SendMessageW (children.host, kMsgPage, 0, 0);
+        PumpFor (30);
+        return ok;
+    };
     std::error_code snapEc;
     const auto snapSize = std::filesystem::exists (snapshotPath, snapEc)
                               ? std::filesystem::file_size (snapshotPath, snapEc)
@@ -1413,10 +1673,14 @@ int main ()
     std::printf ("[editortest] snapshot: %s (%llu bytes)\n", WideToUtf8 (snapshotPath.wstring ()).c_str (),
                  static_cast<unsigned long long> (snapSize));
 
+    const std::filesystem::path previewTrackDir = sandbox.cacheDir / L"_editortest_track_preview";
+    const std::filesystem::path previewTrackWav = previewTrackDir / L"preview-120.wav";
+    std::filesystem::remove_all (previewTrackDir, ec);
+    check (TestWav::Write (previewTrackWav, 120.0, 0, false, 8.0), "preview WAV fixture written in cache");
     if (children.host && snapSize > 1000)
     {
         const std::string idlePng = ReadFileBytes (snapshotPath);
-        SendMessageW (children.host, kMsgPreviewTrack, 1, 0);
+        applyLocalTrackOnMain (previewTrackWav);
         PumpFor (40);
         SendMessageW (children.host, kMsgSnapshot, 0, 0);
         const std::string activePng1 = ReadFileBytes (snapshotPath);
@@ -1426,8 +1690,7 @@ int main ()
         const std::filesystem::path activePath = repoRoot / L"build" / L"native-ui-active.png";
         WriteTextFile (activePath, activePng2);
         WriteTextFile (snapshotPath, idlePng);
-        SendMessageW (children.host, kMsgPreviewTrack, 0, 0);
-        PumpFor (40);
+        clearMainTrack ();
         check (activePng1.size () > 1000 && activePng2.size () > 1000,
                "active drop-zone snapshots rendered to PNG");
         check (activePng1 != activePng2,
@@ -1437,21 +1700,23 @@ int main ()
     }
 
     // Drop zone single click copies the cached audio file to the clipboard (CF_HDROP) instead of
-    // starting an OLE drag; a press-and-move past SM_CXDRAG/SM_CYDRAG still enters drag mode.
+    // starting an OLE drag; track restored from a real file in the isolated cache directory.
     if (children.host)
     {
-        const std::filesystem::path previewDir = sandbox.cacheDir / L"186016";
-        const std::filesystem::path previewFile = previewDir / L"周杰伦 - 晴天.flac";
-        const bool previewExisted = std::filesystem::exists (previewFile, ec);
-        if (! previewExisted)
-            WriteTextFile (previewFile, "netmusic editortest dummy preview flac");
-        SendMessageW (children.host, kMsgPreviewTrack, 1, 0);
-        PumpFor (60);
-        const LPARAM dropPoint = MAKELPARAM (392, 393); // 784x561 layout: center of the drop zone
+        check (applyLocalTrackOnMain (previewTrackWav), "preview cached track restored via setState");
+        const size_t infoFrom = readLog ().size ();
+        SendMessageW (children.host, kMsgProjectStateInfo, 0, 0);
+        const std::string infoLine = LastLineFor (readLog ().substr (infoFrom), "event=project-state-info");
+        double dropR[4] = {0, 0, 0, 0};
+        std::sscanf (FieldOf (infoLine, " drop=").c_str (), "%lf,%lf,%lf,%lf",
+                     &dropR[0], &dropR[1], &dropR[2], &dropR[3]);
+        const LPARAM dropPoint = MAKELPARAM (static_cast<int> (std::lround ((dropR[0] + dropR[2]) * 0.5)),
+                                             static_cast<int> (std::lround ((dropR[1] + dropR[3]) * 0.5)));
+        const size_t clickFrom = readLog ().size ();
         SendMessageW (children.host, WM_LBUTTONDOWN, MK_LBUTTON, dropPoint);
         SendMessageW (children.host, WM_LBUTTONUP, 0, dropPoint);
         PumpFor (60);
-        const std::string clickLog = readLog ();
+        const std::string clickLog = readLog ().substr (clickFrom);
         const std::string copyLine = LastLineFor (clickLog, "event=copy-file");
         check (copyLine.find ("ok=1") != std::string::npos,
                "single click on drop zone copies the audio file to clipboard");
@@ -1470,17 +1735,12 @@ int main ()
             }
             CloseClipboard ();
         }
-        const std::wstring expectedPath = std::filesystem::weakly_canonical (previewFile, ec).wstring ();
+        const std::wstring expectedPath = std::filesystem::weakly_canonical (previewTrackWav, ec).wstring ();
         check (clipboardOk && _wcsicmp (clipPath.c_str (), expectedPath.c_str ()) == 0,
                "clipboard CF_HDROP exposes the cached audio absolute path");
         std::printf ("[editortest] clipboard CF_HDROP: %s\n", WideToUtf8 (clipPath).c_str ());
-        SendMessageW (children.host, kMsgPreviewTrack, 0, 0);
-        PumpFor (40);
-        if (! previewExisted)
-        {
-            std::filesystem::remove (previewFile, ec);
-            std::filesystem::remove (previewDir, ec);
-        }
+        clearMainTrack ();
+        std::filesystem::remove_all (previewTrackDir, ec);
     }
 
     // UI zoom stepper: a step rescales layout and native controls, restored without persisting.
@@ -1547,8 +1807,7 @@ int main ()
         const std::filesystem::path beatWav = beatDir / L"beat-120-c-major.wav";
         std::filesystem::remove_all (beatDir, ec);
         check (TestWav::Write (beatWav, 120.0, 0, false, 16.0), "synthetic 120 BPM C major WAV generated");
-        const std::wstring beatPath = beatWav.wstring ();
-        SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (beatPath.c_str ()));
+        startBeatFromLocalWav (beatWav);
         PumpFor (80);
         const std::string pageLog = readLog ();
         check (LastLineFor (pageLog, "event=page value=1").find ("value=1") != std::string::npos,
@@ -1615,7 +1874,7 @@ int main ()
         PumpFor (60);
         ChildInfo backChildren = CollectChildren (children.host);
         check (backChildren.visibleLinkEdits == 1, "URL EDIT visible again on the parse page");
-        SendMessageW (children.host, kMsgBeatTest, 0, 0);
+        clearMainTrack ();
         PumpFor (40);
         std::filesystem::remove_all (beatDir, ec);
     }
@@ -1677,8 +1936,7 @@ int main ()
                                         "\nbpm=nan\nbpmInt=120\ntonic=0\nminor=0\n";
             WriteTextFile (sidecar, corrupt);
             const std::string logBefore = readLog ();
-            const std::wstring path = wav.wstring ();
-            SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (path.c_str ()));
+            startBeatFromLocalWav (wav);
             const bool done = PumpUntil ([&] () {
                 return readLog ().substr (logBefore.size ()).find ("event=analysis ok=1") != std::string::npos;
             }, 10000);
@@ -1715,8 +1973,7 @@ int main ()
             const std::filesystem::path sidecar = std::filesystem::path (wav.wstring () + L".analysis.txt");
             setModelsT08 (emptyModels.wstring ());
             const std::string logBefore = readLog ();
-            const std::wstring path = wav.wstring ();
-            SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (path.c_str ()));
+            startBeatFromLocalWav (wav);
             const bool done = PumpUntil ([&] () {
                 return readLog ().substr (logBefore.size ()).find ("event=analysis ok=1") != std::string::npos;
             }, 10000);
@@ -1748,14 +2005,12 @@ int main ()
             check (TestWav::Write (longWav, 90.0, 2, false, 120.0), "T08: long 90 BPM WAV generated");
             const std::filesystem::path shortWav = t08Dir / L"t08-second-track.wav";
             check (TestWav::Write (shortWav, 120.0, 0, false, 16.0), "T08: second WAV generated");
-            const std::wstring longPath = longWav.wstring ();
-            SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (longPath.c_str ()));
+            startBeatFromLocalWav (longWav);
             // Wait until decode + log-mel front end are past and Beat This! inference is running.
             PumpFor (700);
             const size_t afterStart = readLog ().size ();
-            const std::wstring shortPath = shortWav.wstring ();
             const ULONGLONG t0 = GetTickCount64 ();
-            SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (shortPath.c_str ()));
+            startBeatFromLocalWav (shortWav);
             const ULONGLONG waitMs = GetTickCount64 () - t0;
             check (waitMs < 2000, "T08: re-analysis mid-flight returns in under 2 s");
             const bool done = PumpUntil ([&] () {
@@ -1771,10 +2026,7 @@ int main ()
                          static_cast<unsigned long long> (waitMs));
         }
 
-        SendMessageW (children.host, kMsgPage, 0, 0);
-        PumpFor (40);
-        SendMessageW (children.host, kMsgBeatTest, 0, 0);
-        PumpFor (40);
+        clearMainTrack ();
         std::filesystem::remove_all (t08Dir, ec);
     }
 
@@ -2244,7 +2496,7 @@ int main ()
         if (t10Resize (420, t10OrigClientH))
         {
             const size_t analysisStart = readLog ().size ();
-            SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (t10Path.c_str ()));
+            startBeatFromLocalWav (t10Path);
             PumpFor (60);
             const bool analyzed = PumpUntil (
                 [&] () {
@@ -2316,25 +2568,23 @@ int main ()
         {
             SendMessageW (children.host, kMsgPage, 0, 0);
             PumpFor (30);
+            const size_t analysisStart = readLog ().size ();
+            startBeatFromLocalWav (t10Path); // real cached track + real analysis first
+            const bool bannerAnalyzed = PumpUntil ([&] () {
+                const std::string l = LastLineFor (readLog ().substr (analysisStart), "event=analysis ok=1");
+                return ! l.empty () && FieldOf (l, "bpmInt=") == "120" && FieldOf (l, "tonic=") == "0";
+            }, 15000);
+            // A failing resolve on a non-VIP error keeps the active track and shows the banner.
             const size_t bannerStart = readLog ().size ();
             SendMessageW (children.host, kMsgFaultTest, 11, 0);
             SetWindowTextW (children.linkEdit, L"https://music.163.com/song?id=1333340512");
             SendMessageW (children.host, kMsgLinkEnter, 0, 0);
-            const bool bannerShown = PumpUntil (
-                [&] () {
-                    const std::string tail = readLog ().substr (bannerStart);
-                    return LastLineFor (tail, "event=fetchResult ok=0").size () > 0 &&
-                           LastLineFor (tail, "event=banner").size () > 0;
-                },
-                5000);
-            const size_t analysisStart = readLog ().size ();
-            SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (t10Path.c_str ()));
-            const bool bannerAnalyzed = PumpUntil (
-                [&] () {
-                    const std::string l = LastLineFor (readLog ().substr (analysisStart), "event=analysis ok=1");
-                    return ! l.empty () && FieldOf (l, "bpmInt=") == "120" && FieldOf (l, "tonic=") == "0";
-                },
-                15000);
+            const bool bannerShown = PumpUntil ([&] () {
+                const std::string tail = readLog ().substr (bannerStart);
+                return LastLineFor (tail, "event=fetchResult ok=0").size () > 0 &&
+                       LastLineFor (tail, "event=banner").size () > 0;
+            }, 5000);
+            PumpFor (100);
             check (bannerShown && bannerAnalyzed,
                    "T10: failure banner visible on the beat page with a completed analysis");
             if (t10Resize (560, 460))
@@ -2383,7 +2633,7 @@ int main ()
             SendMessageW (children.host, WM_KEYDOWN, VK_ESCAPE, 0);
             PumpFor (40);
             SendMessageW (children.host, kMsgPage, 0, 0);
-            SendMessageW (children.host, kMsgBeatTest, 0, 0);
+            clearMainTrack ();
             SetWindowTextW (children.linkEdit, L"");
             PumpFor (60);
             std::error_code t10Ec;
@@ -2412,7 +2662,9 @@ int main ()
         t10ZoomTo (initialZoom);
         t10Resize (t10OrigClientW, t10OrigClientH);
         PumpFor (60);
-        SendMessageW (children.host, kMsgPreviewTrack, 1, 0);
+        std::filesystem::create_directories (t10Dir, ec);
+        TestWav::Write (t10Wav, 120.0, 0, false, 8.0);
+        applyLocalTrackOnMain (t10Wav);
         PumpFor (120);
         const LRESULT tick0 = SendMessageW (children.host, kMsgDropAnimStats, 0, 0);
         PumpFor (280);
@@ -2472,7 +2724,8 @@ int main ()
             check (before > 0 && gated == 0 && tail.find ("event=layout-rects") == std::string::npos,
                    "T10: T10 hooks are ignored when NETMUSIC_EDITOR_TEST is unset (non-zero tick counter)");
         }
-        SendMessageW (children.host, kMsgPreviewTrack, 0, 0);
+        clearMainTrack ();
+        std::filesystem::remove_all (t10Dir, ec);
         PumpFor (60);
 
         // Restore the original window size, zoom and page for the following tests.
@@ -2482,172 +2735,379 @@ int main ()
         PumpFor (120);
     }
 
-    // Settings drawer QR login: deterministic states via the test hook (no network) plus the
-    // confirmed-cookie persistence path (config.json is restored afterwards).
+    // ---- T14: real QR login flow via real button clicks + loopback scripted HTTP (no hooks).
+    // Also covers wheel-forwarding, close/reopen layout reset, 8821 guide click and removal of
+    // the legacy state-injection message branches (runtime message checks + binary audit). ----
     if (children.host)
     {
-        const std::filesystem::path cfgPath = sandbox.dataDir / L"config.json";
-        std::error_code cfgEc;
-        const bool hadConfig = std::filesystem::exists (cfgPath, cfgEc);
-        const std::string cfgBefore = ReadFileBytes (cfgPath);
-        const std::string pngBeforeQr = ReadFileBytes (snapshotPath);
+        HWND cookieCtl = GetDlgItem (children.host, 104);
+        auto countOccur = [] (const std::string& hay, const std::string& needle) {
+            int n = 0;
+            size_t pos = 0;
+            while ((pos = hay.find (needle, pos)) != std::string::npos)
+            {
+                ++n;
+                pos += needle.size ();
+            }
+            return n;
+        };
+        auto qrResp = [] (const std::string& body) {
+            TestHttp::Response r;
+            r.body = body;
+            return r;
+        };
+        auto qrKeyBody = [&] (const std::wstring& key) {
+            return std::string ("{\"code\":200,\"unikey\":\"") + WideToUtf8 (key) + "\"}";
+        };
+        auto reqCountPrefix = [] (TestHttp::Server& srv, const std::string& prefix) {
+            int n = 0;
+            for (const auto& req : srv.Requests ())
+                if (req.target.rfind (prefix, 0) == 0)
+                    ++n;
+            return n;
+        };
+        auto pollBodyHasKey = [] (TestHttp::Server& srv, const std::wstring& key) {
+            const std::string needle = "key=" + WideToUtf8 (key);
+            for (const auto& req : srv.Requests ())
+                if (req.target.rfind ("/api/login/qrcode/client/login", 0) == 0 &&
+                    req.body.find (needle) != std::string::npos)
+                    return true;
+            return false;
+        };
+        auto editTextWide = [] (HWND ctl) {
+            const int n = ctl ? GetWindowTextLengthW (ctl) : 0;
+            std::wstring t (static_cast<size_t> (n) + 1, L'\0');
+            const int got = ctl ? GetWindowTextW (ctl, t.data (), n + 1) : 0;
+            t.resize (static_cast<size_t> (got));
+            return t;
+        };
+        auto hostClientScreenRect = [&] () -> RECT {
+            RECT r {};
+            GetClientRect (children.host, &r);
+            POINT tl {r.left, r.top};
+            POINT br {r.right, r.bottom};
+            ClientToScreen (children.host, &tl);
+            ClientToScreen (children.host, &br);
+            return RECT {tl.x, tl.y, br.x, br.y};
+        };
 
-        SendMessageW (children.host, kMsgOpenSettings, 1, 0);
-        PumpFor (500);
-        RECT cookieRcOpen {};
-        if (children.cookieEdit)
-            GetWindowRect (children.cookieEdit, &cookieRcOpen);
-        SendMessageW (children.host, kMsgSnapshot, 0, 0);
-        const std::string openPng = ReadFileBytes (snapshotPath);
+        TestHttp::Server qrSrv;
+        check (qrSrv.Start (), "T14: local QR HTTP server started");
+        wchar_t prevApiQr[2048] {};
+        const DWORD prevApiQrLen = GetEnvironmentVariableW (L"NETMUSIC_API_BASE", prevApiQr, 2048);
+        const bool hadPrevApiQr = prevApiQrLen > 0 && prevApiQrLen < 2048;
+        const std::wstring prevApiQrVal = hadPrevApiQr ? std::wstring (prevApiQr, prevApiQrLen) : std::wstring ();
+        const std::filesystem::path qrCfgPath = sandbox.dataDir / L"config.json";
+        const std::string qrCfgBefore = ReadFileBytes (qrCfgPath);
+        check (closeDrawerReal (), "T14: drawer closed before QR real-flow tests");
+        check (openDrawerReal (), "T14: drawer opened via real settings button click");
+        const std::wstring origCookieEditText = editTextWide (cookieCtl);
+        SetEnvironmentVariableW (L"NETMUSIC_API_BASE", qrSrv.BaseUrl ().c_str ());
 
-        const std::wstring qrKey = L"4aa71c2e-506e-45d6-8251-a93bbaf70277";
-        SendMessageW (children.host, kMsgQrTest, 1, reinterpret_cast<LPARAM> (qrKey.c_str ()));
-        PumpFor (100);
-        const std::string qrLog = readLog ();
-        check (! LastLineFor (qrLog, "event=qr-test scenario=1").empty (),
-               "QR waiting state hook logs event=qr-test scenario=1");
-        const std::string qrRectLine = LastLineFor (qrLog, "event=qr-rect");
-        const long long qrX = NumberFieldOf (qrRectLine, "x=");
-        const long long qrY = NumberFieldOf (qrRectLine, "y=");
-        const long long qrW = NumberFieldOf (qrRectLine, "w=");
-        const long long qrH = NumberFieldOf (qrRectLine, "h=");
-        check (qrX >= 0 && qrY > 48 && qrW >= 120 && qrH >= 120, "QR panel rect logged inside the drawer body");
-        std::printf ("[editortest] QR rect: %s\n", qrRectLine.c_str ());
+        // Establish an unlogged baseline through the real Save button so 803 flips topbar state.
+        SetWindowTextW (cookieCtl, L"");
+        const size_t clearSaveFrom = readLog ().size ();
+        check (clickRectInLine (children.host, layoutNow (), "saveBtn", true) &&
+                   PumpUntil ([&] () {
+                       return LastLineFor (readLog ().substr (clearSaveFrom), "event=saveSettings ok=1")
+                                  .find ("cookieSet=0") != std::string::npos;
+                   }, 4000),
+               "T14: baseline empty cookie saved via real Save button");
+        check (FieldOf (layoutNow (), " authAuthed=") == "0" &&
+                   FieldOf (layoutNow (), " authText=") == WideToUtf8 (L"未登录"),
+               "T14: topbar starts in unlogged state before 803");
 
-        SendMessageW (children.host, kMsgSnapshot, 0, 0);
-        const std::string qrPng = ReadFileBytes (snapshotPath);
-        const std::filesystem::path qrPngPath = repoRoot / L"build" / L"native-ui-qr.png";
-        WriteTextFile (qrPngPath, qrPng);
-        check (qrPng.size () > 1000, "QR waiting drawer snapshot rendered to PNG");
-        std::printf ("[editortest] qr snapshot: %s (%zu bytes)\n", WideToUtf8 (qrPngPath.wstring ()).c_str (),
-                     qrPng.size ());
+        // 1) 801 -> 802 -> 803 real attempt driven by clicking the scan button.
+        const std::wstring qrKey1 = L"4aa71c2e-506e-45d6-8251-a93bbaf70277";
+        const std::string muVal = "t14-synthetic-mu-7c9e2b41a6d34f";
+        const std::string csrfVal = "t14-synthetic-csrf-3b8d6a2e";
+        const std::wstring muName = std::wstring (L"MUSIC") + L"_U";
+        const std::wstring expectedLoginCookie = muName + L"=" + Utf8ToWide (muVal) + L"; __csrf=" + Utf8ToWide (csrfVal);
+        qrSrv.ClearRequests ();
+        qrSrv.SetRoute ("/api/login/qrcode/unikey", qrResp (qrKeyBody (qrKey1)));
+        TestHttp::Response r801 = qrResp ("{\"code\":801,\"message\":\"waiting\"}");
+        TestHttp::Response r802 = qrResp ("{\"code\":802,\"message\":\"scanned\",\"nickname\":\"t14user\"}");
+        TestHttp::Response r803 = qrResp ("{\"code\":803,\"message\":\"ok\"}");
+        r803.setCookies = {
+            "NMTID=t14-unrelated-cookie; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; Domain=.music.163.com",
+            std::string ("MUSIC") + "_U=" + muVal +
+                "; Expires=Thu, 22 Oct 2026 08:00:00 GMT; Path=/; Domain=.music.163.com; HttpOnly",
+            "__csrf=" + csrfVal + "; Path=/; Domain=.music.163.com"
+        };
+        qrSrv.SetRouteSequence ("/api/login/qrcode/client/login", {r801, r802, r803});
+        const size_t s1LogFrom = readLog ().size ();
+        check (clickQrLoginButtonReal (), "T14: real click on scan-login button dispatched");
+        const bool reachedWaiting = PumpUntil ([&] () {
+            return FieldOf (layoutNow (), " qrState=") == "2";
+        }, 5000);
+        check (reachedWaiting, "T14: 801 sequence reaches Waiting via real worker");
+        const std::string waitingLayout = layoutNow ();
+        double qrBoxR[4] = {0, 0, 0, 0};
+        double hdrR[4] = {0, 0, 0, 0};
+        rectField (waitingLayout, "qrBox", qrBoxR);
+        rectField (waitingLayout, "drawerHeader", hdrR);
+        const double s1Scroll = std::strtod (FieldOf (waitingLayout, " drawerScroll=").c_str (), nullptr);
+        const double s1H = std::strtod (FieldOf (waitingLayout, " h=").c_str (), nullptr);
+        check (qrBoxR[2] - qrBoxR[0] > 140.0 && qrBoxR[3] - qrBoxR[1] > 140.0 &&
+                   qrBoxR[1] - s1Scroll >= hdrR[3] - 0.5 && qrBoxR[3] - s1Scroll <= s1H + 0.5 &&
+                   FieldOf (waitingLayout, " qrRisk=") == "0",
+               "T14: Waiting renders 144 DIP QR matrix rect inside visible drawer body");
 
-        // Mouse wheel routed to a native child (Cookie EDIT) must still scroll the open drawer.
-        // While the Cookie EDIT is fully inside the drawer body it moves up natively; once its top
-        // would cross above the header bottom it is hidden natively (T11) and shown again on scroll back.
-        if (children.cookieEdit)
+        // Wheel over native Cookie EDIT still forwards to drawer scroll during real QR flow.
+        if (cookieCtl)
         {
-            auto cookieShiftInfo = [&] (double& topDip, double& hdrBottomDip) {
-                const size_t logBefore = readLog ().size ();
-                SendMessageW (children.host, kMsgLayoutRects, 0, 0);
-                const std::string full = readLog ();
-                const std::string tail = full.size () > logBefore ? full.substr (logBefore) : std::string ();
-                const std::string l = LastLineFor (tail, "event=layout-rects");
-                const std::string ce = FieldOf (l, "cookieEdit=");
-                double a = 0, t = 0, b = 0, r = 0;
-                std::sscanf (ce.c_str (), "%lf,%lf,%lf,%lf", &a, &t, &b, &r);
-                const double dScroll = std::strtod (FieldOf (l, "drawerScroll=").c_str (), nullptr);
-                topDip = t - dScroll;
-                const std::string hd = FieldOf (l, "drawerHeader=");
-                double hl = 0, ht = 0, hr = 0, hb = 0;
-                std::sscanf (hd.c_str (), "%lf,%lf,%lf,%lf", &hl, &ht, &hr, &hb);
-                hdrBottomDip = hb;
-            };
-            RECT before {};
-            GetWindowRect (children.cookieEdit, &before);
-            SendMessageW (children.cookieEdit, WM_MOUSEWHEEL, MAKEWPARAM (0, -48), 0);
+            RECT beforeWheel {};
+            GetWindowRect (cookieCtl, &beforeWheel);
+            const size_t wheelFrom = readLog ().size ();
+            SendMessageW (cookieCtl, WM_MOUSEWHEEL, MAKEWPARAM (0, -48), 0);
             PumpFor (60);
-            const std::string scrollLine = LastLineFor (readLog (), "event=drawer-scroll");
-            const long long scrollY = NumberFieldOf (scrollLine, "y=");
-            check (scrollY > 0, "mouse wheel over the Cookie EDIT forwards to the drawer scroll");
-            RECT after {};
-            GetWindowRect (children.cookieEdit, &after);
-            check (OwnWindowShown (children.cookieEdit) && after.top < before.top,
-                   "Cookie EDIT moves up with the drawer scroll while fully inside drawer body");
-            std::printf ("[editortest] drawer scroll: %s (cookie top %ld -> %ld)\n", scrollLine.c_str (),
-                         before.top, after.top);
+            RECT afterWheel {};
+            GetWindowRect (cookieCtl, &afterWheel);
+            check (! LastLineFor (readLog ().substr (wheelFrom), "event=drawer-scroll").empty () &&
+                       afterWheel.top < beforeWheel.top,
+                   "T14: wheel on Cookie EDIT scrolls drawer during real QR flow");
             for (int i = 0; i < 4; ++i)
-                SendMessageW (children.cookieEdit, WM_MOUSEWHEEL, MAKEWPARAM (0, -WHEEL_DELTA), 0);
-            PumpFor (60);
-            double shiftTop = 0, hdrB = 0;
-            cookieShiftInfo (shiftTop, hdrB);
-            const std::string scrollLine2 = LastLineFor (readLog (), "event=drawer-scroll");
-            check (NumberFieldOf (scrollLine2, "y=") > scrollY && shiftTop < hdrB - 0.01 &&
-                       ! OwnWindowShown (children.cookieEdit),
-                   "scrolled Cookie EDIT above header boundary is hidden natively instead of covering header");
-            for (int i = 0; i < 6; ++i)
-                SendMessageW (children.cookieEdit, WM_MOUSEWHEEL, MAKEWPARAM (0, WHEEL_DELTA), 0);
-            PumpFor (60);
-            RECT back {};
-            GetWindowRect (children.cookieEdit, &back);
-            check (OwnWindowShown (children.cookieEdit) && back.top == before.top,
-                   "wheel scroll back restores the Cookie EDIT position");
+                SendMessageW (cookieCtl, WM_MOUSEWHEEL, MAKEWPARAM (0, WHEEL_DELTA), 0);
+            PumpFor (80);
         }
 
-        SendMessageW (children.host, kMsgQrTest, 2, 0);
+        const bool reachedScanned = PumpUntil ([&] () {
+            return FieldOf (layoutNow (), " qrState=") == "3";
+        }, 10000);
+        check (reachedScanned, "T14: 802 sequence reaches Scanned via real polling");
+        check (FieldOf (layoutNow (), " qrStatusHex=") == WideHex (L"已扫码，请在手机上确认"),
+               "T14: Scanned status text is the expected Chinese text");
+        const bool reachedConfirmed = PumpUntil ([&] () {
+            return FieldOf (layoutNow (), " qrState=") == "4" &&
+                   LastLineFor (readLog (), "event=qr-login").find ("ok=1") != std::string::npos;
+        }, 10000);
+        PumpFor (120);
+        check (reachedConfirmed, "T14: 803 sequence reaches Confirmed and logs event=qr-login ok=1");
+        const std::string cfgAfter803 = ReadFileBytes (qrCfgPath);
+        check (cfgAfter803.find (muVal) != std::string::npos &&
+                   cfgAfter803.find (csrfVal) != std::string::npos &&
+                   cfgAfter803.find ("t14-unrelated-cookie") == std::string::npos,
+               "T14: 803 writes exact MUSIC_U and __csrf (not unrelated first cookie) to isolated config.json");
+        check (editTextWide (cookieCtl) == expectedLoginCookie,
+               "T14: Cookie EDIT refilled with exact normalized MUSIC_U + __csrf login cookie");
+        const std::string confLayout = layoutNow ();
+        const std::string authTextAfter = FieldOf (confLayout, " authText=");
+        check (FieldOf (confLayout, " authAuthed=") == "1" &&
+                   (authTextAfter == WideToUtf8 (L"已设置登录态") || authTextAfter == WideToUtf8 (L"已登录")),
+               "T14: topbar login pill updates to logged-in state after 803");
+        const std::string s1Log = readLog ().substr (s1LogFrom);
+        check (countOccur (s1Log, "event=qr-status code=801") == 1 &&
+                   countOccur (s1Log, "event=qr-status code=802") == 1 &&
+                   countOccur (s1Log, "event=qr-status code=803") == 1 &&
+                   countOccur (s1Log, "event=qr-login ok=1") == 1,
+               "T14: QR status and login logs are deduplicated (one per code and one login)");
+        check (s1Log.find (muVal) == std::string::npos && s1Log.find (csrfVal) == std::string::npos,
+               "T14: bridge log never contains MUSIC_U or __csrf cookie values");
+        const int pollCountAfter803 = reqCountPrefix (qrSrv, "/api/login/qrcode/client/login");
+        PumpFor (2300);
+        check (reqCountPrefix (qrSrv, "/api/login/qrcode/client/login") == pollCountAfter803,
+               "T14: polling stops after 803 Confirmed");
+
+        // 2) 801 -> 802 -> 8821 risk-control state and real click on the Cookie guide entry.
+        const std::wstring qrKey2 = L"5bb82d3f-617f-46e7-9362-b04ccb180288";
+        qrSrv.SetRoute ("/api/login/qrcode/unikey", qrResp (qrKeyBody (qrKey2)));
+        qrSrv.SetRouteSequence ("/api/login/qrcode/client/login",
+                                {r801, r802, qrResp ("{\"code\":8821,\"message\":\"verify\"}")});
+        const size_t s2LogFrom = readLog ().size ();
+        check (clickQrLoginButtonReal (), "T14: real click on refresh button for 8821 sequence");
+        const bool reachedRisk = PumpUntil ([&] () {
+            const std::string l = layoutNow ();
+            return FieldOf (l, " qrState=") == "6" && FieldOf (l, " qrRisk=") == "1";
+        }, 12000);
+        check (reachedRisk, "T14: 801->802->8821 reaches risk-control Error state via real worker");
+        const std::string riskLayout = layoutNow ();
+        double guideR[4] = {0, 0, 0, 0};
+        double riskHdr[4] = {0, 0, 0, 0};
+        rectField (riskLayout, "qrCookieBtn", guideR);
+        rectField (riskLayout, "drawerHeader", riskHdr);
+        const double riskH = std::strtod (FieldOf (riskLayout, " h=").c_str (), nullptr);
+        check (FieldOf (riskLayout, " qrStatusHex=") == WideHex (L"触发风控验证（8821）") &&
+                   guideR[2] > guideR[0] && guideR[3] > guideR[1] &&
+                   guideR[1] >= riskHdr[3] - 0.5 && guideR[3] <= riskH + 0.5 &&
+                   ! rectFieldOk (riskLayout, "qrBox"),
+               "T14: 8821 shows Chinese risk text and visible guide button in drawer body");
+        check (LastLineFor (readLog ().substr (s2LogFrom), "event=qr-error risk=1").find ("code=8821") !=
+                   std::string::npos,
+               "T14: 8821 logs deduplicated risk error event without cookie data");
+        check (readLog ().substr (s2LogFrom).find (muVal) == std::string::npos,
+               "T14: 8821 phase log still free of prior cookie value");
+
+        // Scroll slightly down first to verify guide click also scrolls the cookie area back into view.
+        SendMessageW (cookieCtl, WM_MOUSEWHEEL, MAKEWPARAM (0, -WHEEL_DELTA), 0);
         PumpFor (80);
-        SendMessageW (children.host, kMsgSnapshot, 0, 0);
-        const std::string scannedPng = ReadFileBytes (snapshotPath);
-        check (! LastLineFor (readLog (), "event=qr-test scenario=2").empty (),
-               "QR scanned state hook logs event=qr-test scenario=2");
-        check (scannedPng.size () > 1000 && scannedPng != qrPng,
-               "scanned state re-renders the QR drawer (status text changes)");
-
-        SendMessageW (children.host, kMsgQrTest, 3, 0);
-        PumpFor (80);
-        SendMessageW (children.host, kMsgSnapshot, 0, 0);
-        const std::string expiredPng = ReadFileBytes (snapshotPath);
-        check (! LastLineFor (readLog (), "event=qr-test scenario=3").empty (),
-               "QR expired state hook logs event=qr-test scenario=3");
-        check (expiredPng.size () > 1000 && expiredPng != scannedPng,
-               "expired state drops the QR image and renders status only");
-
-        SendMessageW (children.host, kMsgQrTest, 5, 0);
-        PumpFor (80);
-        SendMessageW (children.host, kMsgSnapshot, 0, 0);
-        const std::string errPng = ReadFileBytes (snapshotPath);
-        check (! LastLineFor (readLog (), "event=qr-test scenario=5").empty (),
-               "QR risk-control error state hook logs event=qr-test scenario=5");
-        check (errPng.size () > 1000 && errPng != expiredPng, "error state re-renders the QR status text");
-
-        // Close, reopen: the layout must be recomputed without the QR block (no stale gap, native
-        // children back in place) and the drawer must render exactly like the first open.
-        SendMessageW (children.host, kMsgQrTest, 0, 0);
-        PumpFor (60);
-        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
-        PumpFor (500);
-        SendMessageW (children.host, kMsgOpenSettings, 1, 0);
-        PumpFor (500);
-        RECT cookieRcReopen {};
-        if (children.cookieEdit)
-            GetWindowRect (children.cookieEdit, &cookieRcReopen);
-        check (cookieRcReopen.top == cookieRcOpen.top && cookieRcReopen.left == cookieRcOpen.left,
-               "reopened drawer restores the Cookie EDIT position (layout recomputed after QR)");
-        SendMessageW (children.host, kMsgSnapshot, 0, 0);
-        const std::string reopenPng = ReadFileBytes (snapshotPath);
-        check (reopenPng.size () > 1000 && reopenPng == openPng,
-               "reopened drawer snapshot matches the initial open (no stale QR gap)");
-
-        // Reopen for the confirmation path (fake cookie, config.json restored afterwards).
-        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
-        PumpFor (500);
-        SendMessageW (children.host, kMsgOpenSettings, 1, 0);
-        PumpFor (500);
-        SendMessageW (children.host, kMsgQrTest, 4, 0);
+        const double scrollBeforeGuide = std::strtod (FieldOf (layoutNow (), " drawerScroll=").c_str (), nullptr);
+        check (scrollBeforeGuide > 1.0, "T14: drawer scrolled down before guide click (setup)");
+        const size_t guideFrom = readLog ().size ();
+        check (clickQrGuideButtonReal (), "T14: real click on Cookie guide button dispatched");
         PumpFor (100);
-        const std::string confirmLog = LastLineFor (readLog (), "event=qr-login");
-        check (confirmLog.find ("ok=1") != std::string::npos,
-               "QR confirm saves the login state (event=qr-login ok=1)");
-        const std::string cfgAfter = ReadFileBytes (cfgPath);
-        check (cfgAfter.find ("MUSIC_U=editortest-fake-music-u") != std::string::npos &&
-                   cfgAfter.find ("__csrf=editortest-csrf") != std::string::npos,
-               "QR confirm persists MUSIC_U + __csrf into .runtime/config.json");
-        wchar_t cookieBuf[512] {};
-        if (children.cookieEdit)
-            GetWindowTextW (children.cookieEdit, cookieBuf, 512);
-        check (std::wstring (cookieBuf).find (L"MUSIC_U=editortest-fake-music-u") != std::wstring::npos,
-               "QR confirm writes the captured cookie into the cookie EDIT");
-        std::printf ("[editortest] qr login log: %s\n", confirmLog.c_str ());
+        const std::string guideLogLine = LastLineFor (readLog ().substr (guideFrom), "event=qr-cookie-guide");
+        check (guideLogLine.find ("focus=1") != std::string::npos &&
+                   guideLogLine.find ("visible=1") != std::string::npos,
+               "T14: guide handler logs focus=1 visible=1");
+        check (GetFocus () == cookieCtl, "T14: after real guide click focus is on Cookie EDIT (GetFocus)");
+        RECT cookieRectAfterGuide {};
+        GetWindowRect (cookieCtl, &cookieRectAfterGuide);
+        const RECT hostScreenAfterGuide = hostClientScreenRect ();
+        const double afterGuideScroll = std::strtod (FieldOf (layoutNow (), " drawerScroll=").c_str (), nullptr);
+        check (afterGuideScroll < scrollBeforeGuide && OwnWindowShown (cookieCtl) &&
+                   cookieRectAfterGuide.top >= hostScreenAfterGuide.top + 30 &&
+                   cookieRectAfterGuide.bottom <= hostScreenAfterGuide.bottom + 1,
+               "T14: guide click scrolls Cookie EDIT into visible drawer area natively");
 
-        if (hadConfig)
-            WriteTextFile (cfgPath, cfgBefore);
-        else
-            std::filesystem::remove (cfgPath, cfgEc);
-        SendMessageW (children.host, kMsgQrTest, 0, 0);
-        PumpFor (60);
-        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
-        PumpFor (500);
-        WriteTextFile (snapshotPath, pngBeforeQr);
+        // 3) 801 -> 800 Expired sequence, then real refresh button fetches a fresh key.
+        const std::wstring qrKey3 = L"6cc93e4a-7280-47f8-a473-c15ddc290399";
+        const std::wstring qrKey4 = L"7dd04f5b-8391-4809-b584-d26edd30140a";
+        qrSrv.ClearRequests ();
+        qrSrv.SetRoute ("/api/login/qrcode/unikey", qrResp (qrKeyBody (qrKey3)));
+        qrSrv.SetRouteSequence ("/api/login/qrcode/client/login",
+                                {r801, qrResp ("{\"code\":800,\"message\":\"expired\"}")});
+        const int keyBeforeExp = reqCountPrefix (qrSrv, "/api/login/qrcode/unikey");
+        check (clickQrLoginButtonReal (), "T14: real click on refresh for expired sequence");
+        const bool reachedExpired = PumpUntil ([&] () {
+            return FieldOf (layoutNow (), " qrState=") == "5";
+        }, 10000);
+        check (reachedExpired && reqCountPrefix (qrSrv, "/api/login/qrcode/unikey") - keyBeforeExp == 1 &&
+                   pollBodyHasKey (qrSrv, qrKey3),
+               "T14: 800 sequence reaches Expired using freshly fetched key3");
+        const std::string expLayout = layoutNow ();
+        check (FieldOf (expLayout, " qrStatusHex=") == WideHex (L"二维码已过期") &&
+                   ! rectFieldOk (expLayout, "qrBox") && ! rectFieldOk (expLayout, "qrCookieBtn"),
+               "T14: Expired drops QR matrix and guide button and shows expired text");
+
+        qrSrv.SetRoute ("/api/login/qrcode/unikey", qrResp (qrKeyBody (qrKey4)));
+        qrSrv.SetRouteSequence ("/api/login/qrcode/client/login", {r801});
+        const int keyBeforeRe = reqCountPrefix (qrSrv, "/api/login/qrcode/unikey");
+        check (clickQrLoginButtonReal (), "T14: real click on refresh button while Expired");
+        const bool reFetchedKey = PumpUntil ([&] () {
+            const std::string l = layoutNow ();
+            return FieldOf (l, " qrState=") == "2" && rectFieldOk (l, "qrBox");
+        }, 5000);
+        const bool key4Polled = PumpUntil ([&] () { return pollBodyHasKey (qrSrv, qrKey4); }, 5000);
+        check (reFetchedKey && key4Polled && reqCountPrefix (qrSrv, "/api/login/qrcode/unikey") - keyBeforeRe == 1,
+               "T14: refresh from Expired fetches new key4 and renders QR again");
+
+        // 4) Two consecutive refreshes while polls are in flight, then immediate close + reopen.
+        check (closeDrawerReal () && openDrawerReal (), "T14: drawer reset to Idle before refresh race test");
+        RECT cookieRcBaseline {};
+        GetWindowRect (cookieCtl, &cookieRcBaseline);
+        qrSrv.ClearRequests ();
+        const std::wstring kA = L"8ee15a6c-94a2-491a-c695-e37fee40251b";
+        const std::wstring kB = L"9ff26b7d-a5b3-4a2b-d7a6-48100f51362c";
+        const std::wstring kC = L"a0027c8e-b6c4-4b3c-e8b7-59211a62473d";
+        const std::wstring kD = L"b1138d9f-c7d5-4c4d-f9c8-6a322b73584e";
+        TestHttp::Response slow801a = r801;
+        slow801a.delayMs = 1600;
+        qrSrv.SetRouteSequence ("/api/login/qrcode/unikey",
+                                {qrResp (qrKeyBody (kA)), qrResp (qrKeyBody (kB)),
+                                 qrResp (qrKeyBody (kC)), qrResp (qrKeyBody (kD))});
+        qrSrv.SetRouteSequence ("/api/login/qrcode/client/login", {slow801a});
+        const size_t raceLogFrom = readLog ().size ();
+        check (clickQrLoginButtonReal (), "T14: race attempt A started by real button click");
+        check (PumpUntil ([&] () {
+                   return reqCountPrefix (qrSrv, "/api/login/qrcode/unikey") == 1 &&
+                          FieldOf (layoutNow (), " qrState=") == "2";
+               }, 5000),
+               "T14: attempt A reached Waiting");
+        check (PumpUntil ([&] () { return reqCountPrefix (qrSrv, "/api/login/qrcode/client/login") >= 1; }, 5000),
+               "T14: attempt A poll request in flight before refresh 1");
+        check (clickQrLoginButtonReal (), "T14: real refresh click 1 accepted");
+        check (PumpUntil ([&] () {
+                   return reqCountPrefix (qrSrv, "/api/login/qrcode/unikey") == 2 &&
+                          countOccur (readLog ().substr (raceLogFrom), "event=qr-key ok=1") == 2 &&
+                          FieldOf (layoutNow (), " qrState=") == "2";
+               }, 5000),
+               "T14: attempt B key applied as current generation");
+        check (PumpUntil ([&] () { return reqCountPrefix (qrSrv, "/api/login/qrcode/client/login") >= 2; }, 6000),
+               "T14: attempt B poll request in flight before refresh 2");
+        check (clickQrLoginButtonReal (), "T14: real refresh click 2 accepted");
+        check (PumpUntil ([&] () {
+                   return reqCountPrefix (qrSrv, "/api/login/qrcode/unikey") == 3 &&
+                          countOccur (readLog ().substr (raceLogFrom), "event=qr-key ok=1") == 3 &&
+                          FieldOf (layoutNow (), " qrState=") == "2";
+               }, 5000),
+               "T14: attempt C key applied as newest generation");
+        check (PumpUntil ([&] () { return reqCountPrefix (qrSrv, "/api/login/qrcode/client/login") >= 3; }, 6000),
+               "T14: attempt C poll request in flight before immediate close");
+        const size_t closeFrom = readLog ().size ();
+        check (closeDrawerReal (), "T14: drawer closed immediately during in-flight C poll");
+        check (LastLineFor (readLog ().substr (closeFrom), "event=qr-cancel").size () > 0,
+               "T14: close during polling cancels current QR generation");
+        check (openDrawerReal (), "T14: drawer reopened after rapid refresh sequence");
+        const size_t afterReopenLogPos = readLog ().size ();
+        RECT cookieRcReopen {};
+        GetWindowRect (cookieCtl, &cookieRcReopen);
+        const std::string reopenLine = layoutNow ();
+        check (FieldOf (reopenLine, " qrState=") == "0" && FieldOf (reopenLine, " qrRisk=") == "0" &&
+                   cookieRcReopen.left == cookieRcBaseline.left && cookieRcReopen.top == cookieRcBaseline.top &&
+                   OwnWindowShown (cookieCtl),
+               "T14: reopened drawer returns to Idle layout with Cookie EDIT at exact initial position");
+        PumpFor (2400); // outlast delayed 801 responses from cancelled generations A/B/C
+        const std::string postReopenTail = readLog ().substr (afterReopenLogPos);
+        check (postReopenTail.find ("event=qr-login") == std::string::npos &&
+                   postReopenTail.find ("event=qr-key") == std::string::npos &&
+                   postReopenTail.find ("event=qr-status") == std::string::npos &&
+                   FieldOf (layoutNow (), " qrState=") == "0",
+               "T14: no stale generation key/status/login result takes effect after close and reopen");
+        const int keyBeforeD = reqCountPrefix (qrSrv, "/api/login/qrcode/unikey");
+        check (clickQrLoginButtonReal () && PumpUntil ([&] () {
+                   return reqCountPrefix (qrSrv, "/api/login/qrcode/unikey") - keyBeforeD == 1 &&
+                          FieldOf (layoutNow (), " qrState=") == "2" &&
+                          rectFieldOk (layoutNow (), "qrBox");
+               }, 5000),
+               "T14: only fresh post-reopen attempt D applies its key and renders QR");
+        // 5) Removed test state-injection message IDs are complete no-ops even in TestMode.
+        check (closeDrawerReal () && openDrawerReal (), "T14: clean Idle drawer before removed-ID probes");
+        const std::string cfgBeforeRemoved = ReadFileBytes (qrCfgPath);
+        const std::string layoutBeforeRemoved = layoutNow ();
+        const std::wstring probePath = L"C:\\nonexistent-t14-probe.wav";
+        const std::wstring probeKey = qrKey1;
+        const size_t removedLogFrom = readLog ().size ();
+        const LRESULT rm1 = SendMessageW (children.host, kRemovedMsgQrTest, 4, 0);
+        const LRESULT rm2 = SendMessageW (children.host, kRemovedMsgQrTest, 1,
+                                          reinterpret_cast<LPARAM> (probeKey.c_str ()));
+        const LRESULT rm3 = SendMessageW (children.host, kRemovedMsgPreviewTrack, 1, 0);
+        const LRESULT rm4 = SendMessageW (children.host, kRemovedMsgBeatTest, 1,
+                                          reinterpret_cast<LPARAM> (probePath.c_str ()));
+        const LRESULT rm5 = SendMessageW (children.host, kRemovedMsgQrStart, 0, 0);
+        PumpFor (250);
+        const std::string removedTail = readLog ().substr (removedLogFrom);
+        const std::string afterRemovedLayout = layoutNow ();
+        check (rm1 == 0 && rm2 == 0 && rm3 == 0 && rm4 == 0 && rm5 == 0 &&
+                   ReadFileBytes (qrCfgPath) == cfgBeforeRemoved,
+               "T14: removed fake-cookie/track/beat/QR messages return 0 and leave config.json untouched in TestMode");
+        check (FieldOf (afterRemovedLayout, " qrState=") == FieldOf (layoutBeforeRemoved, " qrState=") &&
+                   removedTail.find ("event=qr-test") == std::string::npos &&
+                   removedTail.find ("event=qr-login") == std::string::npos &&
+                   removedTail.find ("event=qr-start") == std::string::npos &&
+                   removedTail.find ("event=analysis") == std::string::npos,
+               "T14: removed message IDs cause no QR/track/analysis state or log side effects");
+        // 6) Binary audit: compiled plugin has no fake-cookie sentinel or QR hook strings.
+        const std::string dllBytes = ReadFileBytes (pluginPath);
+        check (dllBytes.size () > 100000 &&
+                   dllBytes.find ("editortest-fake-music-u") == std::string::npos &&
+                   dllBytes.find ("editortest-csrf") == std::string::npos &&
+                   ! BytesContainWide (dllBytes, L"editortest-fake-music-u") &&
+                   ! BytesContainWide (dllBytes, L"editortest-csrf") &&
+                   ! BytesContainWide (dllBytes, L"event=qr-test"),
+               "T14: built plugin binary contains no fake-cookie sentinel or qr-test event strings");
+        // Restore original cookie (in-memory via real Save + on-disk exact bytes) and API env.
+        SetWindowTextW (cookieCtl, origCookieEditText.c_str ());
+        const size_t restoreSaveFrom = readLog ().size ();
+        clickRectInLine (children.host, layoutNow (), "saveBtn", true);
+        PumpUntil ([&] () {
+            return LastLineFor (readLog ().substr (restoreSaveFrom), "event=saveSettings ok=1").size () > 0;
+        }, 4000);
+        check (closeDrawerReal (), "T14: drawer closed after real QR flow tests");
+        WriteTextFile (qrCfgPath, qrCfgBefore);
+        SetEnvironmentVariableW (L"NETMUSIC_API_BASE", hadPrevApiQr ? prevApiQrVal.c_str () : nullptr);
+        qrSrv.Stop ();
+        SendMessageW (children.host, kMsgPage, 0, 0);
+        PumpFor (80);
     }
 
     // ---- T11: drawer child clipping/focus handoff, shared shortcuts + GetKeyState hook,
@@ -3556,7 +4016,12 @@ int main ()
 
         SendMessageW (children.host, kMsgPage, 0, 0);
         SendMessageW (children.host, kMsgOpenSettings, 0, 0);
-        SendMessageW (children.host, kMsgPreviewTrack, 1, 0);
+        {
+            const std::filesystem::path t12TrackDir = sandbox.cacheDir / L"_editortest_t12_track";
+            const std::filesystem::path t12TrackWav = t12TrackDir / L"t12-track.wav";
+            TestWav::Write (t12TrackWav, 120.0, 0, false, 8.0);
+            applyLocalTrackOnMain (t12TrackWav);
+        }
         PumpFor (80);
 
         // Sequence A: main window renders cover first, then offscreen snapshot must still write ok=1
@@ -3663,7 +4128,8 @@ int main ()
 
         // Join cover worker before stopping the local HTTP server; restore neutral parse-page state.
         SendMessageW (children.host, kMsgCoverTest, 0, reinterpret_cast<LPARAM> (L""));
-        SendMessageW (children.host, kMsgPreviewTrack, 0, 0);
+        clearMainTrack ();
+        std::filesystem::remove_all (sandbox.cacheDir / L"_editortest_t12_track", ec);
         coverSrv.Stop ();
         if (linkCtl)
             SetWindowTextW (linkCtl, savedLinkBuf);
@@ -3778,19 +4244,19 @@ int main ()
         const std::wstring faultPath = faultWav.wstring ();
         t0 = readLog ().size ();
         SendMessageW (children.host, kMsgFaultTest, 21, 0);
-        SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (faultPath.c_str ()));
+        startBeatFromLocalWav (faultWav);
         check (waitLog (t0, "event=worker-exception site=beat kind=std", 5000),
                "beat worker std exception is caught (host survives)");
         check (waitLog (t0, "event=analysis ok=0 error=" + zhBeat, 5000),
                "beat worker std exception shows a Chinese analysis error");
         t0 = readLog ().size ();
         SendMessageW (children.host, kMsgFaultTest, 22, 0);
-        SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (faultPath.c_str ()));
+        startBeatFromLocalWav (faultWav);
         check (waitLog (t0, "event=worker-exception site=beat kind=unknown", 5000),
                "beat worker unknown exception is caught (host survives)");
         check (waitLog (t0, "event=analysis ok=0 error=" + zhBeat, 5000),
                "beat worker unknown exception shows a Chinese analysis error");
-        SendMessageW (children.host, kMsgBeatTest, 0, 0);
+        clearMainTrack ();
         PumpFor (80);
 
         // 3) QR worker throws std::exception / unknown.
@@ -3798,19 +4264,18 @@ int main ()
         SendMessageW (children.host, kMsgOpenSettings, 1, 0);
         PumpFor (400);
         SendMessageW (children.host, kMsgFaultTest, 41, 0);
-        SendMessageW (children.host, kMsgQrStart, 0, 0);
+        clickQrBtnOn (children.host);
         check (waitLog (t0, "event=worker-exception site=qr kind=std", 5000),
                "QR worker std exception is caught (host survives)");
         check (waitLog (t0, "event=qr-key ok=0 error=" + zhQr, 5000),
                "QR worker std exception shows a Chinese QR error");
         t0 = readLog ().size ();
         SendMessageW (children.host, kMsgFaultTest, 42, 0);
-        SendMessageW (children.host, kMsgQrStart, 0, 0);
+        clickQrBtnOn (children.host);
         check (waitLog (t0, "event=worker-exception site=qr kind=unknown", 5000),
                "QR worker unknown exception is caught (host survives)");
         check (waitLog (t0, "event=qr-key ok=0 error=" + zhQr, 5000),
                "QR worker unknown exception shows a Chinese QR error");
-        SendMessageW (children.host, kMsgQrTest, 0, 0);
         SendMessageW (children.host, kMsgOpenSettings, 0, 0);
         PumpFor (450);
 
@@ -3930,17 +4395,16 @@ int main ()
             SendMessageW (children.host, kMsgOpenSettings, 1, 0);
             PumpFor (400);
             SendMessageW (children.host, kMsgFaultTest, 61, 0);
-            SendMessageW (children.host, kMsgQrStart, 0, 0);
+            clickQrBtnOn (children.host);
             check (waitLog (t0, "event=worker-exception site=qr kind=std", 5000),
                    "QR polling std exception is caught (host survives)");
             check (waitLog (t0, zhQrPoll, 5000), "QR polling std exception shows a Chinese polling error");
             t0 = readLog ().size ();
             SendMessageW (children.host, kMsgFaultTest, 62, 0);
-            SendMessageW (children.host, kMsgQrStart, 0, 0);
+            clickQrBtnOn (children.host);
             check (waitLog (t0, "event=worker-exception site=qr kind=unknown", 5000),
                    "QR polling unknown exception is caught (host survives)");
             check (waitLog (t0, zhQrPoll, 5000), "QR polling unknown exception shows a Chinese polling error");
-            SendMessageW (children.host, kMsgQrTest, 0, 0);
             SendMessageW (children.host, kMsgOpenSettings, 0, 0);
             PumpFor (450);
 
@@ -3966,7 +4430,7 @@ int main ()
                     const size_t p0 = readLog ().size ();
                     SendMessageW (pollNative, kMsgOpenSettings, 1, 0);
                     PumpFor (400);
-                    SendMessageW (pollNative, kMsgQrStart, 0, 0);
+                    clickQrBtnOn (pollNative);
                     check (waitLog (p0, "event=qr-key ok=1", 5000),
                            "polling host: QR key fetched from local test server");
                     bool loginPoll = false;
@@ -4033,7 +4497,19 @@ int main ()
             if (stressNative)
             {
                 deadHandle = stressNative;
-                SendMessageW (stressNative, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (faultPath.c_str ()));
+                {
+                    TestProjectTrackSpec sSpec;
+                    sSpec.hasTrack = true;
+                    sSpec.songId = 930000 + iteration;
+                    sSpec.cacheRelPath = std::filesystem::relative (faultWav, sandbox.cacheDir, ec).generic_wstring ();
+                    sSpec.fileSize = std::filesystem::file_size (faultWav, ec);
+                    TestMemStream stressMs (BuildProjectStateBytes (sSpec));
+                    stressComp->setState (&stressMs);
+                    PumpFor (80);
+                    SendMessageW (stressNative, kMsgPage, 0, 0);
+                    SendMessageW (stressNative, kMsgPage, 1, 0);
+                    PumpFor (30);
+                }
                 DestroyWindow (stressHost);
                 stressHost = nullptr;
                 check (stressView->removed () == kResultOk,
@@ -4378,7 +4854,7 @@ int main ()
                 SendMessageW (children.host, kMsgOpenSettings, 1, 0);
                 PumpFor (350);
                 const size_t pollBefore = requestCount (seq, "/api/login/qrcode/client/login");
-                SendMessageW (children.host, kMsgQrStart, 0, 0);
+                clickQrBtnOn (children.host);
                 check (waitLog (q0, "event=qr-key ok=1", 5000), "T03: QR key fetched from local API");
                 const bool pollReq = PumpUntil (
                     [&] () { return requestCount (seq, "/api/login/qrcode/client/login") > pollBefore; }, 4000);
@@ -4395,12 +4871,11 @@ int main ()
                 const size_t q1 = readLog ().size ();
                 SendMessageW (children.host, kMsgOpenSettings, 1, 0);
                 PumpFor (350);
-                SendMessageW (children.host, kMsgQrStart, 0, 0);
+                clickQrBtnOn (children.host);
                 check (waitLog (q1, "event=qr-key ok=1", 5000),
                        "T03: a new QR attempt fetches a key after cancellation");
                 check (waitLog (q1, "event=qr-status code=801", 6000),
                        "T03: the new QR attempt gets a poll result (old task result dropped)");
-                SendMessageW (children.host, kMsgQrTest, 0, 0);
                 SendMessageW (children.host, kMsgOpenSettings, 0, 0);
                 PumpFor (450);
 
@@ -4495,7 +4970,7 @@ int main ()
                         SendMessageW (info.host, kMsgOpenSettings, 1, 0);
                         PumpFor (350);
                         const size_t pollBefore3 = requestCount (hang, "/api/login/qrcode/client/login");
-                        SendMessageW (info.host, kMsgQrStart, 0, 0);
+                        clickQrBtnOn (info.host);
                         check (waitLog (h0, "event=qr-key ok=1", 5000), "T03 QR hang host: QR key fetched");
                         const bool hungPoll = PumpUntil (
                             [&] () { return requestCount (hang, "/api/login/qrcode/client/login") > pollBefore3; }, 4000);
@@ -5811,13 +6286,13 @@ int main ()
             check (prodChildren.host != nullptr, "production-gate: native UI host window created");
             if (prodChildren.host)
             {
-                SendMessageW (prodChildren.host, kMsgQrTest, 4, 0); // old fake-cookie hook
-                SendMessageW (prodChildren.host, kMsgQrTest, 1,
+                SendMessageW (prodChildren.host, kRemovedMsgQrTest, 4, 0); // removed fake-cookie hook
+                SendMessageW (prodChildren.host, kRemovedMsgQrTest, 1,
                               reinterpret_cast<LPARAM> (L"4aa71c2e-506e-45d6-8251-a93bbaf70277"));
                 SendMessageW (prodChildren.host, kMsgZoom, 1, 0);
                 SendMessageW (prodChildren.host, kMsgPage, 1, 0);
-                SendMessageW (prodChildren.host, kMsgPreviewTrack, 1, 0);
-                SendMessageW (prodChildren.host, kMsgBeatTest, 1, 0);
+                SendMessageW (prodChildren.host, kRemovedMsgPreviewTrack, 1, 0);
+                SendMessageW (prodChildren.host, kRemovedMsgBeatTest, 1, 0);
                 SendMessageW (prodChildren.host, kMsgOpenSettings, 1, 0);
                 SendMessageW (prodChildren.host, kMsgSnapshot, 0, 0);
                 SendMessageW (prodChildren.host, kMsgWorker, 0, 0); // malformed: null payload
@@ -5825,7 +6300,7 @@ int main ()
                 SendMessageW (prodChildren.host, kMsgWorker, 0, 0x1234); // malformed: bogus pointer
                 SendMessageW (prodChildren.host, kMsgQr, 0, 0x1234);     // malformed: bogus pointer
                 SendMessageW (prodChildren.host, kMsgFaultTest, 51, 0);  // would throw if not gated
-                SendMessageW (prodChildren.host, kMsgQrStart, 0, 0);
+                SendMessageW (prodChildren.host, kRemovedMsgQrStart, 0, 0);
                 SendMessageW (prodChildren.host, kMsgMsgStats, 0, 0);
                 SendMessageW (prodChildren.host, kMsgDragDeferBegin, 0, 0);
                 SendMessageW (prodChildren.host, kMsgPostFailTest, 0, 0);
