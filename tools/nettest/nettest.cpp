@@ -525,6 +525,9 @@ int CmdParseTest ()
         {L"https://music.163.com/#/song?id=1234567", 1234567},
         {L"分享周杰伦的单曲《晴天》 https://music.163.com/song?id=186016 (来自@网易云音乐)", 186016},
         {L"186016", 186016},
+        {L"http://music.163.com/song?id=42", 42},
+        {L"https://music.163.com:443/song?userid=1&id=77", 77},
+        {L"https://music.163.com/song?id=9223372036854775807", 9223372036854775807ll},
     };
     size_t idx = 0;
     for (const auto& c : valid)
@@ -532,7 +535,34 @@ int CmdParseTest ()
         const Netease::ParseResult r = Netease::ParseShareText (c.text);
         TCheck (ok, L"parse-valid-" + std::to_wstring (idx++), r.ok && r.songId == c.expected);
     }
-    const wchar_t* invalid[] = {L"https://example.com/test", L"not-a-link", L""};
+    const wchar_t* invalid[] = {
+        L"https://example.com/test",
+        L"not-a-link",
+        L"",
+        // T06: host whitelist uses dot-boundary host matching, never substring matching.
+        L"https://music.163.com.evil.com/song?id=123",
+        L"https://example.com/song?id=123",
+        L"https://notmusic.163.com/song?id=123",
+        L"https://evil.com/music.163.com/song?id=123",
+        L"https://music.163.com@evil.com/song?id=123",
+        L"https://music.163.com/#/playlist?id=123",
+        L"https://music.163.com/playlist?id=123",
+        // T06: the track id must be a whole positive decimal number within int64.
+        L"https://music.163.com/song?id=12abc",
+        L"https://music.163.com/song?id=-5",
+        L"https://music.163.com/song?id=0",
+        L"https://music.163.com/song?id=",
+        L"https://music.163.com/song?id=99999999999999999999",
+        L"https://music.163.com/song?id=9223372036854775808",
+        L"https://music.163.com/song?uid=12",
+        // T06: short-link lookalikes must never trigger a short-link network request.
+        L"https://163cn.tv.evil.com/abc",
+        L"https://evil.com/?u=163cn.tv/abc",
+        L"https://evil.com/url.163.com/abc",
+        L"http://163cn.tv/abc",
+        L"example.com/163cn.tv/abc",
+        L"example.com/?u=https://163cn.tv/abc",
+    };
     for (const wchar_t* t : invalid)
     {
         const Netease::ParseResult r = Netease::ParseShareText (t);
@@ -674,6 +704,151 @@ int CmdEnvTest ()
     SetEnvironmentVariableW (L"NETMUSIC_API_BASE", L"http://music.163.com.evil.example");
     TCheck (ok, L"env-api-base-test-fake-loopback-ignored", Netease::ApiBaseUrl () == L"https://music.163.com");
     Print (L"envtest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
+int CmdRedirectTest ()
+{
+    bool ok = true;
+
+    // --- T06: URL parser & redirect policy (pure) --------------------------------
+    Http::UrlParts u;
+    TCheck (ok, L"t06-url-parse-basic",
+            Http::ParseUrl (L"https://music.163.com:8443/song?id=1#frag", u) && u.scheme == L"https" &&
+                u.host == L"music.163.com" && u.port == 8443 && u.path == L"/song" && u.query == L"id=1" &&
+                u.fragment == L"frag");
+    TCheck (ok, L"t06-url-parse-default-port",
+            Http::ParseUrl (L"http://127.0.0.1/x", u) && u.port == 80 && u.host == L"127.0.0.1");
+    TCheck (ok, L"t06-url-reject-userinfo", ! Http::ParseUrl (L"https://music.163.com@evil.com/x", u));
+    TCheck (ok, L"t06-url-reject-scheme", ! Http::ParseUrl (L"javascript:alert(1)", u));
+
+    const Http::RedirectPolicy apiPolicy = Http::ApiRedirectPolicy ();
+    const Http::RedirectPolicy httpsPolicy = Http::HttpsOnlyRedirectPolicy ();
+    Http::RedirectCheck chk = Http::CheckRedirect (L"https://music.163.com/weapi/a", L"/weapi/b", apiPolicy);
+    TCheck (ok, L"t06-redirect-same-origin",
+            chk.action == Http::RedirectAction::Follow && ! chk.crossOrigin &&
+                chk.target == L"https://music.163.com/weapi/b");
+    chk = Http::CheckRedirect (L"https://music.163.com/weapi/a", L"http://music.163.com/weapi/b", apiPolicy);
+    TCheck (ok, L"t06-redirect-https-downgrade-refused", chk.action == Http::RedirectAction::Refuse);
+    chk = Http::CheckRedirect (L"https://music.163.com/weapi/a", L"http://127.0.0.1:9/x", apiPolicy);
+    TCheck (ok, L"t06-redirect-https-downgrade-cross-host-refused", chk.action == Http::RedirectAction::Refuse);
+    chk = Http::CheckRedirect (L"https://music.163.com/weapi/a", L"https://interface.music.163.com/weapi/a",
+                               apiPolicy);
+    TCheck (ok, L"t06-redirect-cross-origin-https",
+            chk.action == Http::RedirectAction::Follow && chk.crossOrigin &&
+                chk.target == L"https://interface.music.163.com/weapi/a");
+    chk = Http::CheckRedirect (L"https://163cn.tv/abc", L"http://music.163.com/song?id=1", httpsPolicy);
+    TCheck (ok, L"t06-redirect-shortlink-http-refused", chk.action == Http::RedirectAction::Refuse);
+    chk = Http::CheckRedirect (L"https://163cn.tv/abc", L"https://music.163.com/song?id=1", httpsPolicy);
+    TCheck (ok, L"t06-redirect-shortlink-https-follow",
+            chk.action == Http::RedirectAction::Follow && chk.crossOrigin &&
+                chk.target == L"https://music.163.com/song?id=1");
+    chk = Http::CheckRedirect (L"https://163cn.tv/abc", L"//music.163.com/song?id=1", httpsPolicy);
+    TCheck (ok, L"t06-redirect-protocol-relative",
+            chk.action == Http::RedirectAction::Follow && chk.target == L"https://music.163.com/song?id=1");
+    chk = Http::CheckRedirect (L"https://163cn.tv/abc", L"javascript:alert(1)", httpsPolicy);
+    TCheck (ok, L"t06-redirect-bad-scheme-refused", chk.action == Http::RedirectAction::Refuse);
+
+    // --- T06: manual redirects over two loopback origins --------------------------
+    TestHttp::Server a;
+    TestHttp::Server b;
+    TCheck (ok, L"t06-listen-a", a.Start ());
+    TCheck (ok, L"t06-listen-b", b.Start ());
+    if (! ok)
+        return 1;
+
+    TestHttp::Response cross;
+    cross.status = 302;
+    cross.location = Text::ToUtf8 (b.BaseUrl ()) + "/landing";
+    a.Route ("/cross", cross);
+    TestHttp::Response landing;
+    landing.body = "landing-ok";
+    b.Route ("/landing", landing);
+    TestHttp::Response same;
+    same.status = 302;
+    same.location = "/same-target";
+    a.Route ("/same-start", same);
+    TestHttp::Response sameTarget;
+    sameTarget.body = "same-ok";
+    a.Route ("/same-target", sameTarget);
+    TestHttp::Response loop;
+    loop.status = 302;
+    loop.location = "/loop";
+    a.Route ("/loop", loop);
+
+    const std::wstring probeHeaders = L"User-Agent: " + Http::UserAgent () +
+                                      L"\r\nX-Probe: alpha\r\nCookie: MUSIC_U=t06-secret-cookie; "
+                                      L"__csrf=t06-csrf\r\nAccept: */*\r\n";
+
+    const Http::Result crossRes = Http::Get (a.BaseUrl () + L"/cross", probeHeaders, 65536, true);
+    const std::vector<TestHttp::Request> crossReqB = b.Requests ();
+    TCheck (ok, L"t06-cross-redirect-ok", crossRes.ok && crossRes.body == "landing-ok");
+    TCheck (ok, L"t06-cross-redirect-final-url", crossRes.finalUrl == b.BaseUrl () + L"/landing");
+    TCheck (ok, L"t06-cross-redirect-target-reached", crossReqB.size () == 1 && crossReqB[0].target == "/landing");
+    TCheck (ok, L"t06-cross-redirect-cookie-stripped", ! crossReqB.empty () && crossReqB[0].Header ("cookie").empty ());
+    TCheck (ok, L"t06-cross-redirect-keeps-other-headers",
+            ! crossReqB.empty () && crossReqB[0].Header ("x-probe") == "alpha");
+
+    const Http::Result sameRes = Http::Get (a.BaseUrl () + L"/same-start", probeHeaders, 65536, true);
+    const std::vector<TestHttp::Request> sameReqs = a.Requests ();
+    bool sameTargetHasCookie = false;
+    for (const auto& rq : sameReqs)
+        if (rq.target == "/same-target")
+            sameTargetHasCookie = rq.Header ("cookie").find ("t06-secret-cookie") != std::string::npos;
+    TCheck (ok, L"t06-same-origin-redirect-ok", sameRes.ok && sameRes.body == "same-ok");
+    TCheck (ok, L"t06-same-origin-keeps-cookie", sameTargetHasCookie);
+
+    a.ClearRequests ();
+    const Http::Result loopRes = Http::GetWithPolicy (a.BaseUrl () + L"/loop", L"", 4096, Http::SafeRedirectPolicy ());
+    TCheck (ok, L"t06-redirect-hop-limit",
+            ! loopRes.ok && loopRes.error.find (L"重定向次数超过上限") != std::wstring::npos);
+    TCheck (ok, L"t06-redirect-hop-limit-requests", a.Requests ().size () == 6);
+
+    const Http::Result noFollow = Http::Get (a.BaseUrl () + L"/cross", L"", 4096, false);
+    TCheck (ok, L"t06-redirect-no-follow-status", ! noFollow.ok && noFollow.status == 302);
+
+    // --- T06: lookalike addresses never trigger short-link network resolution -----
+    a.ClearRequests ();
+    const Netease::ParseResult look1 = Netease::ParseShareText (a.BaseUrl () + L"/163cn.tv/abc");
+    const Netease::ParseResult look2 = Netease::ParseShareText (a.BaseUrl () + L"/?u=163cn.tv/abc");
+    const Netease::ParseResult look3 = Netease::ParseShareText (a.BaseUrl () + L"/url.163.com/abc");
+    TCheck (ok, L"t06-lookalike-not-parsed", ! look1.ok && ! look2.ok && ! look3.ok);
+    TCheck (ok, L"t06-lookalike-no-network", a.Requests ().empty ());
+
+    // --- T06: API request with login cookie redirected to another origin ---------
+    {
+        EnvGuard testModeGuard (L"NETMUSIC_EDITOR_TEST");
+        EnvGuard apiBaseGuard (L"NETMUSIC_API_BASE");
+        SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", L"1");
+        SetEnvironmentVariableW (L"NETMUSIC_API_BASE", a.BaseUrl ().c_str ());
+
+        a.ClearRequests ();
+        b.ClearRequests ();
+        TestHttp::Response apiJump;
+        apiJump.status = 302;
+        apiJump.location = Text::ToUtf8 (b.BaseUrl ()) + "/weapi/v3/song/detail";
+        a.Route ("/weapi/v3/song/detail", apiJump);
+        TestHttp::Response apiSong;
+        apiSong.body = "{\"songs\":[{\"id\":4242,\"name\":\"Redirected Song\",\"ar\":[{\"name\":\"T06 Artist\"}],"
+                       "\"al\":{\"name\":\"T06 Album\",\"picUrl\":\"\"},\"dt\":123456,\"fee\":0}]}";
+        b.Route ("/weapi/v3/song/detail", apiSong);
+
+        Config cfg;
+        cfg.cookie = std::wstring (L"MUSIC_U=t06-api-secret; __csrf=t06-api-csrf");
+        Netease::Track track;
+        std::wstring err;
+        const bool fetched = Netease::FetchTrack (4242, cfg, track, err);
+        const std::vector<TestHttp::Request> apiReqA = a.Requests ();
+        const std::vector<TestHttp::Request> apiReqB = b.Requests ();
+        TCheck (ok, L"t06-api-redirect-fetch-ok", fetched && track.title == L"Redirected Song" && track.id == 4242);
+        TCheck (ok, L"t06-api-origin-request-had-cookie",
+                ! apiReqA.empty () && apiReqA[0].target == "/weapi/v3/song/detail" &&
+                    apiReqA[0].Header ("cookie").find ("t06-api-secret") != std::string::npos);
+        TCheck (ok, L"t06-api-redirect-target-reached", apiReqB.size () == 1);
+        TCheck (ok, L"t06-api-redirect-no-music-u", ! apiReqB.empty () && apiReqB[0].Header ("cookie").empty ());
+    }
+
+    Print (L"redirecttest", ok ? L"ok" : L"FAIL");
     return ok ? 0 : 1;
 }
 
@@ -1072,8 +1247,10 @@ int CmdSelfTest ()
     const int http = CmdHttpTest ();
     const int cancel = CmdCancelTest ();
     const int env = CmdEnvTest ();
+    const int redirect = CmdRedirectTest ();
     const int cfg = CmdConfigTest ();
-    const bool ok = crypto == 0 && parse == 0 && http == 0 && cancel == 0 && env == 0 && cfg == 0;
+    const bool ok = crypto == 0 && parse == 0 && http == 0 && cancel == 0 && env == 0 && redirect == 0 &&
+                    cfg == 0;
     Print (L"selftest", ok ? L"ok" : L"FAIL");
     return ok ? 0 : 1;
 }
@@ -1134,6 +1311,8 @@ int main ()
         rc = CmdParseTest ();
     else if (cmd == L"httptest")
         rc = CmdHttpTest ();
+    else if (cmd == L"redirecttest")
+        rc = CmdRedirectTest ();
     else if (cmd == L"envtest")
         rc = CmdEnvTest ();
     else if (cmd == L"selftest")

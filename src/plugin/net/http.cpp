@@ -8,6 +8,7 @@
 #include <winhttp.h>
 #include <bcrypt.h>
 
+#include <cwchar>
 #include <cstring>
 #include <filesystem>
 #include <vector>
@@ -58,6 +59,122 @@ bool CancelToken::WaitCancelled (int waitMs) const
         left -= step;
     }
     return cancelled_.load (std::memory_order_acquire);
+}
+
+namespace {
+
+bool ParsePort (const std::wstring& text, int& port)
+{
+    if (text.empty () || text.size () > 5)
+        return false;
+    int v = 0;
+    for (const wchar_t c : text)
+    {
+        if (c < L'0' || c > L'9')
+            return false;
+        v = v * 10 + static_cast<int> (c - L'0');
+    }
+    if (v <= 0 || v > 65535)
+        return false;
+    port = v;
+    return true;
+}
+
+} // namespace
+
+bool ParseUrl (const std::wstring& url, UrlParts& out)
+{
+    out = UrlParts ();
+    const std::wstring s = Text::Trim (url);
+    if (s.empty ())
+        return false;
+    for (const wchar_t c : s)
+        if (c <= 0x20)
+            return false; // whitespace / control characters never belong to a URL
+    const size_t schemeEnd = s.find (L"://");
+    if (schemeEnd == std::wstring::npos || schemeEnd == 0)
+        return false;
+    for (size_t i = 0; i < schemeEnd; ++i)
+    {
+        const wchar_t c = s[i];
+        if (! ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'+' ||
+               c == L'-' || c == L'.'))
+            return false;
+    }
+    const std::wstring scheme = Text::ToLower (s.substr (0, schemeEnd));
+    if (scheme != L"http" && scheme != L"https")
+        return false;
+    const size_t authStart = schemeEnd + 3;
+    size_t authEnd = s.find_first_of (L"/?#", authStart);
+    if (authEnd == std::wstring::npos)
+        authEnd = s.size ();
+    const std::wstring authority = s.substr (authStart, authEnd - authStart);
+    if (authority.empty () || authority.find (L'@') != std::wstring::npos)
+        return false; // userinfo is never accepted
+    std::wstring host;
+    int port = scheme == L"https" ? 443 : 80;
+    if (authority[0] == L'[')
+    {
+        const size_t close = authority.find (L']');
+        if (close == std::wstring::npos || close == 1)
+            return false;
+        host = Text::ToLower (authority.substr (1, close - 1));
+        for (const wchar_t c : host)
+            if (! ((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || c == L':' || c == L'.'))
+                return false;
+        const std::wstring rest = authority.substr (close + 1);
+        if (! rest.empty () && (rest[0] != L':' || ! ParsePort (rest.substr (1), port)))
+            return false;
+    }
+    else
+    {
+        const size_t colon = authority.find (L':');
+        if (colon != std::wstring::npos)
+        {
+            if (! ParsePort (authority.substr (colon + 1), port))
+                return false;
+            host = Text::ToLower (authority.substr (0, colon));
+        }
+        else
+        {
+            host = Text::ToLower (authority);
+        }
+        if (host.empty () || host.front () == L'.' || host.back () == L'.' ||
+            host.find (L"..") != std::wstring::npos)
+            return false;
+        for (size_t i = 0; i < host.size (); ++i)
+        {
+            const wchar_t c = host[i];
+            const bool alphaNum = (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9');
+            if (alphaNum || c == L'.')
+                continue;
+            if (c == L'-' && i > 0 && i + 1 < host.size () && host[i - 1] != L'.' && host[i + 1] != L'.')
+                continue;
+            return false;
+        }
+    }
+    std::wstring rest = s.substr (authEnd);
+    std::wstring fragment;
+    const size_t hash = rest.find (L'#');
+    if (hash != std::wstring::npos)
+    {
+        fragment = rest.substr (hash + 1);
+        rest.resize (hash);
+    }
+    std::wstring query;
+    const size_t question = rest.find (L'?');
+    if (question != std::wstring::npos)
+    {
+        query = rest.substr (question + 1);
+        rest.resize (question);
+    }
+    out.scheme = scheme;
+    out.host = host;
+    out.port = port;
+    out.path = rest;
+    out.query = query;
+    out.fragment = fragment;
+    return true;
 }
 
 namespace {
@@ -125,6 +242,7 @@ struct Request
     Handle conn;
     HINTERNET req = nullptr;
     const CancelToken* token = nullptr;
+    std::wstring finalUrl; // URL of the response currently held in req (last redirect hop)
 
     Request () = default;
     Request (const Request&) = delete;
@@ -144,97 +262,9 @@ struct Request
     }
 };
 
-// Opens session/connection/request, sends the request and waits for the response headers.
-bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::wstring& headers, const void* body,
-           DWORD bodyLen, bool followRedirects, const CancelToken* cancel, int receiveTimeoutMs, std::wstring& err,
-           bool& cancelled)
+bool IsRedirectStatus (int status)
 {
-    cancelled = false;
-    if (Cancelled (cancel))
-    {
-        cancelled = true;
-        err = L"已取消";
-        return false;
-    }
-    HINTERNET session = WinHttpOpen (L"NetmusicVST/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
-    if (! session)
-        session = WinHttpOpen (L"NetmusicVST/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
-    if (! session)
-    {
-        err = L"网络初始化失败：" + ErrorText (GetLastError ());
-        return false;
-    }
-    r.session = Handle (session);
-    const int recvMs = receiveTimeoutMs > 0 ? receiveTimeoutMs : kReceiveTimeoutMs;
-    WinHttpSetTimeouts (r.session.h, kResolveTimeoutMs, kConnectTimeoutMs, kSendTimeoutMs, recvMs);
-
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof (uc);
-    wchar_t host[256] = {};
-    wchar_t path[4096] = {};
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = 255;
-    uc.lpszUrlPath = path;
-    uc.dwUrlPathLength = 4095;
-    if (! WinHttpCrackUrl (url.c_str (), 0, 0, &uc))
-    {
-        err = L"地址无法解析：" + url;
-        return false;
-    }
-    r.conn = Handle (WinHttpConnect (r.session.h, host, uc.nPort, 0));
-    if (! r.conn.h)
-    {
-        err = L"连接服务器失败：" + ErrorText (GetLastError ());
-        return false;
-    }
-    const DWORD flags = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
-    r.req = WinHttpOpenRequest (r.conn.h, verb, path, nullptr, WINHTTP_NO_REFERER,
-                                WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (! r.req)
-    {
-        err = L"创建请求失败：" + ErrorText (GetLastError ());
-        return false;
-    }
-    r.token = cancel;
-    if (cancel && ! cancel->AttachRequestHandle (r.req))
-    {
-        // Cancelled between the first check and handle creation: CloseReq() closes it itself.
-        r.token = nullptr;
-        cancelled = true;
-        err = L"已取消";
-        return false;
-    }
-    const DWORD policy = followRedirects ? WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption (r.req, WINHTTP_OPTION_REDIRECT_POLICY, const_cast<DWORD*> (&policy), sizeof (policy));
-    if (! WinHttpSendRequest (r.req, headers.empty () ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str (),
-                              headers.empty () ? 0 : static_cast<DWORD> (-1), const_cast<void*> (body), bodyLen,
-                              bodyLen, 0))
-    {
-        if (Cancelled (cancel))
-        {
-            cancelled = true;
-            err = L"已取消";
-        }
-        else
-        {
-            err = L"发送请求失败：" + ErrorText (GetLastError ());
-        }
-        return false;
-    }
-    if (! WinHttpReceiveResponse (r.req, nullptr))
-    {
-        if (Cancelled (cancel))
-        {
-            cancelled = true;
-            err = L"已取消";
-        }
-        else
-        {
-            err = L"等待响应失败：" + ErrorText (GetLastError ());
-        }
-        return false;
-    }
-    return true;
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
 
 int StatusCode (HINTERNET req)
@@ -244,21 +274,6 @@ int StatusCode (HINTERNET req)
     WinHttpQueryHeaders (req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                          &status, &len, WINHTTP_NO_HEADER_INDEX);
     return static_cast<int> (status);
-}
-
-std::wstring FinalUrl (HINTERNET req)
-{
-    DWORD len = 0;
-    WinHttpQueryOption (req, WINHTTP_OPTION_URL, nullptr, &len);
-    if (len == 0)
-        return {};
-    std::wstring s (len / sizeof (wchar_t), L'\0');
-    if (! WinHttpQueryOption (req, WINHTTP_OPTION_URL, s.data (), &len))
-        return {};
-    s.resize (len / sizeof (wchar_t));
-    while (! s.empty () && s.back () == L'\0')
-        s.pop_back ();
-    return s;
 }
 
 std::wstring RawHeaders (HINTERNET req)
@@ -276,6 +291,261 @@ std::wstring RawHeaders (HINTERNET req)
     while (! buf.empty () && buf.back () == L'\0')
         buf.pop_back ();
     return buf;
+}
+
+std::wstring HeaderValue (HINTERNET req, const wchar_t* name)
+{
+    const std::wstring raw = RawHeaders (req);
+    const std::wstring wanted = Text::ToLower (name);
+    size_t pos = 0;
+    while (pos < raw.size ())
+    {
+        const size_t eol = raw.find (L"\r\n", pos);
+        const size_t end = eol == std::wstring::npos ? raw.size () : eol;
+        const std::wstring line = raw.substr (pos, end - pos);
+        pos = eol == std::wstring::npos ? raw.size () : eol + 2;
+        const size_t colon = line.find (L':');
+        if (colon == std::wstring::npos)
+            continue;
+        if (Text::ToLower (Text::Trim (line.substr (0, colon))) == wanted)
+            return Text::Trim (line.substr (colon + 1));
+    }
+    return {};
+}
+
+// Removes the headers that must never travel to another origin (cookie and auth tokens).
+std::wstring StripSensitiveHeaders (const std::wstring& headers)
+{
+    std::wstring out;
+    size_t pos = 0;
+    while (pos < headers.size ())
+    {
+        const size_t eol = headers.find (L"\r\n", pos);
+        const size_t end = eol == std::wstring::npos ? headers.size () : eol;
+        const std::wstring line = headers.substr (pos, end - pos);
+        pos = eol == std::wstring::npos ? headers.size () : eol + 2;
+        if (line.empty ())
+            continue;
+        const size_t colon = line.find (L':');
+        if (colon != std::wstring::npos)
+        {
+            const std::wstring headerName = Text::ToLower (Text::Trim (line.substr (0, colon)));
+            if (headerName == L"cookie" || headerName == L"authorization" || headerName == L"proxy-authorization")
+                continue;
+        }
+        out += line;
+        out += L"\r\n";
+    }
+    return out;
+}
+
+// Resolves a Location header value (absolute, scheme-relative, absolute-path or relative)
+// against the current URL. Returns an empty string when the value cannot be resolved.
+std::wstring ResolveLocation (const std::wstring& baseUrl, const std::wstring& location)
+{
+    const std::wstring loc = Text::Trim (location);
+    if (loc.empty ())
+        return {};
+    const size_t schemeEnd = baseUrl.find (L"://");
+    if (schemeEnd == std::wstring::npos)
+        return {};
+    const std::wstring scheme = baseUrl.substr (0, schemeEnd);
+    const size_t authStart = schemeEnd + 3;
+    size_t authEnd = baseUrl.find_first_of (L"/?#", authStart);
+    if (authEnd == std::wstring::npos)
+        authEnd = baseUrl.size ();
+    const std::wstring authority = baseUrl.substr (authStart, authEnd - authStart);
+    if (loc.compare (0, 2, L"//") == 0)
+        return scheme + L":" + loc;
+    const size_t colon = loc.find (L':');
+    if (colon != std::wstring::npos && colon > 0)
+    {
+        const size_t firstDelim = loc.find_first_of (L"/?#");
+        if (firstDelim == std::wstring::npos || colon < firstDelim)
+        {
+            bool validScheme = true;
+            for (size_t i = 0; i < colon && validScheme; ++i)
+            {
+                const wchar_t c = loc[i];
+                validScheme = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
+                              c == L'+' || c == L'-' || c == L'.';
+            }
+            if (validScheme)
+                return loc; // explicit scheme: ParseUrl decides whether it is acceptable
+        }
+    }
+    if (loc[0] == L'/')
+        return scheme + L"://" + authority + loc;
+    size_t pathEnd = baseUrl.find_first_of (L"?#", authEnd);
+    if (pathEnd == std::wstring::npos)
+        pathEnd = baseUrl.size ();
+    const std::wstring basePath = baseUrl.substr (authEnd, pathEnd - authEnd);
+    if (loc[0] == L'?')
+        return scheme + L"://" + authority + basePath + loc;
+    if (loc[0] == L'#')
+        return {};
+    const size_t slash = basePath.rfind (L'/');
+    const std::wstring dir = slash == std::wstring::npos ? std::wstring (L"/") : basePath.substr (0, slash + 1);
+    return scheme + L"://" + authority + dir + loc;
+}
+
+// Opens session/connection/request, sends the request and waits for the response headers.
+// Redirects are followed manually: WinHTTP's automatic REDIRECT_POLICY_ALWAYS is never used,
+// so every hop is validated (https-only / no-downgrade policies) and the Cookie header is
+// stripped as soon as the chain crosses origins.
+bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::wstring& headers, const void* body,
+           DWORD bodyLen, const RedirectPolicy& policy, const CancelToken* cancel, int receiveTimeoutMs,
+           std::wstring& err, bool& cancelled)
+{
+    cancelled = false;
+    err.clear ();
+    if (Cancelled (cancel))
+    {
+        cancelled = true;
+        err = L"已取消";
+        return false;
+    }
+    UrlParts initial;
+    if (! ParseUrl (url, initial))
+    {
+        err = L"地址无法解析：" + url;
+        return false;
+    }
+    if (policy.requireHttps && initial.scheme != L"https")
+    {
+        err = L"该地址必须使用 HTTPS：" + url;
+        return false;
+    }
+    HINTERNET session = WinHttpOpen (L"NetmusicVST/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+    if (! session)
+        session = WinHttpOpen (L"NetmusicVST/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    if (! session)
+    {
+        err = L"网络初始化失败：" + ErrorText (GetLastError ());
+        return false;
+    }
+    r.session = Handle (session);
+    const int recvMs = receiveTimeoutMs > 0 ? receiveTimeoutMs : kReceiveTimeoutMs;
+    WinHttpSetTimeouts (r.session.h, kResolveTimeoutMs, kConnectTimeoutMs, kSendTimeoutMs, recvMs);
+
+    std::wstring currentUrl = url;
+    std::wstring currentHeaders = headers;
+    const wchar_t* currentVerb = verb;
+    const void* currentBody = body;
+    DWORD currentBodyLen = bodyLen;
+    bool sensitiveStripped = false;
+    int hops = 0;
+
+    while (true)
+    {
+        r.CloseReq ();
+        r.conn = Handle ();
+        URL_COMPONENTS uc{};
+        uc.dwStructSize = sizeof (uc);
+        wchar_t host[256] = {};
+        wchar_t path[4096] = {};
+        uc.lpszHostName = host;
+        uc.dwHostNameLength = 255;
+        uc.lpszUrlPath = path;
+        uc.dwUrlPathLength = 4095;
+        if (! WinHttpCrackUrl (currentUrl.c_str (), 0, 0, &uc))
+        {
+            err = L"地址无法解析：" + currentUrl;
+            return false;
+        }
+        r.conn = Handle (WinHttpConnect (r.session.h, host, uc.nPort, 0));
+        if (! r.conn.h)
+        {
+            err = L"连接服务器失败：" + ErrorText (GetLastError ());
+            return false;
+        }
+        const DWORD flags = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+        r.req = WinHttpOpenRequest (r.conn.h, currentVerb, path, nullptr, WINHTTP_NO_REFERER,
+                                    WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        if (! r.req)
+        {
+            err = L"创建请求失败：" + ErrorText (GetLastError ());
+            return false;
+        }
+        r.token = cancel;
+        if (cancel && ! cancel->AttachRequestHandle (r.req))
+        {
+            // Cancelled between the first check and handle creation: CloseReq() closes it itself.
+            r.token = nullptr;
+            cancelled = true;
+            err = L"已取消";
+            return false;
+        }
+        const DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption (r.req, WINHTTP_OPTION_REDIRECT_POLICY, const_cast<DWORD*> (&redirectPolicy),
+                          sizeof (redirectPolicy));
+        if (! WinHttpSendRequest (r.req,
+                                  currentHeaders.empty () ? WINHTTP_NO_ADDITIONAL_HEADERS : currentHeaders.c_str (),
+                                  currentHeaders.empty () ? 0 : static_cast<DWORD> (-1),
+                                  const_cast<void*> (currentBody), currentBodyLen, currentBodyLen, 0))
+        {
+            if (Cancelled (cancel))
+            {
+                cancelled = true;
+                err = L"已取消";
+            }
+            else
+            {
+                err = L"发送请求失败：" + ErrorText (GetLastError ());
+            }
+            return false;
+        }
+        if (! WinHttpReceiveResponse (r.req, nullptr))
+        {
+            if (Cancelled (cancel))
+            {
+                cancelled = true;
+                err = L"已取消";
+            }
+            else
+            {
+                err = L"等待响应失败：" + ErrorText (GetLastError ());
+            }
+            return false;
+        }
+        r.finalUrl = currentUrl;
+        const int status = StatusCode (r.req);
+        if (! IsRedirectStatus (status))
+            return true;
+        const std::wstring location = HeaderValue (r.req, L"location");
+        if (location.empty ())
+            return true; // no Location header: expose the 3xx response to the caller
+        if (hops >= policy.maxRedirects)
+        {
+            if (policy.maxRedirects <= 0)
+                return true; // caller asked not to follow redirects
+            err = L"重定向次数超过上限（" + std::to_wstring (policy.maxRedirects) + L" 次）";
+            return false;
+        }
+        const RedirectCheck check = CheckRedirect (currentUrl, location, policy);
+        if (check.action == RedirectAction::Refuse)
+        {
+            err = check.reason.empty () ? std::wstring (L"重定向被拒绝") : check.reason;
+            return false;
+        }
+        if (check.crossOrigin && ! sensitiveStripped)
+        {
+            currentHeaders = StripSensitiveHeaders (currentHeaders);
+            sensitiveStripped = true;
+        }
+        if (status == 301 || status == 302 || status == 303)
+        {
+            // Browsers (and WinHTTP's own redirect handling) turn 301/302/303 POSTs into a GET.
+            if (_wcsicmp (currentVerb, L"GET") != 0 && _wcsicmp (currentVerb, L"HEAD") != 0)
+            {
+                currentVerb = L"GET";
+                currentBody = nullptr;
+                currentBodyLen = 0;
+            }
+        }
+        currentUrl = check.target;
+        ++hops;
+    }
 }
 
 uint64_t ContentLength (HINTERNET req)
@@ -365,16 +635,71 @@ std::wstring UserAgent ()
            L"Chrome/131.0.0.0 Safari/537.36";
 }
 
-Result Get (const std::wstring& url, const std::wstring& headers, size_t maxBytes, bool followRedirects,
-            const CancelToken* cancel, int receiveTimeoutMs)
+RedirectPolicy SafeRedirectPolicy ()
+{
+    RedirectPolicy p;
+    p.maxRedirects = 5;
+    return p;
+}
+
+RedirectPolicy ApiRedirectPolicy ()
+{
+    RedirectPolicy p;
+    p.maxRedirects = 5;
+    p.forbidHttpsDowngrade = true;
+    return p;
+}
+
+RedirectPolicy HttpsOnlyRedirectPolicy ()
+{
+    RedirectPolicy p;
+    p.maxRedirects = 5;
+    p.forbidHttpsDowngrade = true;
+    p.requireHttps = true;
+    return p;
+}
+
+RedirectCheck CheckRedirect (const std::wstring& currentUrl, const std::wstring& location, const RedirectPolicy& policy)
+{
+    RedirectCheck out;
+    UrlParts from;
+    if (! ParseUrl (currentUrl, from))
+    {
+        out.reason = L"当前地址无法解析";
+        return out;
+    }
+    const std::wstring target = ResolveLocation (currentUrl, location);
+    UrlParts to;
+    if (target.empty () || ! ParseUrl (target, to))
+    {
+        out.reason = L"重定向地址无法解析";
+        return out;
+    }
+    if (policy.requireHttps && to.scheme != L"https")
+    {
+        out.reason = L"重定向必须保持 HTTPS：" + target;
+        return out;
+    }
+    if (policy.forbidHttpsDowngrade && from.scheme == L"https" && to.scheme != L"https")
+    {
+        out.reason = L"禁止从 HTTPS 降级到 HTTP 的重定向";
+        return out;
+    }
+    out.action = RedirectAction::Follow;
+    out.crossOrigin = from.scheme != to.scheme || from.host != to.host || from.port != to.port;
+    out.target = target;
+    return out;
+}
+
+Result GetWithPolicy (const std::wstring& url, const std::wstring& headers, size_t maxBytes,
+                      const RedirectPolicy& policy, const CancelToken* cancel, int receiveTimeoutMs)
 {
     Result res;
     Request r;
-    if (! Open (r, L"GET", url, headers, nullptr, 0, followRedirects, cancel, receiveTimeoutMs, res.error,
-                res.cancelled))
+    if (! Open (r, L"GET", url, headers, nullptr, 0, policy, cancel, receiveTimeoutMs, res.error, res.cancelled))
         return res;
     res.status = StatusCode (r.req);
-    res.finalUrl = FinalUrl (r.req);
+    res.finalUrl = r.finalUrl;
     res.rawHeaders = RawHeaders (r.req);
     if (res.status != 200)
     {
@@ -397,16 +722,23 @@ Result Get (const std::wstring& url, const std::wstring& headers, size_t maxByte
     return res;
 }
 
+Result Get (const std::wstring& url, const std::wstring& headers, size_t maxBytes, bool followRedirects,
+            const CancelToken* cancel, int receiveTimeoutMs)
+{
+    const RedirectPolicy policy = followRedirects ? SafeRedirectPolicy () : RedirectPolicy ();
+    return GetWithPolicy (url, headers, maxBytes, policy, cancel, receiveTimeoutMs);
+}
+
 Result PostForm (const std::wstring& url, const std::wstring& headers, const std::string& body, size_t maxBytes,
                  const CancelToken* cancel, int receiveTimeoutMs)
 {
     Result res;
     Request r;
-    if (! Open (r, L"POST", url, headers, body.data (), static_cast<DWORD> (body.size ()), true, cancel,
-                receiveTimeoutMs, res.error, res.cancelled))
+    if (! Open (r, L"POST", url, headers, body.data (), static_cast<DWORD> (body.size ()), ApiRedirectPolicy (),
+                cancel, receiveTimeoutMs, res.error, res.cancelled))
         return res;
     res.status = StatusCode (r.req);
-    res.finalUrl = FinalUrl (r.req);
+    res.finalUrl = r.finalUrl;
     res.rawHeaders = RawHeaders (r.req);
     if (res.status != 200)
     {
@@ -435,23 +767,28 @@ std::wstring ResolveFinalUrl (const std::wstring& url, const std::wstring& heade
     Request r;
     std::wstring err;
     bool cancelled = false;
-    if (! Open (r, L"GET", url, headers, nullptr, 0, true, cancel, 0, err, cancelled))
+    if (! Open (r, L"GET", url, headers, nullptr, 0, HttpsOnlyRedirectPolicy (), cancel, 0, err, cancelled))
     {
         if (error)
             *error = err;
         return {};
     }
     const int status = StatusCode (r.req);
-    std::wstring finalUrl = FinalUrl (r.req);
     if (status >= 400)
     {
         if (error)
             *error = L"HTTP " + std::to_wstring (status);
         return {};
     }
-    if (finalUrl.empty () && error)
+    if (IsRedirectStatus (status))
+    {
+        if (error)
+            *error = L"未取得跳转后的地址";
+        return {};
+    }
+    if (r.finalUrl.empty () && error)
         *error = L"未取得跳转后的地址";
-    return finalUrl;
+    return r.finalUrl;
 }
 
 DownloadResult Download (const std::wstring& url, const std::wstring& headers, const std::wstring& destPath,
@@ -488,7 +825,7 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
     };
 
     Request r;
-    if (! Open (r, L"GET", url, headers, nullptr, 0, true, cancel, 0, res.error, res.cancelled))
+    if (! Open (r, L"GET", url, headers, nullptr, 0, SafeRedirectPolicy (), cancel, 0, res.error, res.cancelled))
     {
         cleanup ();
         DeleteFileW (partPath.c_str ());

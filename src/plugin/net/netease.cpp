@@ -65,39 +65,116 @@ bool IsDigit (wchar_t c)
     return c >= L'0' && c <= L'9';
 }
 
-int64_t ExtractIdFromUrl (const std::wstring& url)
+// Dot-boundary host match: "music.163.com" matches itself and "y.music.163.com", never
+// "music.163.com.evil.com" or "notmusic.163.com".
+bool HostIsOrSubdomain (const std::wstring& host, const wchar_t* base)
 {
-    const std::wstring low = Text::ToLower (url);
-    if (low.find (L"song") == std::wstring::npos)
-        return 0;
-    for (size_t i = 0; i + 3 <= low.size (); ++i)
-    {
-        if (! (low[i] == L'i' && low[i + 1] == L'd' && low[i + 2] == L'='))
-            continue;
-        if (i == 0)
-            continue;
-        const wchar_t prev = low[i - 1];
-        if (prev != L'?' && prev != L'&' && prev != L'#' && prev != L'/')
-            continue;
-        size_t j = i + 3;
-        int64_t v = 0;
-        int digits = 0;
-        while (j < low.size () && IsDigit (low[j]) && digits < 15)
-        {
-            v = v * 10 + (low[j] - L'0');
-            ++j;
-            ++digits;
-        }
-        if (digits > 0 && v > 0)
-            return v;
-    }
-    return 0;
+    const std::wstring b (base);
+    if (host == b)
+        return true;
+    if (host.size () <= b.size () + 1)
+        return false;
+    const size_t dot = host.size () - b.size () - 1;
+    return host[dot] == L'.' && host.compare (dot + 1, b.size (), b) == 0;
 }
 
-bool IsShortLink (const std::wstring& url)
+bool IsSongHost (const std::wstring& host)
 {
-    const std::wstring low = Text::ToLower (url);
-    return low.find (L"163cn.tv") != std::wstring::npos || low.find (L"url.163.com") != std::wstring::npos;
+    return HostIsOrSubdomain (host, L"music.163.com");
+}
+
+bool IsShortLinkHost (const std::wstring& host)
+{
+    return HostIsOrSubdomain (host, L"163cn.tv") || HostIsOrSubdomain (host, L"url.163.com");
+}
+
+// Whole-value positive int64: every character must be a decimal digit, no partial parse
+// ("12abc" is rejected), no silent truncation and no overflow.
+bool ParsePositiveId (const std::wstring& value, int64_t& out)
+{
+    if (value.empty () || value.size () > 19)
+        return false;
+    constexpr uint64_t kMax = 9223372036854775807ull; // INT64_MAX
+    uint64_t v = 0;
+    for (const wchar_t c : value)
+    {
+        if (! IsDigit (c))
+            return false;
+        const uint64_t d = static_cast<uint64_t> (c - L'0');
+        if (v > (kMax - d) / 10)
+            return false;
+        v = v * 10 + d;
+    }
+    if (v == 0)
+        return false;
+    out = static_cast<int64_t> (v);
+    return true;
+}
+
+bool ContainsSongSegment (const std::wstring& path)
+{
+    size_t i = 0;
+    while (i <= path.size ())
+    {
+        const size_t slash = path.find (L'/', i);
+        const size_t end = slash == std::wstring::npos ? path.size () : slash;
+        if (end > i && Text::ToLower (path.substr (i, end - i)) == L"song")
+            return true;
+        if (slash == std::wstring::npos)
+            break;
+        i = slash + 1;
+    }
+    return false;
+}
+
+bool FindIdParam (const std::wstring& query, std::wstring& value)
+{
+    size_t i = 0;
+    while (i <= query.size ())
+    {
+        const size_t amp = query.find (L'&', i);
+        const size_t end = amp == std::wstring::npos ? query.size () : amp;
+        const std::wstring pair = query.substr (i, end - i);
+        const size_t eq = pair.find (L'=');
+        if (eq != std::wstring::npos && Text::ToLower (pair.substr (0, eq)) == L"id")
+        {
+            value = pair.substr (eq + 1);
+            return true;
+        }
+        if (amp == std::wstring::npos)
+            break;
+        i = amp + 1;
+    }
+    return false;
+}
+
+enum class SongIdLookup
+{
+    Ok,
+    NotFound,
+    InvalidId,
+};
+
+// Single-song links are /song, /m/song and #/song (hash route) on an allowed song host; the
+// track id comes from the query string or from the query part of the hash route.
+SongIdLookup ExtractSongId (const Http::UrlParts& url, int64_t& out)
+{
+    std::wstring fragmentPath = url.fragment;
+    std::wstring fragmentQuery;
+    const size_t fq = fragmentPath.find (L'?');
+    if (fq != std::wstring::npos)
+    {
+        fragmentQuery = fragmentPath.substr (fq + 1);
+        fragmentPath.resize (fq);
+    }
+    if (! ContainsSongSegment (url.path) && ! ContainsSongSegment (fragmentPath))
+        return SongIdLookup::NotFound;
+    std::wstring value;
+    if (! FindIdParam (url.query, value) && ! FindIdParam (fragmentQuery, value))
+        return SongIdLookup::NotFound;
+    if (! ParsePositiveId (value, out))
+        return SongIdLookup::InvalidId;
+    return SongIdLookup::Ok;
 }
 
 bool IsUrlStop (wchar_t c)
@@ -120,6 +197,31 @@ void TrimUrlTail (std::wstring& url)
     }
 }
 
+// A URL (or a scheme-less host) must start at a token boundary: whitespace, CJK text or an
+// opening bracket — never in the middle of a domain, path or query value of another URL.
+bool IsTokenBoundary (const std::wstring& text, size_t pos)
+{
+    if (pos == 0)
+        return true;
+    const wchar_t c = text[pos - 1];
+    if (c <= 0x20 || c >= 0x7F)
+        return true;
+    switch (c)
+    {
+    case L'(':
+    case L'[':
+    case L'{':
+    case L'<':
+    case L'"':
+    case L'\'':
+    case L',':
+    case L';':
+        return true;
+    default:
+        return false;
+    }
+}
+
 std::vector<std::wstring> ExtractUrls (const std::wstring& text)
 {
     std::vector<std::wstring> out;
@@ -138,6 +240,11 @@ std::vector<std::wstring> ExtractUrls (const std::wstring& text)
             start = s;
         if (start == std::wstring::npos)
             break;
+        if (! IsTokenBoundary (low, start))
+        {
+            pos = start + 1;
+            continue;
+        }
         size_t end = start;
         while (end < text.size () && ! IsUrlStop (text[end]))
             ++end;
@@ -152,16 +259,23 @@ std::vector<std::wstring> ExtractUrls (const std::wstring& text)
         const wchar_t* hosts[] = {L"music.163.com/", L"y.music.163.com/", L"163cn.tv/", L"url.163.com/"};
         for (const wchar_t* host : hosts)
         {
-            const size_t p = low.find (host);
-            if (p == std::wstring::npos)
-                continue;
-            size_t end = p;
-            while (end < text.size () && ! IsUrlStop (text[end]))
-                ++end;
-            std::wstring url = L"https://" + text.substr (p, end - p);
-            TrimUrlTail (url);
-            out.push_back (url);
-            break;
+            size_t search = 0;
+            while (true)
+            {
+                const size_t p = low.find (host, search);
+                if (p == std::wstring::npos)
+                    break;
+                search = p + 1;
+                if (! IsTokenBoundary (low, p))
+                    continue;
+                size_t end = p;
+                while (end < text.size () && ! IsUrlStop (text[end]))
+                    ++end;
+                std::wstring url = L"https://" + text.substr (p, end - p);
+                TrimUrlTail (url);
+                out.push_back (url);
+                return out;
+            }
         }
     }
     return out;
@@ -306,17 +420,35 @@ ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* c
         return res;
     }
     const std::vector<std::wstring> urls = ExtractUrls (trimmed);
+    bool sawSongHost = false;
+    bool invalidSongId = false;
     for (const auto& url : urls)
     {
-        const int64_t id = ExtractIdFromUrl (url);
-        if (id > 0)
+        Http::UrlParts parsed;
+        if (! Http::ParseUrl (url, parsed))
+            continue;
+        if (IsSongHost (parsed.host))
         {
-            res.ok = true;
-            res.songId = id;
-            return res;
+            sawSongHost = true;
+            int64_t id = 0;
+            const SongIdLookup lookup = ExtractSongId (parsed, id);
+            if (lookup == SongIdLookup::Ok)
+            {
+                res.ok = true;
+                res.songId = id;
+                return res;
+            }
+            if (lookup == SongIdLookup::InvalidId)
+                invalidSongId = true;
+            continue;
         }
-        if (IsShortLink (url))
+        if (IsShortLinkHost (parsed.host))
         {
+            if (parsed.scheme != L"https")
+            {
+                res.error = L"短链必须使用 HTTPS：" + url;
+                return res;
+            }
             if (cancel && cancel->Cancelled ())
             {
                 res.error = L"已取消";
@@ -330,8 +462,10 @@ ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* c
                 res.error = L"短链解析失败：" + (err.empty () ? url : err);
                 return res;
             }
-            const int64_t id2 = ExtractIdFromUrl (finalUrl);
-            if (id2 > 0)
+            Http::UrlParts target;
+            int64_t id2 = 0;
+            if (Http::ParseUrl (finalUrl, target) && IsSongHost (target.host) &&
+                ExtractSongId (target, id2) == SongIdLookup::Ok)
             {
                 res.ok = true;
                 res.songId = id2;
@@ -341,28 +475,20 @@ ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* c
             return res;
         }
     }
-    if (! trimmed.empty () && trimmed.size () <= 12)
+    int64_t plainId = 0;
+    if (ParsePositiveId (trimmed, plainId))
     {
-        int64_t id = 0;
-        bool allDigits = true;
-        for (const wchar_t c : trimmed)
-        {
-            if (! IsDigit (c))
-            {
-                allDigits = false;
-                break;
-            }
-            id = id * 10 + (c - L'0');
-        }
-        if (allDigits && id > 0)
-        {
-            res.ok = true;
-            res.songId = id;
-            return res;
-        }
+        res.ok = true;
+        res.songId = plainId;
+        return res;
     }
-    res.error = urls.empty () ? L"未在文本中找到链接"
-                              : L"不是网易云音乐单曲链接（仅支持单曲，不含歌单/专辑）";
+    if (invalidSongId)
+        res.error = L"曲目编号无效：id 必须为大于 0 的十进制整数";
+    else if (sawSongHost)
+        res.error = L"不是网易云音乐单曲链接（仅支持单曲，不含歌单/专辑）";
+    else
+        res.error = urls.empty () ? L"未在文本中找到链接"
+                                  : L"不是网易云音乐单曲链接（仅支持单曲，不含歌单/专辑）";
     return res;
 }
 
@@ -418,9 +544,9 @@ bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring&
         error = L"已取消";
         return false;
     }
-    Http::Result r2 = Http::Get (ApiBase () + L"/api/song/detail/?id=" + idText + L"&ids=%5B" + idText +
-                                     L"%5D",
-                                 ApiHeaders (config), 2u << 20, true, cancel);
+    Http::Result r2 = Http::GetWithPolicy (ApiBase () + L"/api/song/detail/?id=" + idText + L"&ids=%5B" + idText +
+                                              L"%5D",
+                                          ApiHeaders (config), 2u << 20, Http::ApiRedirectPolicy (), cancel);
     if (r2.cancelled)
     {
         error = L"已取消";
@@ -469,9 +595,9 @@ bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::
         error = L"已取消";
         return false;
     }
-    Http::Result r2 = Http::Get (ApiBase () + L"/api/song/enhance/player/url?ids=%5B" + idText + L"%5D&br=" +
-                                     std::to_wstring (br),
-                                 ApiHeaders (config), 1u << 20, true, cancel);
+    Http::Result r2 = Http::GetWithPolicy (ApiBase () + L"/api/song/enhance/player/url?ids=%5B" + idText + L"%5D&br=" +
+                                              std::to_wstring (br),
+                                          ApiHeaders (config), 1u << 20, Http::ApiRedirectPolicy (), cancel);
     if (r2.cancelled)
     {
         error = L"已取消";

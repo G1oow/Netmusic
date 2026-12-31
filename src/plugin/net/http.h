@@ -57,16 +57,68 @@ std::wstring SetCookieValue (const Result& result, const wchar_t* name);
 
 std::wstring UserAgent ();
 
+// Absolute http(s) URL parser shared by the redirect policy and the share-link validator:
+// lower-case scheme/host, default port (80/443), no userinfo, no whitespace/control chars.
+// Rejects every non-http(s) scheme.
+struct UrlParts
+{
+    std::wstring scheme;   // "http" / "https"
+    std::wstring host;     // lower-case host without brackets
+    int port = 0;
+    std::wstring path;     // without query/fragment
+    std::wstring query;    // without '?'
+    std::wstring fragment; // without '#'
+};
+bool ParseUrl (const std::wstring& url, UrlParts& out);
+
+// Manual redirect policy: WinHTTP's automatic REDIRECT_POLICY_ALWAYS is never used, so every
+// hop is checked before the next request is sent.
+struct RedirectPolicy
+{
+    int maxRedirects = 0;              // 0 = do not follow; the 3xx response is returned as-is
+    bool forbidHttpsDowngrade = false; // refuse https -> http redirects
+    bool requireHttps = false;         // every URL of the chain (initial one included) must be https
+};
+
+// Named policies: API requests carry the session cookie, so they must never downgrade to
+// http; short-link resolution only follows https redirects; downloads/covers (no cookie)
+// follow plain redirects.
+RedirectPolicy SafeRedirectPolicy ();      // {5, false, false}
+RedirectPolicy ApiRedirectPolicy ();       // {5, true, false}
+RedirectPolicy HttpsOnlyRedirectPolicy (); // {5, true, true}
+
+// One redirect hop decision (exposed for tests). crossOrigin is true when scheme, host or
+// port changes; the caller then strips Cookie/Authorization headers before the next hop.
+enum class RedirectAction
+{
+    Follow,
+    Refuse,
+};
+struct RedirectCheck
+{
+    RedirectAction action = RedirectAction::Refuse;
+    bool crossOrigin = false;
+    std::wstring target; // absolute target URL
+    std::wstring reason; // human-readable refusal reason
+};
+RedirectCheck CheckRedirect (const std::wstring& currentUrl, const std::wstring& location,
+                             const RedirectPolicy& policy);
+
 // Buffered GET. When followRedirects is false the redirect itself is returned (status 3xx).
 // receiveTimeoutMs <= 0 uses the default receive timeout (15 s).
 Result Get (const std::wstring& url, const std::wstring& headers, size_t maxBytes, bool followRedirects = true,
             const CancelToken* cancel = nullptr, int receiveTimeoutMs = 0);
 
-// Buffered POST with Content-Type: application/x-www-form-urlencoded.
+// Same as Get with an explicit manual redirect policy.
+Result GetWithPolicy (const std::wstring& url, const std::wstring& headers, size_t maxBytes,
+                      const RedirectPolicy& policy, const CancelToken* cancel = nullptr, int receiveTimeoutMs = 0);
+
+// Buffered POST with Content-Type: application/x-www-form-urlencoded. Redirects are followed
+// with ApiRedirectPolicy(): cross-origin hops drop the Cookie header, https -> http is refused.
 Result PostForm (const std::wstring& url, const std::wstring& headers, const std::string& body, size_t maxBytes,
                  const CancelToken* cancel = nullptr, int receiveTimeoutMs = 0);
 
-// Resolves the final URL after following redirects without keeping the body.
+// Resolves the final URL after following up to 5 https-only redirects without keeping the body.
 std::wstring ResolveFinalUrl (const std::wstring& url, const std::wstring& headers, std::wstring* error = nullptr,
                               const CancelToken* cancel = nullptr);
 
