@@ -39,12 +39,15 @@ public:
 
 private:
     void Log (const std::wstring& line);
+    void OnNativeDestroyed ();
 
-    std::unique_ptr<NativeUi> ui_;
     std::wstring logPath_;
     bool comInitialized_ = false;
+    bool deferredRemoved_ = false;
     int lastWidth_ = -1;
     int lastHeight_ = -1;
+    // Declared last so a deferred teardown still sees logPath_ while shutting down.
+    std::unique_ptr<NativeUi> ui_;
 };
 
 } // namespace Netmusic

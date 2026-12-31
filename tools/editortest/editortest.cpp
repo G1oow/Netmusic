@@ -50,8 +50,12 @@ constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
 constexpr UINT kMsgZoom = WM_APP + 0x64;
 constexpr UINT kMsgPage = WM_APP + 0x66;
 constexpr UINT kMsgBeatTest = WM_APP + 0x67;
+constexpr UINT kMsgLinkEnter = WM_APP + 0x65;
 constexpr UINT kMsgQr = WM_APP + 0x68;
 constexpr UINT kMsgQrTest = WM_APP + 0x69;
+constexpr UINT kMsgFaultTest = WM_APP + 0x6A;
+constexpr UINT kMsgQrStart = WM_APP + 0x6B;
+constexpr UINT kMsgMsgStats = WM_APP + 0x6C;
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -1398,6 +1402,290 @@ int main ()
         }
     }
     std::filesystem::remove_all (dragDir, ec);
+
+    // ---- T02: lifecycle hardening (exception containment, cascade destroy, leak-free posts) ----
+    if (children.host)
+    {
+        const std::string zhResolve = WideToUtf8 (L"后台任务异常");
+        const std::string zhBeat = WideToUtf8 (L"节拍分析发生异常");
+        const std::string zhQr = WideToUtf8 (L"获取二维码时发生异常");
+        auto logSince = [&] (size_t from) {
+            const std::string l = readLog ();
+            return l.size () > from ? l.substr (from) : std::string ();
+        };
+        auto waitLog = [&] (size_t from, const std::string& needle, int ms) {
+            return PumpUntil ([&] () { return logSince (from).find (needle) != std::string::npos; }, ms);
+        };
+
+        // 1) Resolve worker throws std::exception / unknown: caught at the thread entry.
+        size_t t0 = readLog ().size ();
+        SendMessageW (children.host, kMsgFaultTest, 11, 0);
+        SetWindowTextW (children.linkEdit, L"https://music.163.com/song?id=1333340512");
+        SendMessageW (children.host, kMsgLinkEnter, 0, 0);
+        check (waitLog (t0, "event=worker-exception site=resolve kind=std", 5000),
+               "resolve worker std exception is caught (host survives)");
+        check (waitLog (t0, zhResolve, 5000), "resolve worker std exception shows a Chinese failure banner");
+        check (waitLog (t0, "event=fetchResult ok=0", 5000),
+               "resolve worker std exception resolves into a failure result");
+
+        t0 = readLog ().size ();
+        SendMessageW (children.host, kMsgFaultTest, 12, 0);
+        SendMessageW (children.host, kMsgLinkEnter, 0, 0);
+        check (waitLog (t0, "event=worker-exception site=resolve kind=unknown", 5000),
+               "resolve worker unknown exception is caught (host survives)");
+        check (waitLog (t0, zhResolve, 5000), "resolve worker unknown exception shows a Chinese failure banner");
+        check (waitLog (t0, "event=fetchResult ok=0", 5000),
+               "resolve worker unknown exception resolves into a failure result");
+        SetWindowTextW (children.linkEdit, L"");
+        SendMessageW (children.host, WM_KEYDOWN, VK_ESCAPE, 0);
+        PumpFor (60);
+
+        // 2) Beat worker throws std::exception / unknown.
+        const std::filesystem::path faultDir = sandbox.cacheDir / L"_editortest_fault";
+        const std::filesystem::path faultWav = faultDir / L"fault-120.wav";
+        std::filesystem::remove_all (faultDir, ec);
+        check (TestWav::Write (faultWav, 120.0, 0, false, 4.0), "synthetic WAV generated for exception tests");
+        const std::wstring faultPath = faultWav.wstring ();
+        t0 = readLog ().size ();
+        SendMessageW (children.host, kMsgFaultTest, 21, 0);
+        SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (faultPath.c_str ()));
+        check (waitLog (t0, "event=worker-exception site=beat kind=std", 5000),
+               "beat worker std exception is caught (host survives)");
+        check (waitLog (t0, "event=analysis ok=0 error=" + zhBeat, 5000),
+               "beat worker std exception shows a Chinese analysis error");
+        t0 = readLog ().size ();
+        SendMessageW (children.host, kMsgFaultTest, 22, 0);
+        SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (faultPath.c_str ()));
+        check (waitLog (t0, "event=worker-exception site=beat kind=unknown", 5000),
+               "beat worker unknown exception is caught (host survives)");
+        check (waitLog (t0, "event=analysis ok=0 error=" + zhBeat, 5000),
+               "beat worker unknown exception shows a Chinese analysis error");
+        SendMessageW (children.host, kMsgBeatTest, 0, 0);
+        PumpFor (80);
+
+        // 3) QR worker throws std::exception / unknown.
+        t0 = readLog ().size ();
+        SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+        PumpFor (400);
+        SendMessageW (children.host, kMsgFaultTest, 41, 0);
+        SendMessageW (children.host, kMsgQrStart, 0, 0);
+        check (waitLog (t0, "event=worker-exception site=qr kind=std", 5000),
+               "QR worker std exception is caught (host survives)");
+        check (waitLog (t0, "event=qr-key ok=0 error=" + zhQr, 5000),
+               "QR worker std exception shows a Chinese QR error");
+        t0 = readLog ().size ();
+        SendMessageW (children.host, kMsgFaultTest, 42, 0);
+        SendMessageW (children.host, kMsgQrStart, 0, 0);
+        check (waitLog (t0, "event=worker-exception site=qr kind=unknown", 5000),
+               "QR worker unknown exception is caught (host survives)");
+        check (waitLog (t0, "event=qr-key ok=0 error=" + zhQr, 5000),
+               "QR worker unknown exception shows a Chinese QR error");
+        SendMessageW (children.host, kMsgQrTest, 0, 0);
+        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+        PumpFor (450);
+
+        // 4) UI main dispatch entry catches std::exception and unknown exceptions.
+        t0 = readLog ().size ();
+        SendMessageW (children.host, kMsgFaultTest, 51, 0);
+        check (waitLog (t0, "event=ui-exception kind=std", 2000), "UI dispatch std exception is caught");
+        t0 = readLog ().size ();
+        SendMessageW (children.host, kMsgFaultTest, 52, 0);
+        check (waitLog (t0, "event=ui-exception kind=unknown", 2000), "UI dispatch unknown exception is caught");
+        t0 = readLog ().size ();
+        SendMessageW (children.host, kMsgSnapshot, 0, 0);
+        check (waitLog (t0, "event=snapshot ok=1", 2000), "UI still renders after dispatch exceptions");
+        check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
+               "no posted message payload stays live after exception paths");
+
+        auto openAuxView = [&] (HWND host, IComponent*& comp, IEditController*& ctrl, IPlugView*& view) -> bool {
+            comp = nullptr;
+            ctrl = nullptr;
+            view = nullptr;
+            if (! host)
+                return false;
+            if (factory->createInstance (audioUid, IComponent::iid, reinterpret_cast<void**> (&comp)) != kResultOk ||
+                ! comp)
+                return false;
+            comp->initialize (nullptr);
+            comp->queryInterface (IEditController::iid, reinterpret_cast<void**> (&ctrl));
+            if (! ctrl)
+            {
+                comp->terminate ();
+                comp->release ();
+                comp = nullptr;
+                return false;
+            }
+            view = ctrl->createView ("editor");
+            if (! view)
+            {
+                ctrl->release ();
+                ctrl = nullptr;
+                comp->terminate ();
+                comp->release ();
+                comp = nullptr;
+                return false;
+            }
+            if (view->attached (host, kPlatformTypeHWND) != kResultOk)
+            {
+                view->release ();
+                view = nullptr;
+                ctrl->release ();
+                ctrl = nullptr;
+                comp->terminate ();
+                comp->release ();
+                comp = nullptr;
+                return false;
+            }
+            return true;
+        };
+        auto closeAuxView = [&] (IComponent*& comp, IEditController*& ctrl, IPlugView*& view) {
+            if (view)
+            {
+                view->removed ();
+                view->release ();
+                view = nullptr;
+            }
+            if (ctrl)
+            {
+                ctrl->release ();
+                ctrl = nullptr;
+            }
+            if (comp)
+            {
+                comp->terminate ();
+                comp->release ();
+                comp = nullptr;
+            }
+        };
+
+        // 5) Cascade destroy of the host window while QR polling is in progress, then removed().
+        {
+            TestHttp::Server qrServer;
+            TestHttp::Response keyResp;
+            keyResp.status = 200;
+            keyResp.body = "{\"code\":200,\"unikey\":\"4aa71c2e-506e-45d6-8251-a93bbaf70277\"}";
+            qrServer.Route ("/api/login/qrcode/unikey", keyResp);
+            TestHttp::Response pollResp;
+            pollResp.status = 200;
+            pollResp.body = "{\"code\":801,\"message\":\"waiting\"}";
+            pollResp.delayMs = 20;
+            qrServer.Route ("/api/login/qrcode/client/login", pollResp);
+            const bool serverOk = qrServer.Start ();
+            check (serverOk, "local QR HTTP server started for polling test");
+
+            wchar_t prevApi[2048] {};
+            const DWORD prevApiLen = GetEnvironmentVariableW (L"NETMUSIC_API_BASE", prevApi, 2048);
+            const bool hadPrevApi = prevApiLen > 0 && prevApiLen < 2048;
+            const std::wstring prevApiValue = hadPrevApi ? std::wstring (prevApi, prevApiLen) : std::wstring ();
+            if (serverOk)
+                SetEnvironmentVariableW (L"NETMUSIC_API_BASE", qrServer.BaseUrl ().c_str ());
+
+            HWND pollHost = CreateWindowExW (0, L"NetmusicEditorTestHost", L"Netmusic poll host", WS_OVERLAPPEDWINDOW,
+                                             CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr,
+                                             GetModuleHandleW (nullptr), nullptr);
+            IComponent* pollComp = nullptr;
+            IEditController* pollCtrl = nullptr;
+            IPlugView* pollView = nullptr;
+            const bool pollAttached = openAuxView (pollHost, pollComp, pollCtrl, pollView);
+            check (pollAttached, "polling host: editor view attached");
+            if (pollAttached)
+            {
+                HWND pollNative = nullptr;
+                for (int i = 0; i < 60 && ! pollNative; ++i)
+                {
+                    PumpFor (40);
+                    pollNative = CollectChildren (pollHost).host;
+                }
+                check (pollNative != nullptr, "polling host: native UI window created");
+                if (pollNative)
+                {
+                    const size_t p0 = readLog ().size ();
+                    SendMessageW (pollNative, kMsgOpenSettings, 1, 0);
+                    PumpFor (400);
+                    SendMessageW (pollNative, kMsgQrStart, 0, 0);
+                    check (waitLog (p0, "event=qr-key ok=1", 5000),
+                           "polling host: QR key fetched from local test server");
+                    bool loginPoll = false;
+                    const bool polled = PumpUntil (
+                        [&] () {
+                            const auto reqs = qrServer.Requests ();
+                            for (const auto& req : reqs)
+                                if (req.target.find ("/api/login/qrcode/client/login") == 0)
+                                    loginPoll = true;
+                            return loginPoll;
+                        },
+                        6000);
+                    check (polled && loginPoll, "polling host: QR status polling is in progress");
+                    DestroyWindow (pollHost); // cascades to the plugin child window, no removed() first
+                    pollHost = nullptr;
+                    PumpFor (60);
+                    check (pollView->removed () == kResultOk,
+                           "cascade destroy: removed() after host DestroyWindow returns ok");
+                    check (pollView->removed () == kResultOk,
+                           "cascade destroy: repeated removed() is idempotent");
+                    check (logSince (p0).find ("event=shutdown") != std::string::npos,
+                           "cascade destroy: WM_NCDESTROY ran the unified shutdown");
+                    check (logSince (p0).find ("event=detached") != std::string::npos,
+                           "cascade destroy: removed() logs detached after cascade teardown");
+                }
+            }
+            if (pollHost)
+                DestroyWindow (pollHost);
+            closeAuxView (pollComp, pollCtrl, pollView);
+            if (hadPrevApi)
+                SetEnvironmentVariableW (L"NETMUSIC_API_BASE", prevApiValue.c_str ());
+            else
+                SetEnvironmentVariableW (L"NETMUSIC_API_BASE", nullptr);
+            qrServer.Stop ();
+            check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
+                   "no posted payload leaks after cascade destroy during QR polling");
+        }
+
+        // 6) Stress: close the host while a background worker is posting messages; every failed
+        // post / dropped queue payload must be released.
+        for (int iteration = 0; iteration < 3; ++iteration)
+        {
+            HWND stressHost = CreateWindowExW (0, L"NetmusicEditorTestHost", L"Netmusic stress host",
+                                               WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr,
+                                               nullptr, GetModuleHandleW (nullptr), nullptr);
+            IComponent* stressComp = nullptr;
+            IEditController* stressCtrl = nullptr;
+            IPlugView* stressView = nullptr;
+            if (! openAuxView (stressHost, stressComp, stressCtrl, stressView))
+            {
+                check (false, "stress host: editor view attached");
+                if (stressHost)
+                    DestroyWindow (stressHost);
+                closeAuxView (stressComp, stressCtrl, stressView);
+                continue;
+            }
+            HWND stressNative = nullptr;
+            for (int i = 0; i < 60 && ! stressNative; ++i)
+            {
+                PumpFor (30);
+                stressNative = CollectChildren (stressHost).host;
+            }
+            if (stressNative)
+            {
+                SendMessageW (stressNative, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (faultPath.c_str ()));
+                DestroyWindow (stressHost);
+                stressHost = nullptr;
+                check (stressView->removed () == kResultOk,
+                       "stress host: removed() after closing during background post");
+                closeAuxView (stressComp, stressCtrl, stressView);
+            }
+            else
+            {
+                check (false, "stress host: native UI window created");
+                if (stressHost)
+                    DestroyWindow (stressHost);
+                closeAuxView (stressComp, stressCtrl, stressView);
+            }
+        }
+        check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
+               "no posted message payload leaks when closing during concurrent posts");
+        std::filesystem::remove_all (faultDir, ec);
+    }
 
     check (view->removed () == kResultOk, "view->removed()");
     view->release ();

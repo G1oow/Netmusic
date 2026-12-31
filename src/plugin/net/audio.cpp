@@ -20,14 +20,69 @@ namespace Netmusic::Audio {
 namespace {
 
 template <typename T>
-void SafeRelease (T*& p)
+class ComHolder
 {
-    if (p)
+public:
+    ComHolder () = default;
+    ~ComHolder () { Reset (); }
+    ComHolder (const ComHolder&) = delete;
+    ComHolder& operator= (const ComHolder&) = delete;
+
+    T* Get () const { return p_; }
+    T* operator-> () const { return p_; }
+    explicit operator bool () const { return p_ != nullptr; }
+
+    void Reset (T* p = nullptr)
     {
-        p->Release ();
-        p = nullptr;
+        if (p_)
+            p_->Release ();
+        p_ = p;
     }
-}
+    T** Put ()
+    {
+        Reset ();
+        return &p_;
+    }
+
+private:
+    T* p_ = nullptr;
+};
+
+class CoInitGuard
+{
+public:
+    explicit CoInitGuard (DWORD model)
+    {
+        initialized_ = SUCCEEDED (CoInitializeEx (nullptr, model));
+    }
+    ~CoInitGuard ()
+    {
+        if (initialized_)
+            CoUninitialize ();
+    }
+    CoInitGuard (const CoInitGuard&) = delete;
+    CoInitGuard& operator= (const CoInitGuard&) = delete;
+
+private:
+    bool initialized_ = false;
+};
+
+class MfStartupGuard
+{
+public:
+    MfStartupGuard () { ok_ = SUCCEEDED (MFStartup (MF_VERSION, MFSTARTUP_LITE)); }
+    ~MfStartupGuard ()
+    {
+        if (ok_)
+            MFShutdown ();
+    }
+    bool ok () const { return ok_; }
+    MfStartupGuard (const MfStartupGuard&) = delete;
+    MfStartupGuard& operator= (const MfStartupGuard&) = delete;
+
+private:
+    bool ok_ = false;
+};
 
 // Linear-interpolation resampler that keeps only a small carry buffer, so a long track never
 // needs a second full-length buffer at the source rate.
@@ -109,19 +164,16 @@ bool DecodeMono (const std::wstring& path, int targetRate, Pcm& out, std::wstrin
         return false;
     }
 
-    const HRESULT coHr = CoInitializeEx (nullptr, COINIT_MULTITHREADED);
-    const bool coInitialized = SUCCEEDED (coHr);
-    if (FAILED (MFStartup (MF_VERSION, MFSTARTUP_LITE)))
+    CoInitGuard co (COINIT_MULTITHREADED);
+    MfStartupGuard mf;
+    if (! mf.ok ())
     {
         error = L"Media Foundation 初始化失败（系统缺少媒体组件）";
-        if (coInitialized)
-            CoUninitialize ();
         return false;
     }
 
     bool ok = false;
-    IMFSourceReader* reader = nullptr;
-    IMFMediaType* pcmType = nullptr;
+    ComHolder<IMFSourceReader> reader;
     Resampler resampler (44100, targetRate);
 
     auto fail = [&] (const wchar_t* msg) {
@@ -130,7 +182,7 @@ bool DecodeMono (const std::wstring& path, int targetRate, Pcm& out, std::wstrin
         ok = false;
     };
 
-    HRESULT hr = MFCreateSourceReaderFromURL (path.c_str (), nullptr, &reader);
+    HRESULT hr = MFCreateSourceReaderFromURL (path.c_str (), nullptr, reader.Put ());
     if (FAILED (hr) || ! reader)
     {
         fail (L"无法打开音频文件（Media Foundation 无法识别该格式）");
@@ -140,17 +192,18 @@ bool DecodeMono (const std::wstring& path, int targetRate, Pcm& out, std::wstrin
         reader->SetStreamSelection (static_cast<DWORD> (MF_SOURCE_READER_ALL_STREAMS), FALSE);
         reader->SetStreamSelection (static_cast<DWORD> (MF_SOURCE_READER_FIRST_AUDIO_STREAM), TRUE);
 
-        IMFMediaType* nativeType = nullptr;
         UINT32 nativeRate = 0;
         UINT32 nativeChannels = 0;
-        if (SUCCEEDED (reader->GetNativeMediaType (static_cast<DWORD> (MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0,
-                                                  &nativeType)) &&
-            nativeType)
         {
-            nativeType->GetUINT32 (MF_MT_AUDIO_SAMPLES_PER_SECOND, &nativeRate);
-            nativeType->GetUINT32 (MF_MT_AUDIO_NUM_CHANNELS, &nativeChannels);
+            ComHolder<IMFMediaType> nativeType;
+            if (SUCCEEDED (reader->GetNativeMediaType (static_cast<DWORD> (MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0,
+                                                       nativeType.Put ())) &&
+                nativeType)
+            {
+                nativeType->GetUINT32 (MF_MT_AUDIO_SAMPLES_PER_SECOND, &nativeRate);
+                nativeType->GetUINT32 (MF_MT_AUDIO_NUM_CHANNELS, &nativeChannels);
+            }
         }
-        SafeRelease (nativeType);
         if (nativeRate == 0)
             nativeRate = 44100;
         if (nativeChannels == 0)
@@ -158,7 +211,8 @@ bool DecodeMono (const std::wstring& path, int targetRate, Pcm& out, std::wstrin
 
         // Ask the decoder for 16-bit PCM at the file's own rate/channel layout; downmix and
         // resampling happen here so the decoder never has to convert the sample rate.
-        if (SUCCEEDED (MFCreateMediaType (&pcmType)) && pcmType)
+        ComHolder<IMFMediaType> pcmType;
+        if (SUCCEEDED (MFCreateMediaType (pcmType.Put ())) && pcmType)
         {
             pcmType->SetGUID (MF_MT_MAJOR_TYPE, MFMediaType_Audio);
             pcmType->SetGUID (MF_MT_SUBTYPE, MFAudioFormat_PCM);
@@ -170,9 +224,9 @@ bool DecodeMono (const std::wstring& path, int targetRate, Pcm& out, std::wstrin
             pcmType->SetUINT32 (MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
         }
         hr = pcmType ? reader->SetCurrentMediaType (static_cast<DWORD> (MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr,
-                                                    pcmType)
+                                                    pcmType.Get ())
                      : E_FAIL;
-        SafeRelease (pcmType);
+        pcmType.Reset ();
         if (FAILED (hr))
         {
             fail (L"音频解码失败（不支持该音频编码）");
@@ -184,9 +238,9 @@ bool DecodeMono (const std::wstring& path, int targetRate, Pcm& out, std::wstrin
             UINT32 rate = nativeRate;
             bool isFloat = false;
             auto refreshType = [&] () {
-                IMFMediaType* cur = nullptr;
+                ComHolder<IMFMediaType> cur;
                 if (SUCCEEDED (reader->GetCurrentMediaType (static_cast<DWORD> (MF_SOURCE_READER_FIRST_AUDIO_STREAM),
-                                                           &cur)) &&
+                                                            cur.Put ())) &&
                     cur)
                 {
                     GUID sub {};
@@ -196,7 +250,6 @@ bool DecodeMono (const std::wstring& path, int targetRate, Pcm& out, std::wstrin
                     cur->GetUINT32 (MF_MT_AUDIO_NUM_CHANNELS, &channels);
                     cur->GetUINT32 (MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
                 }
-                SafeRelease (cur);
             };
             refreshType ();
             resampler = Resampler (static_cast<int> (rate > 0 ? rate : nativeRate), targetRate);
@@ -217,31 +270,37 @@ bool DecodeMono (const std::wstring& path, int targetRate, Pcm& out, std::wstrin
 
                 DWORD flags = 0;
                 LONGLONG timestamp = 0;
-                IMFSample* sample = nullptr;
+                ComHolder<IMFSample> sample;
                 hr = reader->ReadSample (static_cast<DWORD> (MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &flags,
-                                         &timestamp, &sample);
+                                         &timestamp, sample.Put ());
                 if (FAILED (hr))
                 {
                     fatal = true;
                     break;
                 }
                 if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
-                {
-                    SafeRelease (sample);
                     break;
-                }
                 if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)
                     refreshType ();
                 if (! sample)
                     continue;
 
-                IMFMediaBuffer* buffer = nullptr;
-                if (SUCCEEDED (sample->ConvertToContiguousBuffer (&buffer)) && buffer)
+                ComHolder<IMFMediaBuffer> buffer;
+                if (SUCCEEDED (sample->ConvertToContiguousBuffer (buffer.Put ())) && buffer)
                 {
                     BYTE* data = nullptr;
                     DWORD length = 0;
                     if (SUCCEEDED (buffer->Lock (&data, nullptr, &length)) && data)
                     {
+                        struct UnlockGuard
+                        {
+                            IMFMediaBuffer* buffer;
+                            ~UnlockGuard ()
+                            {
+                                if (buffer)
+                                    buffer->Unlock ();
+                            }
+                        } unlock {buffer.Get ()};
                         const UINT32 bytesPerSample = bits / 8;
                         const UINT32 frameBytes = bytesPerSample * channels;
                         if (bytesPerSample >= 2 && frameBytes > 0)
@@ -259,11 +318,8 @@ bool DecodeMono (const std::wstring& path, int targetRate, Pcm& out, std::wstrin
                             if (frames > 0)
                                 resampler.Append (scratch.data (), frames);
                         }
-                        buffer->Unlock ();
                     }
-                    SafeRelease (buffer);
                 }
-                SafeRelease (sample);
             }
             if (cancelled)
                 fail (L"已取消");
@@ -275,11 +331,6 @@ bool DecodeMono (const std::wstring& path, int targetRate, Pcm& out, std::wstrin
                 ok = true;
         }
     }
-
-    SafeRelease (reader);
-    MFShutdown ();
-    if (coInitialized)
-        CoUninitialize ();
 
     if (ok)
     {

@@ -15,7 +15,8 @@ namespace Netmusic {
 class NativeUi
 {
 public:
-    explicit NativeUi (std::function<void (const std::wstring&)> logger);
+    explicit NativeUi (std::function<void (const std::wstring&)> logger,
+                       std::function<void ()> onDestroyed = {});
     ~NativeUi ();
 
     NativeUi (const NativeUi&) = delete;
@@ -23,7 +24,8 @@ public:
 
     // Creates the child window inside parent and initializes UI state.
     bool Create (HWND parent, int widthPx, int heightPx);
-    void Destroy ();
+    // Returns false while an OLE drag modal loop defers teardown; onDestroyed runs later.
+    bool Destroy ();
     void Resize (int widthPx, int heightPx);
     void Focus ();
     HWND Hwnd () const;

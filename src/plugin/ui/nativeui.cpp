@@ -26,11 +26,13 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -51,6 +53,9 @@ constexpr UINT kMsgPage = WM_APP + 0x66;      // test hook: wp = page index (0 =
 constexpr UINT kMsgBeatTest = WM_APP + 0x67;  // test hook: wp=1 -> track from lp (audio path) + analyze
 constexpr UINT kMsgQr = WM_APP + 0x68;      // worker -> UI: QR login key/status payload (QrMsg*)
 constexpr UINT kMsgQrTest = WM_APP + 0x69;  // test hook: wp = QR scenario (0..5), lp = optional text
+constexpr UINT kMsgFaultTest = WM_APP + 0x6A; // test hook: wp = site*10 + kind (1 std, 2 unknown); site 5 = UI dispatch
+constexpr UINT kMsgQrStart = WM_APP + 0x6B;   // test hook: start the real QR login thread
+constexpr UINT kMsgMsgStats = WM_APP + 0x6C;  // test hook: live posted-message payload count
 constexpr UINT_PTR kTimerDrawer = 1;
 constexpr UINT_PTR kTimerProgress = 2;
 constexpr UINT_PTR kTimerSync = 3;
@@ -99,6 +104,25 @@ public:
 
 private:
     T* p_ = nullptr;
+};
+
+class CoInitGuard
+{
+public:
+    explicit CoInitGuard (DWORD model)
+    {
+        initialized_ = SUCCEEDED (CoInitializeEx (nullptr, model));
+    }
+    ~CoInitGuard ()
+    {
+        if (initialized_)
+            CoUninitialize ();
+    }
+    CoInitGuard (const CoInitGuard&) = delete;
+    CoInitGuard& operator= (const CoInitGuard&) = delete;
+
+private:
+    bool initialized_ = false;
 };
 
 D2D1_COLOR_F Hex (unsigned rgb, float alpha = 1.0f)
@@ -618,33 +642,33 @@ bool DecodeImageBytes (const std::string& bytes, std::vector<uint32_t>& pixels, 
 {
     if (bytes.empty ())
         return false;
-    const HRESULT coHr = CoInitializeEx (nullptr, COINIT_MULTITHREADED);
-    const bool coInit = SUCCEEDED (coHr);
-    IWICImagingFactory* wic = nullptr;
-    IWICStream* stream = nullptr;
-    IWICBitmapDecoder* decoder = nullptr;
-    IWICBitmapFrameDecode* frame = nullptr;
-    IWICFormatConverter* converter = nullptr;
+    CoInitGuard co (COINIT_MULTITHREADED);
+    Com<IWICImagingFactory> wic;
+    Com<IWICStream> stream;
+    Com<IWICBitmapDecoder> decoder;
+    Com<IWICBitmapFrameDecode> frame;
+    Com<IWICFormatConverter> converter;
     bool ok = false;
     do
     {
         if (FAILED (CoCreateInstance (CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                      __uuidof (IWICImagingFactory), reinterpret_cast<void**> (&wic))) ||
+                                      __uuidof (IWICImagingFactory), reinterpret_cast<void**> (wic.Put ()))) ||
             ! wic)
             break;
-        if (FAILED (wic->CreateStream (&stream)) || ! stream)
+        if (FAILED (wic->CreateStream (stream.Put ())) || ! stream)
             break;
         if (FAILED (stream->InitializeFromMemory (reinterpret_cast<BYTE*> (const_cast<char*> (bytes.data ())),
                                                   static_cast<DWORD> (bytes.size ()))))
             break;
-        if (FAILED (wic->CreateDecoderFromStream (stream, nullptr, WICDecodeMetadataCacheOnLoad, &decoder)) || ! decoder)
+        if (FAILED (wic->CreateDecoderFromStream (stream.Get (), nullptr, WICDecodeMetadataCacheOnLoad, decoder.Put ())) ||
+            ! decoder)
             break;
-        if (FAILED (decoder->GetFrame (0, &frame)) || ! frame)
+        if (FAILED (decoder->GetFrame (0, frame.Put ())) || ! frame)
             break;
-        if (FAILED (wic->CreateFormatConverter (&converter)) || ! converter)
+        if (FAILED (wic->CreateFormatConverter (converter.Put ())) || ! converter)
             break;
-        if (FAILED (converter->Initialize (frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
-                                           WICBitmapPaletteTypeCustom)))
+        if (FAILED (converter->Initialize (frame.Get (), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr,
+                                           0.0, WICBitmapPaletteTypeCustom)))
             break;
         UINT w = 0, h = 0;
         if (FAILED (converter->GetSize (&w, &h)) || w == 0 || h == 0 || w > 4096 || h > 4096 ||
@@ -661,18 +685,6 @@ bool DecodeImageBytes (const std::string& bytes, std::vector<uint32_t>& pixels, 
         outH = static_cast<int> (h);
         ok = true;
     } while (false);
-    if (converter)
-        converter->Release ();
-    if (frame)
-        frame->Release ();
-    if (decoder)
-        decoder->Release ();
-    if (stream)
-        stream->Release ();
-    if (wic)
-        wic->Release ();
-    if (coInit)
-        CoUninitialize ();
     return ok;
 }
 
@@ -1147,6 +1159,39 @@ struct QrMsg
     Netease::QrCheck check;
 };
 
+// Test-mode bookkeeping: every posted payload is allocated/freed through these helpers so the
+// host test can assert that failed posts and dropped queues never leak payloads.
+std::atomic<int> gLiveWorkerPayloads {0};
+std::atomic<int> gLiveQrPayloads {0};
+
+WorkerMsg* NewWorkerMsg ()
+{
+    gLiveWorkerPayloads.fetch_add (1, std::memory_order_relaxed);
+    return new WorkerMsg ();
+}
+
+void FreeWorkerMsg (WorkerMsg* m)
+{
+    if (! m)
+        return;
+    delete m;
+    gLiveWorkerPayloads.fetch_sub (1, std::memory_order_relaxed);
+}
+
+QrMsg* NewQrMsg ()
+{
+    gLiveQrPayloads.fetch_add (1, std::memory_order_relaxed);
+    return new QrMsg ();
+}
+
+void FreeQrMsg (QrMsg* m)
+{
+    if (! m)
+        return;
+    delete m;
+    gLiveQrPayloads.fetch_sub (1, std::memory_order_relaxed);
+}
+
 } // namespace
 
 enum Widget
@@ -1199,6 +1244,14 @@ struct NativeUi::Impl
     HBRUSH brushElevated = nullptr;
     HBRUSH brushSel = nullptr;
     std::function<void (const std::wstring&)> log;
+    std::function<void ()> onDestroyed;
+    // Teardown state: core cleanup runs exactly once whichever path drives it (Destroy,
+    // WM_NCDESTROY cascade, or the deferred completion after an OLE drag modal loop).
+    bool destroying_ = false;
+    bool destroyed_ = false;
+    bool coreShutdownDone_ = false;
+    bool destroyPending_ = false;
+    std::atomic<int> testFault_ {0}; // test-mode fault injection: site*10 + kind
     UiGraphics gfx;
     ID2D1StrokeStyle* dashStyle = nullptr;
 
@@ -1388,13 +1441,21 @@ struct NativeUi::Impl
     D2D1_RECT_F rClearCacheBtn {};
     D2D1_RECT_F rSaveStatus {};
 
-    explicit Impl (std::function<void (const std::wstring&)> logger) : log (std::move (logger))
+    explicit Impl (std::function<void (const std::wstring&)> logger, std::function<void ()> destroyedCb = {})
+        : log (std::move (logger)), onDestroyed (std::move (destroyedCb))
     {
         cookieHint = L"用于获取无损 FLAC（需黑胶 VIP）。可粘贴完整 Cookie、MUSIC_U=... 或裸 token。以明文保存在本机 .runtime\\config.json，不会上传。";
         qualityHint = L"无 VIP 时自动降级为 320k MP3；始终保留网易云原格式，不转 WAV。";
         fontHint = L"列表来自系统字体枚举（EnumFontFamiliesExW）。";
     }
-    ~Impl () { Destroy (); }
+    ~Impl ()
+    {
+        // Destructor is the last-resort entry to the same single Destroy() path: never defer
+        // on a drag here, and guarantee every std::thread member is joined before destruction.
+        dragging = false;
+        destroying_ = false;
+        Destroy ();
+    }
 
     void Log (const std::wstring& line)
     {
@@ -1409,20 +1470,33 @@ struct NativeUi::Impl
     std::unordered_set<const void*> liveWorkerMsgs;
     std::unordered_set<const void*> liveQrMsgs;
 
-    void PostWorkerMsg (WorkerMsg* m)
+    // Worker threads capture their target HWND at creation and pass it in here; the mutable
+    // hwnd member is never read off the UI thread. A failed post (or a null target) frees the
+    // payload immediately, so nothing leaks when the window closes while work is in flight.
+    void PostWorkerMsg (HWND target, WorkerMsg* m)
     {
         if (! m)
             return;
+        if (target)
         {
-            std::lock_guard<std::mutex> lk (msgPtrMutex);
-            liveWorkerMsgs.insert (m);
+            {
+                std::lock_guard<std::mutex> lk (msgPtrMutex);
+                liveWorkerMsgs.insert (m);
+            }
+            if (PostMessageW (target, kMsgWorker, 0, reinterpret_cast<LPARAM> (m)))
+                return;
+            {
+                std::lock_guard<std::mutex> lk (msgPtrMutex);
+                liveWorkerMsgs.erase (m);
+            }
         }
-        const HWND target = hwnd;
-        if (! target || ! PostMessageW (target, kMsgWorker, 0, reinterpret_cast<LPARAM> (m)))
+        FreeWorkerMsg (m);
+        try
         {
-            std::lock_guard<std::mutex> lk (msgPtrMutex);
-            liveWorkerMsgs.erase (m);
-            delete m;
+            Log (L"event=post-fail kind=worker");
+        }
+        catch (...)
+        {
         }
     }
 
@@ -1430,15 +1504,26 @@ struct NativeUi::Impl
     {
         if (! m)
             return;
+        if (target)
         {
-            std::lock_guard<std::mutex> lk (msgPtrMutex);
-            liveQrMsgs.insert (m);
+            {
+                std::lock_guard<std::mutex> lk (msgPtrMutex);
+                liveQrMsgs.insert (m);
+            }
+            if (PostMessageW (target, kMsgQr, 0, reinterpret_cast<LPARAM> (m)))
+                return;
+            {
+                std::lock_guard<std::mutex> lk (msgPtrMutex);
+                liveQrMsgs.erase (m);
+            }
         }
-        if (! target || ! PostMessageW (target, kMsgQr, 0, reinterpret_cast<LPARAM> (m)))
+        FreeQrMsg (m);
+        try
         {
-            std::lock_guard<std::mutex> lk (msgPtrMutex);
-            liveQrMsgs.erase (m);
-            delete m;
+            Log (L"event=post-fail kind=qr");
+        }
+        catch (...)
+        {
         }
     }
 
@@ -1450,6 +1535,140 @@ struct NativeUi::Impl
             return false;
         set.erase (it);
         return true;
+    }
+
+    void DrainLiveMsg (std::unordered_set<const void*>& set, LPARAM lp, bool workerKind)
+    {
+        const void* p = reinterpret_cast<const void*> (lp);
+        if (! p)
+            return;
+        bool mine = false;
+        {
+            std::lock_guard<std::mutex> lk (msgPtrMutex);
+            mine = set.erase (p) > 0;
+        }
+        if (! mine)
+            return;
+        if (workerKind)
+            FreeWorkerMsg (reinterpret_cast<WorkerMsg*> (const_cast<void*> (p)));
+        else
+            FreeQrMsg (reinterpret_cast<QrMsg*> (const_cast<void*> (p)));
+    }
+
+    void ClearLiveMsgs (std::unordered_set<const void*>& set, bool workerKind)
+    {
+        std::vector<const void*> pending;
+        {
+            std::lock_guard<std::mutex> lk (msgPtrMutex);
+            pending.assign (set.begin (), set.end ());
+            set.clear ();
+        }
+        for (const void* p : pending)
+        {
+            if (workerKind)
+                FreeWorkerMsg (reinterpret_cast<WorkerMsg*> (const_cast<void*> (p)));
+            else
+                FreeQrMsg (reinterpret_cast<QrMsg*> (const_cast<void*> (p)));
+        }
+    }
+
+    // Test-mode fault injection (armed through kMsgFaultTest). Throws either a standard
+    // exception (kind 1) or a non-std value (kind 2) so the thread entry try/catch is exercised.
+    void InjectTestFault (int site)
+    {
+        if (! Runtime::TestMode ())
+            return;
+        const int code = testFault_.load ();
+        if (code / 10 != site || code % 10 == 0)
+            return;
+        if (testFault_.exchange (0) != code)
+            return;
+        if (code % 10 == 1)
+            throw std::runtime_error ("editortest: injected background failure");
+        throw 90210;
+    }
+
+    void ReportResolveException (HWND target, const wchar_t* kind) noexcept
+    {
+        try
+        {
+            Log (std::wstring (L"event=worker-exception site=resolve kind=") + kind);
+            WorkerMsg* m = NewWorkerMsg ();
+            m->kind = WKind::Result;
+            m->result.ok = false;
+            m->result.errorKind = L"worker";
+            m->result.message = L"后台任务发生异常，请重试或查看日志。";
+            PostWorkerMsg (target, m);
+        }
+        catch (...)
+        {
+        }
+    }
+
+    void ReportCoverException (HWND target, uint64_t token, const wchar_t* kind) noexcept
+    {
+        try
+        {
+            Log (std::wstring (L"event=worker-exception site=cover kind=") + kind);
+            if (coverTokenLatest.load () != token)
+                return;
+            WorkerMsg* m = NewWorkerMsg ();
+            m->kind = WKind::Cover;
+            m->token = token;
+            m->coverOk = false;
+            PostWorkerMsg (target, m);
+        }
+        catch (...)
+        {
+        }
+    }
+
+    void ReportAnalysisException (HWND target, uint64_t token, const wchar_t* kind) noexcept
+    {
+        try
+        {
+            Log (std::wstring (L"event=worker-exception site=beat kind=") + kind);
+            if (beatTokenLatest.load () != token)
+                return;
+            WorkerMsg* m = NewWorkerMsg ();
+            m->kind = WKind::Analysis;
+            m->token = token;
+            m->analysisOk = false;
+            m->analysisError = L"节拍分析发生异常，请重试。";
+            PostWorkerMsg (target, m);
+        }
+        catch (...)
+        {
+        }
+    }
+
+    void ReportQrException (HWND target, uint64_t token, bool keyPhaseDone, const wchar_t* kind) noexcept
+    {
+        try
+        {
+            Log (std::wstring (L"event=worker-exception site=qr kind=") + kind);
+            if (qrTokenLatest.load () != token)
+                return;
+            QrMsg* m = NewQrMsg ();
+            m->token = token;
+            if (! keyPhaseDone)
+            {
+                m->kind = QrMsgKind::Key;
+                m->ok = false;
+                m->error = L"获取二维码时发生异常，请重试或改用粘贴 Cookie。";
+            }
+            else
+            {
+                m->kind = QrMsgKind::Status;
+                m->check.status = Netease::QrStatus::Error;
+                m->check.code = 0;
+                m->check.message = L"扫码登录时发生异常，请重试或改用粘贴 Cookie。";
+            }
+            PostQrMsg (target, m);
+        }
+        catch (...)
+        {
+        }
     }
 
     float EffDpi () const
@@ -2343,7 +2562,10 @@ struct NativeUi::Impl
     static LRESULT CALLBACK WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     bool Create (HWND parent, int widthPx, int heightPx);
-    void Destroy ();
+    bool Destroy ();
+    void ShutdownCore (bool destroyWindow);
+    void OnWindowDestroyed (HWND window);
+    void CompleteDeferredDestroy ();
     void Resize (int widthPx, int heightPx);
     void Focus ();
 
@@ -2428,6 +2650,26 @@ int MouseX (LPARAM lp)
 int MouseY (LPARAM lp)
 {
     return static_cast<int> (static_cast<short> (HIWORD (lp)));
+}
+
+void JoinThread (std::thread& t)
+{
+    if (! t.joinable ())
+        return;
+    try
+    {
+        t.join ();
+    }
+    catch (...)
+    {
+        try
+        {
+            t.detach ();
+        }
+        catch (...)
+        {
+        }
+    }
 }
 
 } // namespace
@@ -2650,51 +2892,126 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
     return true;
 }
 
-void NativeUi::Impl::Destroy ()
+bool NativeUi::Impl::Destroy ()
 {
-    UninstallKeyboardHook ();
-    cancelFlag = true;
-    if (worker.joinable ())
-        worker.join ();
-    if (coverThread.joinable ())
-        coverThread.join ();
-    beatCancel = true;
-    if (beatThread.joinable ())
-        beatThread.join ();
-    if (hwnd)
-    StopQrThread ();
+    if (destroyed_)
+        return true;
+    if (dragging)
     {
-        KillTimer (hwnd, kTimerDrawer);
-        KillTimer (hwnd, kTimerProgress);
-        KillTimer (hwnd, kTimerSync);
-        KillTimer (hwnd, kTimerDropAnim);
-        dropAnimActive = false;
-        MSG msg;
-        while (PeekMessageW (&msg, hwnd, kMsgWorker, kMsgWorker, PM_REMOVE))
-            delete reinterpret_cast<WorkerMsg*> (msg.lParam);
-        while (PeekMessageW (&msg, hwnd, kMsgQr, kMsgQr, PM_REMOVE))
-            delete reinterpret_cast<QrMsg*> (msg.lParam);
-        {
-            std::lock_guard<std::mutex> lk (msgPtrMutex);
-            liveWorkerMsgs.clear ();
-            liveQrMsgs.clear ();
-        }
-        HWND old = hwnd;
-        hwnd = nullptr;
-        DestroyWindow (old);
+        // An OLE drag modal loop owns the stack: remember the request and let StartDrag finish
+        // its state write-back, then run the single teardown + EditorView callback.
+        destroyPending_ = true;
+        return false;
     }
+    if (destroying_)
+        return true;
+    destroying_ = true;
+    ShutdownCore (true);
+    destroying_ = false;
+    destroyed_ = true;
+    return true;
+}
+
+void NativeUi::Impl::CompleteDeferredDestroy ()
+{
+    if (coreShutdownDone_)
+        return;
+    destroying_ = true;
+    destroyPending_ = false;
+    ShutdownCore (true);
+    destroying_ = false;
+    destroyed_ = true;
+    // The callback releases the owning NativeUi/EditorView (and CoUninitialize); it may free
+    // this object, so no member is touched after it runs.
+    std::function<void ()> cb = std::move (onDestroyed);
+    if (cb)
+        cb ();
+}
+
+void NativeUi::Impl::OnWindowDestroyed (HWND window)
+{
+    if (hwnd == window)
+        hwnd = nullptr;
+    if (! coreShutdownDone_)
+    {
+        destroying_ = true;
+        ShutdownCore (false);
+        destroying_ = false;
+    }
+    destroyed_ = true;
+}
+
+// Single teardown path shared by Destroy(), the deferred drag completion and WM_NCDESTROY.
+void NativeUi::Impl::ShutdownCore (bool destroyWindow)
+{
+    if (coreShutdownDone_)
+        return;
+    coreShutdownDone_ = true;
+    const HWND oldWindow = hwnd;
+    const bool hadWindow = oldWindow != nullptr && IsWindow (oldWindow) != FALSE;
+
+    // 1. Cancel all background work and unregister the keyboard hook first.
+    cancelFlag = true;
+    beatCancel = true;
+    qrCancel = true;
+    UninstallKeyboardHook ();
+
+    // 2. Join every background thread unconditionally (QR included, even when hwnd is gone).
+    JoinThread (worker);
+    JoinThread (coverThread);
+    JoinThread (beatThread);
+    StopQrThread ();
+
+    // 3. Window-bound cleanup only while the window handle is still valid; a null handle must
+    // never reach KillTimer / window-filtered PeekMessage (that would hit the host's queue).
+    if (hadWindow)
+    {
+        KillTimer (oldWindow, kTimerDrawer);
+        KillTimer (oldWindow, kTimerProgress);
+        KillTimer (oldWindow, kTimerSync);
+        KillTimer (oldWindow, kTimerDropAnim);
+        MSG msg;
+        while (PeekMessageW (&msg, oldWindow, kMsgWorker, kMsgWorker, PM_REMOVE))
+            DrainLiveMsg (liveWorkerMsgs, msg.lParam, true);
+        while (PeekMessageW (&msg, oldWindow, kMsgQr, kMsgQr, PM_REMOVE))
+            DrainLiveMsg (liveQrMsgs, msg.lParam, false);
+    }
+    // Any still-registered payload targets a window that can no longer dispatch it: free it now.
+    ClearLiveMsgs (liveWorkerMsgs, true);
+    ClearLiveMsgs (liveQrMsgs, false);
+
+    // 4. Clear cached native child handles and the window handle, then destroy the window.
+    hwnd = nullptr;
+    parentHwnd = nullptr;
+    editLink = nullptr;
+    editCookie = nullptr;
+    comboQuality = nullptr;
+    comboFont = nullptr;
+    editLinkProc = nullptr;
+    editCookieProc = nullptr;
+    comboQualityProc = nullptr;
+    comboFontProc = nullptr;
+    comboQualityListProc = nullptr;
+    comboFontListProc = nullptr;
+    comboExpandedQuality = false;
+    comboExpandedFont = false;
+    if (destroyWindow && hadWindow)
+        DestroyWindow (oldWindow);
+
     if (timerPeriodRaised)
     {
         timeEndPeriod (1);
         timerPeriodRaised = false;
     }
+    dragging = false;
     dragPending = false;
     active = WNone;
+    hover = WNone;
+    trackingMouse = false;
+    pendingLinkFocus = false;
+    dropAnimActive = false;
     initialized = false;
-    editLink = nullptr;
-    editCookie = nullptr;
-    comboQuality = nullptr;
-    comboFont = nullptr;
+    ready = false;
     if (fontUi)
     {
         DeleteObject (fontUi);
@@ -2728,6 +3045,13 @@ void NativeUi::Impl::Destroy ()
     coverBitmap.Reset ();
     bitmapToken = 0;
     gfx.Shutdown ();
+    try
+    {
+        Log (std::wstring (L"event=shutdown had-window=") + (hadWindow ? L"1" : L"0"));
+    }
+    catch (...)
+    {
+    }
 }
 
 void NativeUi::Impl::Resize (int widthPx, int heightPx)
@@ -2771,6 +3095,7 @@ void NativeUi::Impl::ShowBanner (int level, const std::wstring& text)
     bannerVisible = true;
     bannerLevel = level;
     bannerText = text;
+    Log (std::wstring (L"event=banner level=") + std::to_wstring (level) + L" text=" + text);
     InvalidateUi ();
 }
 
@@ -2805,38 +3130,50 @@ void NativeUi::Impl::StartResolve ()
     cancelFlag = false;
     workerDone = false;
     footerStatus = L"解析中…";
-    if (worker.joinable ())
-        worker.join ();
+    JoinThread (worker);
     const Config cfg = config;
+    const HWND target = hwnd;
     Log (L"event=resolve-start");
     if (hwnd)
         SetTimer (hwnd, kTimerProgress, 33, nullptr);
-    worker = std::thread ([this, text, cfg] () {
-        int lastPercent = -2;
-        Fetch::Callbacks cb;
-        cb.cancel = &cancelFlag;
-        cb.onStage = [this] (const std::wstring& stageName) {
-            WorkerMsg* m = new WorkerMsg ();
-            m->kind = WKind::Stage;
-            m->stage = stageName;
-            PostWorkerMsg (m);
-        };
-        cb.onProgress = [this, lastPercent] (uint64_t g, uint64_t t) mutable {
-            const int pct = t > 0 ? static_cast<int> ((g * 100) / t) : -1;
-            if (pct == lastPercent)
-                return;
-            lastPercent = pct;
-            WorkerMsg* m = new WorkerMsg ();
-            m->kind = WKind::Progress;
-            m->got = g;
-            m->total = t;
-            PostWorkerMsg (m);
-        };
-        Fetch::Result result = Fetch::Run (text, cfg, cb);
-        WorkerMsg* m = new WorkerMsg ();
-        m->kind = WKind::Result;
-        m->result = std::move (result);
-        PostWorkerMsg (m);
+    worker = std::thread ([this, text, cfg, target] () {
+        try
+        {
+            InjectTestFault (1);
+            int lastPercent = -2;
+            Fetch::Callbacks cb;
+            cb.cancel = &cancelFlag;
+            cb.onStage = [this, target] (const std::wstring& stageName) {
+                WorkerMsg* m = NewWorkerMsg ();
+                m->kind = WKind::Stage;
+                m->stage = stageName;
+                PostWorkerMsg (target, m);
+            };
+            cb.onProgress = [this, target, lastPercent] (uint64_t g, uint64_t t) mutable {
+                const int pct = t > 0 ? static_cast<int> ((g * 100) / t) : -1;
+                if (pct == lastPercent)
+                    return;
+                lastPercent = pct;
+                WorkerMsg* m = NewWorkerMsg ();
+                m->kind = WKind::Progress;
+                m->got = g;
+                m->total = t;
+                PostWorkerMsg (target, m);
+            };
+            Fetch::Result result = Fetch::Run (text, cfg, cb);
+            WorkerMsg* m = NewWorkerMsg ();
+            m->kind = WKind::Result;
+            m->result = std::move (result);
+            PostWorkerMsg (target, m);
+        }
+        catch (const std::exception&)
+        {
+            ReportResolveException (target, L"std");
+        }
+        catch (...)
+        {
+            ReportResolveException (target, L"unknown");
+        }
         workerDone = true;
     });
     InvalidateUi ();
@@ -2876,8 +3213,7 @@ void NativeUi::Impl::OnFetchResult (Fetch::Result&& r)
     indeterminate = false;
     if (hwnd)
         KillTimer (hwnd, kTimerProgress);
-    if (worker.joinable ())
-        worker.join ();
+    JoinThread (worker);
     Log (std::wstring (L"event=fetchResult ok=") + (r.ok ? L"1" : L"0"));
     if (r.ok)
     {
@@ -2922,6 +3258,11 @@ void NativeUi::Impl::OnFetchResult (Fetch::Result&& r)
         ShowBanner (1, text.empty () ? L"已有任务正在进行，请稍候" : text);
         footerStatus = L"任务进行中";
     }
+    else if (kind == L"worker")
+    {
+        ShowBanner (0, L"后台任务异常" + (text.empty () ? L"" : L"：" + text));
+        footerStatus = L"后台任务异常";
+    }
     else
     {
         std::wstring prefix = L"解析失败";
@@ -2951,28 +3292,40 @@ void NativeUi::Impl::StartCover ()
     coverToken++;
     const uint64_t token = coverToken;
     coverTokenLatest = token;
-    if (coverThread.joinable ())
-        coverThread.join ();
+    JoinThread (coverThread);
     if (coverUrl.empty ())
         return;
     const std::wstring url = coverUrl;
-    coverThread = std::thread ([this, url, token] () {
-        std::vector<uint32_t> pixels;
-        int w = 0, h = 0;
-        bool ok = false;
-        Http::Result res = Http::Get (url, L"", 8u * 1024u * 1024u, true);
-        if (res.ok && ! res.body.empty ())
-            ok = DecodeImageBytes (res.body, pixels, w, h);
-        if (coverTokenLatest.load () != token)
-            return;
-        WorkerMsg* m = new WorkerMsg ();
-        m->kind = WKind::Cover;
-        m->token = token;
-        m->coverOk = ok;
-        m->coverW = w;
-        m->coverH = h;
-        m->pixels = std::move (pixels);
-        PostWorkerMsg (m);
+    const HWND target = hwnd;
+    coverThread = std::thread ([this, url, token, target] () {
+        try
+        {
+            InjectTestFault (3);
+            std::vector<uint32_t> pixels;
+            int w = 0, h = 0;
+            bool ok = false;
+            Http::Result res = Http::Get (url, L"", 8u * 1024u * 1024u, true);
+            if (res.ok && ! res.body.empty ())
+                ok = DecodeImageBytes (res.body, pixels, w, h);
+            if (coverTokenLatest.load () != token)
+                return;
+            WorkerMsg* m = NewWorkerMsg ();
+            m->kind = WKind::Cover;
+            m->token = token;
+            m->coverOk = ok;
+            m->coverW = w;
+            m->coverH = h;
+            m->pixels = std::move (pixels);
+            PostWorkerMsg (target, m);
+        }
+        catch (const std::exception&)
+        {
+            ReportCoverException (target, token, L"std");
+        }
+        catch (...)
+        {
+            ReportCoverException (target, token, L"unknown");
+        }
     });
 }
 
@@ -2982,10 +3335,7 @@ void NativeUi::Impl::OnWorker (WorkerMsg* msg)
         return;
     const int kind = static_cast<int> (msg->kind);
     if (kind < static_cast<int> (WKind::Stage) || kind > static_cast<int> (WKind::Analysis))
-    {
-        delete msg;
-        return;
-    }
+        return; // the WndProc owner frees the payload
     switch (msg->kind)
     {
     case WKind::Stage:
@@ -3040,7 +3390,6 @@ void NativeUi::Impl::OnWorker (WorkerMsg* msg)
         }
         break;
     }
-    delete msg;
 }
 
 std::wstring NativeUi::Impl::BpmText () const
@@ -3104,8 +3453,7 @@ void NativeUi::Impl::StartAnalysis (bool force)
         return;
     }
     beatCancel = true;
-    if (beatThread.joinable ())
-        beatThread.join ();
+    JoinThread (beatThread);
     beatCancel = false;
     beatToken++;
     const uint64_t token = beatToken;
@@ -3116,23 +3464,36 @@ void NativeUi::Impl::StartAnalysis (bool force)
     beatKey.clear ();
     beatError.clear ();
     const std::wstring path = trFilePath;
+    const HWND target = hwnd;
     Log (std::wstring (L"event=analysis-start") + (force ? L" force=1" : L""));
-    beatThread = std::thread ([this, path, force, token] () {
-        Analysis::Result r = Analysis::AnalyzeFile (path, force, &beatCancel);
-        if (beatTokenLatest.load () != token)
-            return;
-        WorkerMsg* m = new WorkerMsg ();
-        m->kind = WKind::Analysis;
-        m->token = token;
-        m->analysisOk = r.ok;
-        m->bpm = r.bpm;
-        m->bpmInt = r.bpmInt;
-        m->tonic = r.tonic;
-        m->minor = r.minor;
-        m->cached = r.cached;
-        m->keyName = r.keyName;
-        m->analysisError = r.error;
-        PostWorkerMsg (m);
+    beatThread = std::thread ([this, path, force, token, target] () {
+        try
+        {
+            InjectTestFault (2);
+            Analysis::Result r = Analysis::AnalyzeFile (path, force, &beatCancel);
+            if (beatTokenLatest.load () != token)
+                return;
+            WorkerMsg* m = NewWorkerMsg ();
+            m->kind = WKind::Analysis;
+            m->token = token;
+            m->analysisOk = r.ok;
+            m->bpm = r.bpm;
+            m->bpmInt = r.bpmInt;
+            m->tonic = r.tonic;
+            m->minor = r.minor;
+            m->cached = r.cached;
+            m->keyName = r.keyName;
+            m->analysisError = r.error;
+            PostWorkerMsg (target, m);
+        }
+        catch (const std::exception&)
+        {
+            ReportAnalysisException (target, token, L"std");
+        }
+        catch (...)
+        {
+            ReportAnalysisException (target, token, L"unknown");
+        }
     });
     InvalidateUi ();
 }
@@ -3230,9 +3591,7 @@ void NativeUi::Impl::StopQrThread ()
     qrCancel = true;
     qrToken++;
     qrTokenLatest = qrToken;
-    if (qrThread.joinable ())
-        qrThread.join ();
-    qrCancel = false;
+    JoinThread (qrThread);
 }
 
 void NativeUi::Impl::StartQrLogin ()
@@ -3259,40 +3618,54 @@ void NativeUi::Impl::StartQrLogin ()
     const HWND target = hwnd;
     qrCancel = false;
     qrThread = std::thread ([this, token, target] () {
-        const Netease::QrKey key = Netease::FetchQrKey ();
-        if (qrTokenLatest.load () != token)
-            return;
-        QrMsg* first = new QrMsg ();
-        first->kind = QrMsgKind::Key;
-        first->token = token;
-        first->ok = key.ok;
-        first->key = key.key;
-        first->error = key.error;
-        PostQrMsg (target, first);
-        if (! key.ok)
-            return;
-        const std::wstring unikey = key.key;
-        while (! qrCancel.load () && qrTokenLatest.load () == token)
+        bool keyPhaseDone = false;
+        try
         {
-            // Sleep in 100 ms slices so closing the drawer or destroying the UI returns promptly.
-            for (int i = 0; i < 20; ++i)
-            {
-                if (qrCancel.load () || qrTokenLatest.load () != token)
-                    return;
-                Sleep (100);
-            }
-            Netease::QrCheck check = Netease::CheckQrLogin (unikey);
+            InjectTestFault (4);
+            const Netease::QrKey key = Netease::FetchQrKey ();
             if (qrTokenLatest.load () != token)
                 return;
-            const Netease::QrStatus pollState = check.status;
-            QrMsg* status = new QrMsg ();
-            status->kind = QrMsgKind::Status;
-            status->token = token;
-            status->check = std::move (check);
-            PostQrMsg (target, status);
-            if (pollState == Netease::QrStatus::Confirmed || pollState == Netease::QrStatus::Expired ||
-                pollState == Netease::QrStatus::Error)
+            QrMsg* first = NewQrMsg ();
+            first->kind = QrMsgKind::Key;
+            first->token = token;
+            first->ok = key.ok;
+            first->key = key.key;
+            first->error = key.error;
+            PostQrMsg (target, first);
+            if (! key.ok)
                 return;
+            keyPhaseDone = true;
+            const std::wstring unikey = key.key;
+            while (! qrCancel.load () && qrTokenLatest.load () == token)
+            {
+                // Sleep in 100 ms slices so closing the drawer or destroying the UI returns promptly.
+                for (int i = 0; i < 20; ++i)
+                {
+                    if (qrCancel.load () || qrTokenLatest.load () != token)
+                        return;
+                    Sleep (100);
+                }
+                Netease::QrCheck check = Netease::CheckQrLogin (unikey);
+                if (qrTokenLatest.load () != token)
+                    return;
+                const Netease::QrStatus pollState = check.status;
+                QrMsg* status = NewQrMsg ();
+                status->kind = QrMsgKind::Status;
+                status->token = token;
+                status->check = std::move (check);
+                PostQrMsg (target, status);
+                if (pollState == Netease::QrStatus::Confirmed || pollState == Netease::QrStatus::Expired ||
+                    pollState == Netease::QrStatus::Error)
+                    return;
+            }
+        }
+        catch (const std::exception&)
+        {
+            ReportQrException (target, token, keyPhaseDone, L"std");
+        }
+        catch (...)
+        {
+            ReportQrException (target, token, keyPhaseDone, L"unknown");
         }
     });
 }
@@ -3353,10 +3726,7 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
     if (! msg)
         return;
     if (msg->kind != QrMsgKind::Key && msg->kind != QrMsgKind::Status)
-    {
-        delete msg;
-        return;
-    }
+        return; // the WndProc owner frees the payload
     const uint64_t token = msg->token;
     if (token == qrToken)
     {
@@ -3388,7 +3758,7 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
                 qrState = QrState::Error;
                 qrStatus = L"获取二维码失败";
                 qrDetail = msg->error.empty () ? std::wstring (L"请稍后重试，或改用粘贴 Cookie 方式。") : msg->error;
-                Log (L"event=qr-key ok=0");
+                Log (L"event=qr-key ok=0 error=" + qrDetail);
             }
         }
         else
@@ -3424,7 +3794,6 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
                 break;
             case Netease::QrStatus::Confirmed:
                 ApplyQrConfirmed (check.cookie);
-                delete msg;
                 return;
             case Netease::QrStatus::Expired:
                 qrState = QrState::Expired;
@@ -3449,7 +3818,6 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
                 if (hwnd)
                     InvalidateRect (hwnd, nullptr, FALSE);
             }
-            delete msg;
             return;
         }
         layoutDirty = true;
@@ -3458,7 +3826,6 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
         if (hwnd)
             InvalidateRect (hwnd, nullptr, FALSE);
     }
-    delete msg;
 }
 
 void NativeUi::Impl::ApplyQrTestHook (int scenario, const wchar_t* text)
@@ -3790,18 +4157,69 @@ void NativeUi::Impl::StartDrag ()
     if (hwnd)
         RedrawWindow (hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     Log (L"event=drag-start file=" + BaseName (finalPath));
-    const HRESULT oleHr = OleInitialize (nullptr);
     DWORD effect = 0;
-    const HRESULT hr = Drag::DoDragFiles ({finalPath}, &effect);
-    if (SUCCEEDED (oleHr))
-        OleUninitialize ();
-    Log (L"event=drag-end hr=0x" + Hex32 (static_cast<unsigned long> (hr)) + L" effect=" + std::to_wstring (effect));
+    HRESULT hr = E_FAIL;
+    try
+    {
+        struct OleScope
+        {
+            bool initialized = false;
+            OleScope () { initialized = SUCCEEDED (OleInitialize (nullptr)); }
+            ~OleScope ()
+            {
+                if (initialized)
+                    OleUninitialize ();
+            }
+            OleScope (const OleScope&) = delete;
+            OleScope& operator= (const OleScope&) = delete;
+        } oleScope;
+        hr = Drag::DoDragFiles ({finalPath}, &effect);
+    }
+    catch (const std::exception&)
+    {
+        hr = E_FAIL;
+        effect = 0;
+        try
+        {
+            Log (L"event=drag-exception kind=std");
+        }
+        catch (...)
+        {
+        }
+    }
+    catch (...)
+    {
+        hr = E_FAIL;
+        effect = 0;
+        try
+        {
+            Log (L"event=drag-exception kind=unknown");
+        }
+        catch (...)
+        {
+        }
+    }
+    try
+    {
+        Log (L"event=drag-end hr=0x" + Hex32 (static_cast<unsigned long> (hr)) + L" effect=" +
+             std::to_wstring (effect));
+    }
+    catch (...)
+    {
+    }
     dragging = false;
     if (hr == DRAGDROP_S_DROP)
         footerStatus = std::wstring (L"已拖出音频文件") + (effect == DROPEFFECT_COPY ? L" · 复制到目标" : L"");
     else
         footerStatus = L"拖拽已取消";
     InvalidateUi ();
+    if (destroyPending_)
+    {
+        // A re-entrant EditorView::removed() during the modal drag loop deferred teardown until
+        // here (after state write-back); this callback may free this Impl, so return immediately.
+        CompleteDeferredDestroy ();
+        return;
+    }
 }
 
 void NativeUi::Impl::UpdateHover (float x, float y)
@@ -4552,12 +4970,25 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
     Impl* self = reinterpret_cast<Impl*> (GetWindowLongPtrW (hwnd, GWLP_USERDATA));
     if (! self)
         return DefWindowProcW (hwnd, msg, wp, lp);
+    if (msg == WM_NCDESTROY)
+    {
+        // Cascade destruction (DestroyWindow on the host parent) lands here without Destroy().
+        // Run the unified teardown once and drop the back-pointer before DefWindowProcW.
+        SetWindowLongPtrW (hwnd, GWLP_USERDATA, 0);
+        try
+        {
+            self->OnWindowDestroyed (hwnd);
+        }
+        catch (...)
+        {
+            self->hwnd = nullptr;
+        }
+        return DefWindowProcW (hwnd, msg, wp, lp);
+    }
+    try
+    {
     switch (msg)
     {
-    case WM_NCDESTROY:
-        SetWindowLongPtrW (hwnd, GWLP_USERDATA, 0);
-        self->hwnd = nullptr;
-        return DefWindowProcW (hwnd, msg, wp, lp);
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT:
@@ -4629,15 +5060,22 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         self->OnTimer (static_cast<UINT_PTR> (wp));
         return 0;
     case kMsgWorker:
+    {
         if (! lp || ! self->TakeLiveMsg (self->liveWorkerMsgs, reinterpret_cast<const void*> (lp)))
             return 0;
-        self->OnWorker (reinterpret_cast<WorkerMsg*> (lp));
+        std::unique_ptr<WorkerMsg, decltype (&FreeWorkerMsg)> owner (reinterpret_cast<WorkerMsg*> (lp),
+                                                                    &FreeWorkerMsg);
+        self->OnWorker (owner.get ());
         return 0;
+    }
     case kMsgQr:
+    {
         if (! lp || ! self->TakeLiveMsg (self->liveQrMsgs, reinterpret_cast<const void*> (lp)))
             return 0;
-        self->OnQrMessage (reinterpret_cast<QrMsg*> (lp));
+        std::unique_ptr<QrMsg, decltype (&FreeQrMsg)> owner (reinterpret_cast<QrMsg*> (lp), &FreeQrMsg);
+        self->OnQrMessage (owner.get ());
         return 0;
+    }
     case kMsgLinkEnter:
         self->StartResolve ();
         return 0;
@@ -4722,8 +5160,7 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             self->footerStatus = L"就绪";
         }
         self->beatCancel = true;
-        if (self->beatThread.joinable ())
-            self->beatThread.join ();
+        JoinThread (self->beatThread);
         self->beatCancel = false;
         self->beatToken++;
         self->beatTokenLatest = self->beatToken;
@@ -4742,10 +5179,53 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (Runtime::TestMode ())
             self->ApplyQrTestHook (static_cast<int> (wp), lp ? reinterpret_cast<const wchar_t*> (lp) : nullptr);
         return 0;
+    case kMsgFaultTest: // test hook: wp = site*10 + kind (1 std, 2 unknown); site 5 throws here
+        if (! Runtime::TestMode ())
+            return 0;
+        if (static_cast<int> (wp) / 10 == 5)
+        {
+            if (static_cast<int> (wp) % 10 == 1)
+                throw std::runtime_error ("editortest: injected UI dispatch failure");
+            throw 90210;
+        }
+        self->testFault_.store (static_cast<int> (wp));
+        return 0;
+    case kMsgQrStart: // test hook: start the real QR login thread (drawer must be open)
+        if (Runtime::TestMode ())
+            self->StartQrLogin ();
+        return 0;
+    case kMsgMsgStats: // test hook: count of live posted-message payloads
+        if (Runtime::TestMode ())
+            return static_cast<LRESULT> (gLiveWorkerPayloads.load (std::memory_order_relaxed) +
+                                         gLiveQrPayloads.load (std::memory_order_relaxed));
+        return 0;
     default:
         break;
     }
     return DefWindowProcW (hwnd, msg, wp, lp);
+    }
+    catch (const std::exception&)
+    {
+        try
+        {
+            self->Log (L"event=ui-exception kind=std");
+        }
+        catch (...)
+        {
+        }
+        return 0;
+    }
+    catch (...)
+    {
+        try
+        {
+            self->Log (L"event=ui-exception kind=unknown");
+        }
+        catch (...)
+        {
+        }
+        return 0;
+    }
 }
 
 void NativeUi::Impl::RenderTopbar (ID2D1RenderTarget* rt)
@@ -5599,7 +6079,10 @@ void NativeUi::Impl::WriteSnapshot ()
     Log (std::wstring (L"event=snapshot ok=") + (ok ? L"1" : L"0") + L" path=" + snapshotPath);
 }
 
-NativeUi::NativeUi (std::function<void (const std::wstring&)> logger) : impl_ (new Impl (std::move (logger))) {}
+NativeUi::NativeUi (std::function<void (const std::wstring&)> logger, std::function<void ()> onDestroyed)
+    : impl_ (new Impl (std::move (logger), std::move (onDestroyed)))
+{
+}
 
 NativeUi::~NativeUi ()
 {
@@ -5612,10 +6095,9 @@ bool NativeUi::Create (HWND parent, int widthPx, int heightPx)
     return impl_->Create (parent, widthPx, heightPx);
 }
 
-void NativeUi::Destroy ()
+bool NativeUi::Destroy ()
 {
-    if (impl_)
-        impl_->Destroy ();
+    return impl_ ? impl_->Destroy () : true;
 }
 
 void NativeUi::Resize (int widthPx, int heightPx)
