@@ -12,6 +12,7 @@
 
 #include <objbase.h>
 #include <mmsystem.h>
+#include <imm.h>
 #ifdef DrawText
 #undef DrawText
 #endif
@@ -68,6 +69,12 @@ constexpr UINT kMsgLayoutMetrics = WM_APP + 0x73;  // test hook: log measured la
 constexpr UINT kMsgFontTest = WM_APP + 0x74;       // test hook: lp = font family to apply (T05)
 constexpr UINT kMsgLayoutRects = WM_APP + 0x75;    // test hook: log layout rectangles + beat hint (T10)
 constexpr UINT kMsgDropAnimStats = WM_APP + 0x76;  // test hook: drop-stripe timer tick counter (T10)
+constexpr UINT kMsgLinkPlaceholderTest = WM_APP + 0x77; // test hook: render link placeholder to memory DC (T11)
+constexpr UINT kMsgHookKeyTest = WM_APP + 0x78;     // test hook: invoke thread WH_KEYBOARD decision (T11)
+constexpr float kComboClosedHeightDip = 34.f;
+constexpr float kComboItemHeightDip = 26.f;
+constexpr float kComboDropExtraHeightDip = 280.f;
+constexpr int kComboMinVisibleItems = 9;
 constexpr UINT_PTR kTimerDrawer = 1;
 constexpr UINT_PTR kTimerProgress = 2;
 constexpr UINT_PTR kTimerSync = 3;
@@ -170,6 +177,14 @@ const D2D1_COLOR_F Success = Hex (0x34D399);
 const D2D1_COLOR_F Warning = Hex (0xF5A623);
 const D2D1_COLOR_F Danger = Hex (0xEF4444);
 } // namespace Pal
+
+COLORREF ToColorRef (const D2D1_COLOR_F& c)
+{
+    const auto channel = [] (float v) {
+        return static_cast<int> (std::lround (std::clamp (v, 0.f, 1.f) * 255.f));
+    };
+    return RGB (channel (c.r), channel (c.g), channel (c.b));
+}
 std::wstring FormatBytes (uint64_t n)
 {
     if (n == 0)
@@ -1929,23 +1944,13 @@ struct NativeUi::Impl
         thread_local HHOOK hook = nullptr;
         return hook;
     }
-    static bool& HookCtrlDown ()
-    {
-        thread_local bool down = false;
-        return down;
-    }
-    static bool& HookAltDown ()
-    {
-        thread_local bool down = false;
-        return down;
-    }
     void InstallKeyboardHook ();
     void UninstallKeyboardHook ();
 
     void ApplyControlMetrics ()
     {
-        const int closedSel = static_cast<int> (std::lround (32.f * scale));
-        const int itemH = static_cast<int> (std::lround (26.f * scale));
+        const int closedSel = static_cast<int> (std::lround (kComboClosedHeightDip * scale));
+        const int itemH = static_cast<int> (std::lround (kComboItemHeightDip * scale));
         auto setComboHeights = [&] (HWND combo) {
             if (! combo)
                 return;
@@ -1958,6 +1963,118 @@ struct NativeUi::Impl
         if (editCookie)
             SendMessageW (editCookie, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                           MAKELPARAM (cookieMargin, cookieMargin));
+    }
+
+    enum class EditShortcut { None, SelectAll, Copy, Cut, Paste, Undo, Backspace, Delete, Enter };
+
+    static EditShortcut ShortcutForKey (WPARAM vk, bool ctrl, bool alt)
+    {
+        if (alt)
+            return EditShortcut::None;
+        if (ctrl)
+        {
+            switch (vk)
+            {
+            case 'A': return EditShortcut::SelectAll;
+            case 'C': return EditShortcut::Copy;
+            case 'X': return EditShortcut::Cut;
+            case 'V': return EditShortcut::Paste;
+            case 'Z': return EditShortcut::Undo;
+            default: return EditShortcut::None;
+            }
+        }
+        switch (vk)
+        {
+        case VK_BACK: return EditShortcut::Backspace;
+        case VK_DELETE: return EditShortcut::Delete;
+        case VK_RETURN: return EditShortcut::Enter;
+        default: return EditShortcut::None;
+        }
+    }
+
+    static bool IsImeComposing (HWND edit)
+    {
+        if (! edit)
+            return false;
+        HIMC himc = ImmGetContext (edit);
+        if (! himc)
+            return false;
+        const LONG compLen = ImmGetCompositionStringW (himc, GCS_COMPSTR, nullptr, 0);
+        const LONG attrLen = ImmGetCompositionStringW (himc, GCS_COMPATTR, nullptr, 0);
+        const DWORD candBytes = ImmGetCandidateListW (himc, 0, nullptr, 0);
+        ImmReleaseContext (edit, himc);
+        return compLen > 0 || attrLen > 0 || candBytes > 0;
+    }
+
+    bool ExecuteEditShortcut (HWND target, EditShortcut action, WPARAM vk, LPARAM lp, bool fromHook)
+    {
+        (void) vk;
+        if (! target)
+            return false;
+        switch (action)
+        {
+        case EditShortcut::SelectAll:
+            SendMessageW (target, EM_SETSEL, 0, -1);
+            return true;
+        case EditShortcut::Copy:
+            SendMessageW (target, WM_COPY, 0, 0);
+            return true;
+        case EditShortcut::Cut:
+            SendMessageW (target, WM_CUT, 0, 0);
+            return true;
+        case EditShortcut::Paste:
+            SendMessageW (target, WM_PASTE, 0, 0);
+            return true;
+        case EditShortcut::Undo:
+            SendMessageW (target, WM_UNDO, 0, 0);
+            return true;
+        case EditShortcut::Backspace:
+            if (IsImeComposing (target))
+                return false;
+            SendMessageW (target, WM_CHAR, L'\b', 1);
+            return true;
+        case EditShortcut::Delete:
+            // Hook swallows the original key-down and replays it locally; inside the subclass the
+            // replayed key-down falls through to the native EDIT once (no recursion, no double delete).
+            if (fromHook)
+            {
+                SendMessageW (target, WM_KEYDOWN, VK_DELETE, lp);
+                return true;
+            }
+            return false;
+        case EditShortcut::Enter:
+            if (IsImeComposing (target))
+                return false;
+            if (target == editCookie)
+                SendMessageW (target, WM_CHAR, L'\r', 1);
+            else if (target == editLink && hwnd)
+                PostMessageW (hwnd, kMsgLinkEnter, 0, 0);
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    bool HandleEditShortcutForFocus (HWND focus, WPARAM vk, LPARAM lp, bool fromHook)
+    {
+        const bool ctrl = (GetKeyState (VK_CONTROL) & 0x8000) != 0;
+        const bool alt = (GetKeyState (VK_MENU) & 0x8000) != 0;
+        return ExecuteEditShortcut (focus, ShortcutForKey (vk, ctrl, alt), vk, lp, fromHook);
+    }
+
+    void PaintLinkPlaceholder (HDC dc) const
+    {
+        if (! dc || ! editLink || GetWindowTextLengthW (editLink) != 0 || GetFocus () == editLink ||
+            linkFmtRectPx.right <= linkFmtRectPx.left)
+            return;
+        const int saved = SaveDC (dc);
+        if (fontUi)
+            SelectObject (dc, fontUi);
+        SetBkMode (dc, TRANSPARENT);
+        SetTextColor (dc, ToColorRef (Pal::TextTertiary));
+        RECT tr = linkFmtRectPx;
+        DrawTextW (dc, kLinkPlaceholder, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        RestoreDC (dc, saved);
     }
 
     // The link EDIT is a single-line-looking multiline control so its text can be vertically centered
@@ -2646,16 +2763,16 @@ struct NativeUi::Impl
 
         rQualityLabel = {bx, by, bx + bw, by + labelH};
         by += labelH + 6.f;
-        rQualityCombo = {bx, by, bx + bw, by + 34.f};
-        by += 34.f + 6.f;
+        rQualityCombo = {bx, by, bx + bw, by + kComboClosedHeightDip};
+        by += kComboClosedHeightDip + 6.f;
         const float qh = gfx.Measure (qualityHint, fHint, bw).height;
         rQualityHint = {bx, by, bx + bw, by + qh};
         by += qh + 16.f;
 
         rFontLabel = {bx, by, bx + bw, by + labelH};
         by += labelH + 6.f;
-        rFontCombo = {bx, by, bx + bw, by + 34.f};
-        by += 34.f + 6.f;
+        rFontCombo = {bx, by, bx + bw, by + kComboClosedHeightDip};
+        by += kComboClosedHeightDip + 6.f;
         const float fh = gfx.Measure (fontHint, fHint, bw).height;
         rFontHint = {bx, by, bx + bw, by + fh};
         by += fh + 16.f;
@@ -2824,6 +2941,39 @@ struct NativeUi::Impl
         return page == 0 && (animating || drawerAnim > 0.001f);
     }
 
+    bool FocusInControl (HWND ctl) const
+    {
+        if (! ctl)
+            return false;
+        const HWND focus = GetFocus ();
+        if (! focus)
+            return false;
+        if (focus == ctl || IsChild (ctl, focus) || GetWindow (focus, GW_OWNER) == ctl)
+            return true;
+        if (ctl == comboQuality || ctl == comboFont)
+        {
+            COMBOBOXINFO info {};
+            info.cbSize = sizeof (info);
+            if (SendMessageW (ctl, CB_GETCOMBOBOXINFO, 0, reinterpret_cast<LPARAM> (&info)) && info.hwndList &&
+                (focus == info.hwndList || IsChild (info.hwndList, focus)))
+                return true;
+        }
+        return false;
+    }
+
+    bool FocusInDrawerControls () const
+    {
+        return FocusInControl (editCookie) || FocusInControl (comboQuality) || FocusInControl (comboFont);
+    }
+
+    void ReturnDrawerFocusToPlugin ()
+    {
+        if (page == 0 && editLink && (GetWindowLongPtrW (editLink, GWL_STYLE) & WS_VISIBLE) != 0 && ! DrawerHidesLinkEdit ())
+            SetFocus (editLink);
+        else if (hwnd)
+            SetFocus (hwnd);
+    }
+
     void UpdateChildren ()
     {
         if (! hwnd || ! initialized)
@@ -2834,7 +2984,7 @@ struct NativeUi::Impl
         {
             if (! linkVisible)
             {
-                if (IsWindowVisible (editLink))
+                if ((GetWindowLongPtrW (editLink, GWL_STYLE) & WS_VISIBLE) != 0)
                 {
                     // Hiding the focused control would hand focus to an arbitrary window.
                     if (GetFocus () == editLink)
@@ -2846,7 +2996,7 @@ struct NativeUi::Impl
             {
                 MoveDip (editLink, rLinkEdit);
                 ApplyLinkEditFormatting ();
-                if (! IsWindowVisible (editLink))
+                if ((GetWindowLongPtrW (editLink, GWL_STYLE) & WS_VISIBLE) == 0)
                     ShowWindow (editLink, SW_SHOW);
             }
         }
@@ -2858,19 +3008,25 @@ struct NativeUi::Impl
             D2D1_RECT_F r = base;
             r.top -= drawerScroll;
             r.bottom -= drawerScroll;
-            const bool visible = showDrawer && r.bottom > rDrawerHeader.bottom + 1.f && r.top < H - 1.f;
+            // Show native children only when their full base rectangle lies inside the drawer body
+            // (below the header's bottom edge and above the window bottom). Partially exposed controls
+            // are hidden so they can never cover the title bar / close button; D2D previews paint inside bodyClip.
+            const bool visible =
+                showDrawer && r.top >= rDrawerHeader.bottom - 1e-4f && r.bottom <= H + 1e-4f;
             if (! visible)
             {
-                if (IsWindowVisible (ctl))
-                    ShowWindow (ctl, SW_HIDE);
+                if (FocusInControl (ctl))
+                    ReturnDrawerFocusToPlugin ();
+                ShowWindow (ctl, SW_HIDE);
+                CollapseCombo (ctl);
                 return;
             }
             int hOverride = -1;
             if (expanded)
                 hOverride = static_cast<int> (std::lround ((r.bottom - r.top) * scale)) +
-                            static_cast<int> (std::lround (280.f * scale));
+                            static_cast<int> (std::lround (kComboDropExtraHeightDip * scale));
             MoveDip (ctl, r, hOverride);
-            if (! IsWindowVisible (ctl))
+            if ((GetWindowLongPtrW (ctl, GWL_STYLE) & WS_VISIBLE) == 0)
                 ShowWindow (ctl, SW_SHOW);
         };
         place (editCookie, rCookieEdit, false);
@@ -2894,8 +3050,8 @@ struct NativeUi::Impl
         RECT rc {};
         GetWindowRect (ctl, &rc);
         const int w = rc.right - rc.left;
-        const int closedH = static_cast<int> (std::lround (34.f * scale));
-        SetWindowPos (ctl, nullptr, 0, 0, w, closedH + static_cast<int> (std::lround (280.f * scale)),
+        const int closedH = static_cast<int> (std::lround (kComboClosedHeightDip * scale));
+        SetWindowPos (ctl, nullptr, 0, 0, w, closedH + static_cast<int> (std::lround (kComboDropExtraHeightDip * scale)),
                       SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
@@ -2915,7 +3071,7 @@ struct NativeUi::Impl
         const int top = static_cast<int> (SendMessageW (info.hwndList, LB_GETTOPINDEX, 0, 0));
         int itemH = static_cast<int> (SendMessageW (info.hwndList, LB_GETITEMHEIGHT, 0, 0));
         if (itemH <= 0)
-            itemH = std::max (1, static_cast<int> (std::lround (26.f * scale)));
+            itemH = std::max (1, static_cast<int> (std::lround (kComboItemHeightDip * scale)));
         RECT rc {};
         GetClientRect (info.hwndList, &rc);
         const int visible = std::max (1, static_cast<int> (rc.bottom - rc.top) / itemH);
@@ -2969,7 +3125,7 @@ struct NativeUi::Impl
         RECT rc {};
         GetWindowRect (ctl, &rc);
         const int w = rc.right - rc.left;
-        const int closedH = static_cast<int> (std::lround (34.f * scale));
+        const int closedH = static_cast<int> (std::lround (kComboClosedHeightDip * scale));
         SetWindowPos (ctl, nullptr, 0, 0, w, closedH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
@@ -3000,10 +3156,10 @@ struct NativeUi::Impl
             return false;
         SendMessageW (editCookie, EM_SETLIMITTEXT, 8192, 0);
         const wchar_t* qualityItems[] = {L"无损 FLAC（优先，需黑胶 VIP）", L"320k MP3", L"128k MP3"};
-        SendMessageW (comboQuality, kCbSetMinVisible, 9, 0);
+        SendMessageW (comboQuality, kCbSetMinVisible, kComboMinVisibleItems, 0);
         for (const wchar_t* item : qualityItems)
             SendMessageW (comboQuality, CB_ADDSTRING, 0, reinterpret_cast<LPARAM> (item));
-        SendMessageW (comboFont, kCbSetMinVisible, 9, 0);
+        SendMessageW (comboFont, kCbSetMinVisible, kComboMinVisibleItems, 0);
         ApplyControlMetrics ();
 
         editLinkProc = reinterpret_cast<WNDPROC> (
@@ -3054,7 +3210,8 @@ struct NativeUi::Impl
                 return WClearCache;
             if (InRect (drawerRect (rQrBtn), x, y) && qrState != QrState::Loading)
                 return WQrLogin;
-            if (DrawerControlsReady () && InRect (drawerRect (rCookieBox), x, y))
+            if (DrawerControlsReady () && editCookie && IsWindowVisible (editCookie) &&
+                InRect (drawerRect (rCookieBox), x, y))
                 return WCookieBox;
             return WNone;
         }
@@ -3180,8 +3337,8 @@ struct NativeUi::Impl
     void OnMouseWheel (int delta);
     void OnCommand (int id, int code, HWND ctl);
     LRESULT OnCtlColor (HDC hdc, HWND ctl, bool listBox);
-    void OnDrawItem (const DRAWITEMSTRUCT* dis);
-    void OnMeasureItem (MEASUREITEMSTRUCT* mis);
+    bool OnDrawItem (const DRAWITEMSTRUCT* dis);
+    bool OnMeasureItem (MEASUREITEMSTRUCT* mis);
     void OnTimer (UINT_PTR id);
     void OnPaint ();
     void OnSize (int w, int h);
@@ -3225,99 +3382,25 @@ int MouseY (LPARAM lp)
 
 LRESULT CALLBACK NativeUi::Impl::KeyboardHookProc (int code, WPARAM wp, LPARAM lp)
 {
-    if (code == HC_ACTION)
+    if (code == HC_ACTION && (lp & 0x80000000LL) == 0)
     {
-        const bool keyUp = (lp & 0x80000000LL) != 0;
-        if (wp == VK_CONTROL || wp == VK_LCONTROL || wp == VK_RCONTROL)
+        const HWND focus = GetFocus ();
+        Impl* owner = nullptr;
+        if (focus)
         {
-            HookCtrlDown () = ! keyUp;
-        }
-        else if (wp == VK_MENU || wp == VK_LMENU || wp == VK_RMENU)
-        {
-            HookAltDown () = ! keyUp;
-        }
-        else if (! keyUp)
-        {
-            const bool ctrl = HookCtrlDown () || (GetKeyState (VK_CONTROL) & 0x8000) != 0 ||
-                              (GetAsyncKeyState (VK_CONTROL) & 0x8000) != 0;
-            const bool alt = HookAltDown () || (lp & 0x20000000LL) != 0;
-            const HWND focus = GetFocus ();
-            Impl* owner = nullptr;
-            if (focus)
+            for (Impl* candidate : HookOwners ())
             {
-                for (Impl* candidate : HookOwners ())
+                if (candidate && (focus == candidate->editLink || focus == candidate->editCookie))
                 {
-                    if (candidate && (focus == candidate->editLink || focus == candidate->editCookie))
-                    {
-                        owner = candidate;
-                        break;
-                    }
-                }
-            }
-            if (owner && ! alt)
-            {
-                if (ctrl)
-                {
-                    int action = 0;
-                    if (wp == 'A')
-                        action = 1;
-                    else if (wp == 'C')
-                        action = 2;
-                    else if (wp == 'X')
-                        action = 3;
-                    else if (wp == 'V')
-                        action = 4;
-                    else if (wp == 'Z')
-                        action = 5;
-                    if (action != 0)
-                    {
-                        switch (action)
-                        {
-                        case 1:
-                            SendMessageW (focus, EM_SETSEL, 0, -1);
-                            break;
-                        case 2:
-                            SendMessageW (focus, WM_COPY, 0, 0);
-                            break;
-                        case 3:
-                            SendMessageW (focus, WM_CUT, 0, 0);
-                            break;
-                        case 4:
-                            SendMessageW (focus, WM_PASTE, 0, 0);
-                            break;
-                        default:
-                            SendMessageW (focus, WM_UNDO, 0, 0);
-                            break;
-                        }
-                        // Swallow the key-down so the host's accelerator/hotkey pass never receives it.
-                        return 1;
-                    }
-                }
-                else
-                {
-                    // FL Studio's global hotkeys also consume Enter/Delete/Backspace before the
-                    // focused EDIT sees them; replay them locally on the focused control.
-                    if (wp == VK_BACK)
-                    {
-                        SendMessageW (focus, WM_CHAR, L'\b', 1);
-                        return 1;
-                    }
-                    if (wp == VK_DELETE)
-                    {
-                        SendMessageW (focus, WM_KEYDOWN, VK_DELETE, lp);
-                        return 1;
-                    }
-                    if (wp == VK_RETURN)
-                    {
-                        if (focus == owner->editCookie)
-                            SendMessageW (focus, WM_CHAR, L'\r', 1);
-                        else if (owner->hwnd)
-                            PostMessageW (owner->hwnd, kMsgLinkEnter, 0, 0);
-                        return 1;
-                    }
+                    owner = candidate;
+                    break;
                 }
             }
         }
+        // Shared shortcut decision/execution with SubclassProc; modifier state comes only from
+        // the synchronous thread key state (GetKeyState), never from manually tracked booleans.
+        if (owner && owner->HandleEditShortcutForFocus (focus, wp, lp, true))
+            return 1; // swallow so the host's accelerator/hotkey pass never receives the key-down
     }
     return CallNextHookEx (HookHandle (), code, wp, lp);
 }
@@ -4685,6 +4768,10 @@ void NativeUi::Impl::CloseSettings ()
 {
     if (! settingsOpen)
         return;
+    // Hand focus to a plugin-owned window before hiding/collapsing drawer controls; otherwise
+    // Windows can hand focus back to the host's outer window (Delete/Space would edit host tracks).
+    if (FocusInDrawerControls ())
+        ReturnDrawerFocusToPlugin ();
     settingsOpen = false;
     CollapseCombo (comboQuality);
     CollapseCombo (comboFont);
@@ -4971,6 +5058,15 @@ void NativeUi::Impl::LogLayoutRects ()
     add (L"beatHint=", rBeatHint);
     add (L"beatCopy=", rBeatCopyBtn);
     add (L"beatRetry=", rBeatRetryBtn);
+    add (L"drawerHeader=", rDrawerHeader);
+    add (L"drawerClose=", rDrawerClose);
+    add (L"cookieBox=", rCookieBox);
+    add (L"cookieEdit=", rCookieEdit);
+    add (L"qualityCombo=", rQualityCombo);
+    add (L"fontCombo=", rFontCombo);
+    line += L" drawerAnim=" + std::to_wstring (drawerAnim);
+    line += L" drawerScroll=" + std::to_wstring (drawerScroll);
+    line += L" drawerScrollMax=" + std::to_wstring (drawerScrollMax);
     line += L" hint=";
     line += kBeatHintText;
     line += L" rendered=";
@@ -5427,12 +5523,12 @@ LRESULT NativeUi::Impl::OnCtlColor (HDC hdc, HWND ctl, bool listBox)
     return reinterpret_cast<LRESULT> (brushElevated);
 }
 
-void NativeUi::Impl::OnDrawItem (const DRAWITEMSTRUCT* dis)
+bool NativeUi::Impl::OnDrawItem (const DRAWITEMSTRUCT* dis)
 {
     if (! dis || ! dis->hwndItem)
-        return;
+        return false;
     if (dis->hwndItem != comboQuality && dis->hwndItem != comboFont)
-        return;
+        return false;
     HDC hdc = dis->hDC;
     const bool isSelField = dis->itemID == static_cast<UINT> (-1);
     const bool selected = (dis->itemState & ODS_SELECTED) != 0;
@@ -5501,14 +5597,17 @@ void NativeUi::Impl::OnDrawItem (const DRAWITEMSTRUCT* dis)
     }
     if (oldFont)
         SelectObject (hdc, oldFont);
+    return true;
 }
 
-void NativeUi::Impl::OnMeasureItem (MEASUREITEMSTRUCT* mis)
+bool NativeUi::Impl::OnMeasureItem (MEASUREITEMSTRUCT* mis)
 {
-    if (! mis)
-        return;
-    if (mis->CtlType == ODT_COMBOBOX || mis->CtlType == ODT_LISTBOX)
-        mis->itemHeight = static_cast<UINT> (std::lround (26.f * scale));
+    if (! mis || (mis->CtlType != ODT_COMBOBOX && mis->CtlType != ODT_LISTBOX))
+        return false;
+    if (mis->CtlID != kIdQuality && mis->CtlID != kIdFont)
+        return false;
+    mis->itemHeight = static_cast<UINT> (std::lround (kComboItemHeightDip * scale));
+    return true;
 }
 
 void NativeUi::Impl::OnTimer (UINT_PTR id)
@@ -5733,54 +5832,19 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
 
     if ((isLink || isCookie) && msg == WM_KEYDOWN)
     {
-        const auto keyDown = [] (int vk) {
-            return (GetKeyState (vk) & 0x8000) != 0 || (GetAsyncKeyState (vk) & 0x8000) != 0;
-        };
-        const bool ctrl = keyDown (VK_CONTROL) && ! keyDown (VK_MENU);
-        if (ctrl)
-        {
-            if (wp == 'A')
-            {
-                SendMessageW (hwnd, EM_SETSEL, 0, -1);
-                return 0;
-            }
-            if (wp == 'C')
-            {
-                SendMessageW (hwnd, WM_COPY, 0, 0);
-                return 0;
-            }
-            if (wp == 'X')
-            {
-                SendMessageW (hwnd, WM_CUT, 0, 0);
-                return 0;
-            }
-            if (wp == 'V')
-            {
-                SendMessageW (hwnd, WM_PASTE, 0, 0);
-                return 0;
-            }
-            if (wp == 'Z')
-            {
-                SendMessageW (hwnd, WM_UNDO, 0, 0);
-                return 0;
-            }
-        }
-        if (wp == VK_RETURN && isLink)
-        {
-            self->StartResolve ();
-            return 0;
-        }
         if (wp == VK_ESCAPE)
         {
             self->HandleEscape ();
             return 0;
         }
+        if (self->HandleEditShortcutForFocus (hwnd, wp, lp, false))
+            return 0;
     }
     if ((isLink || isCookie) && msg == WM_CHAR)
     {
         if (wp == 0x01) // Ctrl+A: also honour the translated WM_CHAR when the host swallows WM_KEYDOWN
         {
-            SendMessageW (hwnd, EM_SETSEL, 0, -1);
+            self->ExecuteEditShortcut (hwnd, EditShortcut::SelectAll, static_cast<WPARAM> ('A'), lp, false);
             return 0;
         }
         if (wp == 0x03 || wp == 0x16 || wp == 0x18 || wp == 0x1A)
@@ -5793,30 +5857,19 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
     }
     if (isLink && msg == WM_PAINT)
     {
-        const LRESULT painted =
-            old ? CallWindowProcW (old, hwnd, msg, wp, lp) : DefWindowProcW (hwnd, msg, wp, lp);
-        // Multiline EDIT has no native cue banner, so draw the placeholder ourselves at the exact
-        // formatting rect used by the native text (only while empty and unfocused, like EM_SETCUEBANNER).
-        if (GetWindowTextLengthW (hwnd) == 0 && GetFocus () != hwnd && self->fontUi)
+        // Draw native client content and placeholder in one BeginPaint/EndPaint pass so the
+        // placeholder shares the update clip region and never relies on a post-paint GetDC.
+        PAINTSTRUCT ps {};
+        HDC dc = BeginPaint (hwnd, &ps);
+        if (dc)
         {
-            HDC dc = GetDC (hwnd);
-            if (dc)
-            {
-                RECT tr = self->linkFmtRectPx;
-                if (tr.right > tr.left)
-                {
-                    HGDIOBJ oldFont = SelectObject (dc, self->fontUi);
-                    const int oldMode = SetBkMode (dc, TRANSPARENT);
-                    const COLORREF oldColor = SetTextColor (dc, RGB (0x6B, 0x6B, 0x68));
-                    DrawTextW (dc, kLinkPlaceholder, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-                    SetTextColor (dc, oldColor);
-                    SetBkMode (dc, oldMode);
-                    SelectObject (dc, oldFont);
-                }
-                ReleaseDC (hwnd, dc);
-            }
+            if (old)
+                CallWindowProcW (old, hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM> (dc),
+                                 PRF_CLIENT | PRF_ERASEBKGND);
+            self->PaintLinkPlaceholder (dc);
+            EndPaint (hwnd, &ps);
         }
-        return painted;
+        return 0;
     }
     if (isLink && msg == WM_PASTE)
     {
@@ -5829,6 +5882,15 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
     }
     if (isLink && msg == WM_CHAR && (wp == L'\r' || wp == L'\n' || wp == L'\t'))
         return 0;
+    if ((isComboQ || isComboF) && msg == WM_KEYDOWN && wp == VK_ESCAPE)
+    {
+        const bool expanded = isComboQ ? self->comboExpandedQuality : self->comboExpandedFont;
+        if (expanded)
+            self->CollapseCombo (hwnd);
+        else
+            self->HandleEscape ();
+        return 0;
+    }
     if ((isComboQ || isComboF) &&
         (msg == WM_LBUTTONDOWN ||
          (msg == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_SPACE || wp == VK_F4 || wp == VK_DOWN || wp == VK_UP))))
@@ -5961,11 +6023,13 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case WM_CTLCOLORLISTBOX:
         return self->OnCtlColor (reinterpret_cast<HDC> (wp), reinterpret_cast<HWND> (lp), true);
     case WM_DRAWITEM:
-        self->OnDrawItem (reinterpret_cast<DRAWITEMSTRUCT*> (lp));
-        return TRUE;
+        if (self->OnDrawItem (reinterpret_cast<DRAWITEMSTRUCT*> (lp)))
+            return TRUE;
+        break;
     case WM_MEASUREITEM:
-        self->OnMeasureItem (reinterpret_cast<MEASUREITEMSTRUCT*> (lp));
-        return TRUE;
+        if (self->OnMeasureItem (reinterpret_cast<MEASUREITEMSTRUCT*> (lp)))
+            return TRUE;
+        break;
     case WM_TIMER:
         self->OnTimer (static_cast<UINT_PTR> (wp));
         return 0;
@@ -6160,6 +6224,52 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (Runtime::TestMode ())
             return static_cast<LRESULT> (self->dropAnimTicks);
         return 0;
+    case kMsgHookKeyTest: // test hook: invoke thread WH_KEYBOARD decision on UI thread (T11)
+        if (! Runtime::TestMode ())
+            return 0;
+        return static_cast<LRESULT> (Impl::KeyboardHookProc (HC_ACTION, wp, lp));
+    case kMsgLinkPlaceholderTest: // test hook: draw placeholder into memory DC and count ink pixels (T11)
+    {
+        if (! Runtime::TestMode () || ! self->editLink || ! self->hwnd)
+            return 0;
+        self->EnsureLayout ();
+        self->ApplyLinkEditFormatting ();
+        RECT crc {};
+        GetClientRect (self->editLink, &crc);
+        const int w = std::max (64, static_cast<int> (crc.right - crc.left));
+        const int h = std::max (32, static_cast<int> (crc.bottom - crc.top));
+        HDC screenDc = GetDC (self->hwnd);
+        if (! screenDc)
+            return 0;
+        HDC memDc = CreateCompatibleDC (screenDc);
+        HBITMAP bmp = CreateCompatibleBitmap (screenDc, w, h);
+        ReleaseDC (self->hwnd, screenDc);
+        if (! memDc || ! bmp)
+        {
+            if (bmp)
+                DeleteObject (bmp);
+            if (memDc)
+                DeleteDC (memDc);
+            return 0;
+        }
+        HGDIOBJ oldBmp = SelectObject (memDc, bmp);
+        HBRUSH bgBrush = CreateSolidBrush (RGB (0x09, 0x09, 0x0A));
+        RECT full {0, 0, w, h};
+        FillRect (memDc, &full, bgBrush);
+        DeleteObject (bgBrush);
+        self->PaintLinkPlaceholder (memDc);
+        int pixels = 0;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                if (GetPixel (memDc, x, y) != RGB (0x09, 0x09, 0x0A))
+                    ++pixels;
+        SelectObject (memDc, oldBmp);
+        DeleteObject (bmp);
+        DeleteDC (memDc);
+        self->Log (L"event=link-placeholder pixels=" + std::to_wstring (pixels) + L" color=" +
+                   std::to_wstring (ToColorRef (Pal::TextTertiary)));
+        return static_cast<LRESULT> (pixels);
+    }
     default:
         break;
     }
@@ -6726,7 +6836,7 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
     FillRound (rt, cookieBox, 2.f, Pal::InputWell);
     const bool cookieFocus = controlsLive && editCookie && GetFocus () == editCookie;
     StrokeRound (rt, cookieBox, 2.f, cookieFocus ? Pal::Accent : Pal::Border, cookieFocus ? 1.5f : 1.f);
-    if (! controlsLive && editCookie)
+    if (editCookie && (GetWindowLongPtrW (editCookie, GWL_STYLE) & WS_VISIBLE) == 0)
     {
         const std::wstring preview = GetControlText (editCookie);
         if (! preview.empty ())
@@ -6809,7 +6919,7 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
 
     auto drawComboPreview = [&] (const D2D1_RECT_F& baseRect, HWND ctl)
     {
-        if (controlsLive)
+        if (ctl && (GetWindowLongPtrW (ctl, GWL_STYLE) & WS_VISIBLE) != 0)
             return;
         const D2D1_RECT_F cr = shifted (baseRect);
         FillRect (rt, cr, Hex (0x18181B));

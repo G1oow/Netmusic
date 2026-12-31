@@ -69,7 +69,7 @@ const compileFlags = [
 const systemLibs = [
   'kernel32.lib', 'user32.lib', 'gdi32.lib', 'ole32.lib', 'oleaut32.lib', 'advapi32.lib',
   'shell32.lib', 'shlwapi.lib', 'winhttp.lib', 'crypt32.lib', 'bcrypt.lib', 'version.lib',
-  'd2d1.lib', 'dwrite.lib', 'windowscodecs.lib', 'winmm.lib',
+  'd2d1.lib', 'dwrite.lib', 'windowscodecs.lib', 'winmm.lib', 'imm32.lib',
   'mfplat.lib', 'mfreadwrite.lib', 'mfuuid.lib', 'propsys.lib',
   'ws2_32.lib',
 ];

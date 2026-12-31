@@ -23,6 +23,7 @@
 #include <objidl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <imm.h>
 
 #include <algorithm>
 #include <cmath>
@@ -66,6 +67,8 @@ constexpr UINT kMsgLayoutMetrics = WM_APP + 0x73; // test hook: log measured lay
 constexpr UINT kMsgFontTest = WM_APP + 0x74;      // test hook: switch the UI font family (T05)
 constexpr UINT kMsgLayoutRects = WM_APP + 0x75;   // test hook: log layout rectangles + beat hint (T10)
 constexpr UINT kMsgDropAnimStats = WM_APP + 0x76; // test hook: drop-stripe timer frame counter (T10)
+constexpr UINT kMsgLinkPlaceholderTest = WM_APP + 0x77; // test hook: link placeholder memory-DC render (T11)
+constexpr UINT kMsgHookKeyTest = WM_APP + 0x78;     // test hook: run thread WH_KEYBOARD decision (T11)
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -84,6 +87,13 @@ void check (bool ok, const char* what)
     {
         std::printf ("  ok    %s\n", what);
     }
+}
+
+bool OwnWindowShown (HWND w)
+{
+    // Own WS_VISIBLE flag set by ShowWindow (IsWindowVisible also checks ancestor visibility,
+    // which on a non-active hidden test desktop makes all children report invisible).
+    return w && (GetWindowLongPtrW (w, GWL_STYLE) & WS_VISIBLE) != 0;
 }
 
 std::string WideToUtf8 (const std::wstring& w)
@@ -2187,29 +2197,56 @@ int main ()
         std::printf ("[editortest] qr snapshot: %s (%zu bytes)\n", WideToUtf8 (qrPngPath.wstring ()).c_str (),
                      qrPng.size ());
 
-        // Mouse wheel routed to a native child (Cookie EDIT) must still scroll the open drawer;
-        // the child then moves with drawerScroll (covers controls that swallow WM_MOUSEWHEEL).
+        // Mouse wheel routed to a native child (Cookie EDIT) must still scroll the open drawer.
+        // While the Cookie EDIT is fully inside the drawer body it moves up natively; once its top
+        // would cross above the header bottom it is hidden natively (T11) and shown again on scroll back.
         if (children.cookieEdit)
         {
+            auto cookieShiftInfo = [&] (double& topDip, double& hdrBottomDip) {
+                const size_t logBefore = readLog ().size ();
+                SendMessageW (children.host, kMsgLayoutRects, 0, 0);
+                const std::string full = readLog ();
+                const std::string tail = full.size () > logBefore ? full.substr (logBefore) : std::string ();
+                const std::string l = LastLineFor (tail, "event=layout-rects");
+                const std::string ce = FieldOf (l, "cookieEdit=");
+                double a = 0, t = 0, b = 0, r = 0;
+                std::sscanf (ce.c_str (), "%lf,%lf,%lf,%lf", &a, &t, &b, &r);
+                const double dScroll = std::strtod (FieldOf (l, "drawerScroll=").c_str (), nullptr);
+                topDip = t - dScroll;
+                const std::string hd = FieldOf (l, "drawerHeader=");
+                double hl = 0, ht = 0, hr = 0, hb = 0;
+                std::sscanf (hd.c_str (), "%lf,%lf,%lf,%lf", &hl, &ht, &hr, &hb);
+                hdrBottomDip = hb;
+            };
             RECT before {};
             GetWindowRect (children.cookieEdit, &before);
-            for (int i = 0; i < 3; ++i)
-                SendMessageW (children.cookieEdit, WM_MOUSEWHEEL, MAKEWPARAM (0, -WHEEL_DELTA), 0);
+            SendMessageW (children.cookieEdit, WM_MOUSEWHEEL, MAKEWPARAM (0, -48), 0);
             PumpFor (60);
             const std::string scrollLine = LastLineFor (readLog (), "event=drawer-scroll");
             const long long scrollY = NumberFieldOf (scrollLine, "y=");
             check (scrollY > 0, "mouse wheel over the Cookie EDIT forwards to the drawer scroll");
             RECT after {};
             GetWindowRect (children.cookieEdit, &after);
-            check (after.top < before.top, "Cookie EDIT moves up with the drawer scroll");
+            check (OwnWindowShown (children.cookieEdit) && after.top < before.top,
+                   "Cookie EDIT moves up with the drawer scroll while fully inside drawer body");
             std::printf ("[editortest] drawer scroll: %s (cookie top %ld -> %ld)\n", scrollLine.c_str (),
                          before.top, after.top);
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < 4; ++i)
+                SendMessageW (children.cookieEdit, WM_MOUSEWHEEL, MAKEWPARAM (0, -WHEEL_DELTA), 0);
+            PumpFor (60);
+            double shiftTop = 0, hdrB = 0;
+            cookieShiftInfo (shiftTop, hdrB);
+            const std::string scrollLine2 = LastLineFor (readLog (), "event=drawer-scroll");
+            check (NumberFieldOf (scrollLine2, "y=") > scrollY && shiftTop < hdrB - 0.01 &&
+                       ! OwnWindowShown (children.cookieEdit),
+                   "scrolled Cookie EDIT above header boundary is hidden natively instead of covering header");
+            for (int i = 0; i < 6; ++i)
                 SendMessageW (children.cookieEdit, WM_MOUSEWHEEL, MAKEWPARAM (0, WHEEL_DELTA), 0);
             PumpFor (60);
             RECT back {};
             GetWindowRect (children.cookieEdit, &back);
-            check (back.top == before.top, "wheel scroll back restores the Cookie EDIT position");
+            check (OwnWindowShown (children.cookieEdit) && back.top == before.top,
+                   "wheel scroll back restores the Cookie EDIT position");
         }
 
         SendMessageW (children.host, kMsgQrTest, 2, 0);
@@ -2286,6 +2323,577 @@ int main ()
         SendMessageW (children.host, kMsgOpenSettings, 0, 0);
         PumpFor (500);
         WriteTextFile (snapshotPath, pngBeforeQr);
+    }
+
+    // ---- T11: drawer child clipping/focus handoff, shared shortcuts + GetKeyState hook,
+    //           IME composition gating, placeholder paint and combo/owner-draw metrics ----
+    if (children.host && children.linkEdit)
+    {
+        children = CollectChildren (hwnd);
+        HWND cookieCtl = GetDlgItem (children.host, 104);
+        HWND qualityCtl = GetDlgItem (children.host, 102);
+        HWND fontCtl = GetDlgItem (children.host, 103);
+        auto getTextW = [] (HWND ctl) {
+            const int n = ctl ? GetWindowTextLengthW (ctl) : 0;
+            std::wstring t (static_cast<size_t> (n) + 1, L'\0');
+            const int got = ctl ? GetWindowTextW (ctl, t.data (), n + 1) : 0;
+            t.resize (static_cast<size_t> (got));
+            return t;
+        };
+        auto t11LayoutLine = [&] () -> std::string {
+            const size_t before = readLog ().size ();
+            SendMessageW (children.host, kMsgLayoutRects, 0, 0);
+            const std::string full = readLog ();
+            const std::string tail = full.size () > before ? full.substr (before) : std::string ();
+            std::string line = LastLineFor (tail, "event=layout-rects");
+            while (! line.empty () && (line.back () == '\r' || line.back () == '\n'))
+                line.pop_back ();
+            return line;
+        };
+        auto t11Rect = [] (const std::string& line, const char* key, double out[4]) {
+            out[0] = out[1] = out[2] = out[3] = 0.0;
+            const std::string s = FieldOf (line, std::string (key) + "=");
+            std::sscanf (s.c_str (), "%lf,%lf,%lf,%lf", &out[0], &out[1], &out[2], &out[3]);
+        };
+        auto t11Scale = [&] () -> double {
+            const std::string l = t11LayoutLine ();
+            const double dpi = std::strtod (FieldOf (l, "dpi=").c_str (), nullptr);
+            const double zoom = std::strtod (FieldOf (l, "zoom=").c_str (), nullptr);
+            return (dpi > 0 ? dpi / 96.0 : 1.0) * (zoom > 0 ? zoom / 100.0 : 1.0);
+        };
+        auto setCtrlDelta = [&] (int delta) {
+            const WPARAM wp = static_cast<WPARAM> (MAKELONG (0, static_cast<WORD> (static_cast<short> (delta))));
+            SendMessageW (children.host, WM_MOUSEWHEEL, wp, 0);
+            PumpFor (25);
+        };
+        auto setWheelToScroll = [&] (double targetScroll) {
+            for (int pass = 0; pass < 6; ++pass)
+            {
+                const double cur = std::strtod (FieldOf (t11LayoutLine (), "drawerScroll=").c_str (), nullptr);
+                const double diff = targetScroll - cur;
+                if (std::fabs (diff) < 0.6)
+                    break;
+                const double raw = -diff / 48.0 * WHEEL_DELTA;
+                int delta = static_cast<int> (std::lround (raw));
+                if (delta == 0)
+                    delta = diff > 0 ? -2 : 2;
+                setCtrlDelta (delta);
+            }
+        };
+        // Click close through the real child at that point (ChildWindowFromPoint): if a native
+        // child covered the close button it would receive the click and the drawer would stay open.
+        auto clickCloseButtonReal = [&] () -> bool {
+            const std::string l = t11LayoutLine ();
+            double closeR[4];
+            t11Rect (l, "drawerClose", closeR);
+            const double sc = t11Scale ();
+            POINT pt {static_cast<LONG> (std::lround ((closeR[0] + closeR[2]) * 0.5 * sc)),
+                      static_cast<LONG> (std::lround ((closeR[1] + closeR[3]) * 0.5 * sc))};
+            HWND target = ChildWindowFromPoint (children.host, pt);
+            if (target != children.host)
+                return false;
+            const LPARAM lp = MAKELPARAM (pt.x, pt.y);
+            SendMessageW (target, WM_LBUTTONDOWN, MK_LBUTTON, lp);
+            SendMessageW (target, WM_LBUTTONUP, 0, lp);
+            PumpFor (600);
+            const double anim = std::strtod (FieldOf (t11LayoutLine (), "drawerAnim=").c_str (), nullptr);
+            return anim < 0.01;
+        };
+        auto focusInPluginChild = [&] () -> bool {
+            HWND f = GetFocus ();
+            return f && f != hwnd && (f == children.host || IsChild (children.host, f));
+        };
+        auto setKeyStateVk = [] (int vk, bool down) {
+            BYTE ks[256] {};
+            GetKeyboardState (ks);
+            ks[vk] = down ? 0x80 : 0x00;
+            SetKeyboardState (ks);
+        };
+        auto setCtrlModifier = [] (bool down) {
+            BYTE ks[256] {};
+            GetKeyboardState (ks);
+            ks[VK_CONTROL] = ks[VK_LCONTROL] = down ? 0x80 : 0x00;
+            ks[VK_RCONTROL] = 0x00;
+            SetKeyboardState (ks);
+        };
+        auto writeClipboardW = [&] (const wchar_t* text) {
+            if (! OpenClipboard (hwnd))
+                return false;
+            EmptyClipboard ();
+            const SIZE_T bytes = (std::wcslen (text) + 1) * sizeof (wchar_t);
+            HGLOBAL h = GlobalAlloc (GMEM_MOVEABLE, bytes);
+            if (h)
+            {
+                void* p = GlobalLock (h);
+                if (p)
+                    std::memcpy (p, text, bytes);
+                GlobalUnlock (h);
+                SetClipboardData (CF_UNICODETEXT, h);
+            }
+            CloseClipboard ();
+            return h != nullptr;
+        };
+        auto readClipboardW = [&] () -> std::wstring {
+            std::wstring out;
+            if (OpenClipboard (hwnd))
+            {
+                if (HANDLE h = GetClipboardData (CF_UNICODETEXT))
+                    if (const wchar_t* p = static_cast<const wchar_t*> (GlobalLock (h)))
+                    {
+                        out = p;
+                        GlobalUnlock (h);
+                    }
+                CloseClipboard ();
+            }
+            return out;
+        };
+
+        const std::wstring origLinkText = getTextW (children.linkEdit);
+        const std::wstring origCookieText = getTextW (cookieCtl);
+        BYTE origKeyState[256] {};
+        GetKeyboardState (origKeyState);
+        RECT origOuterWr {}, origOuterCr {};
+        GetWindowRect (hwnd, &origOuterWr);
+        GetClientRect (hwnd, &origOuterCr);
+        const int origClientW = origOuterCr.right - origOuterCr.left;
+        const int origClientH = origOuterCr.bottom - origOuterCr.top;
+        const int ncW = static_cast<int> ((origOuterWr.right - origOuterWr.left) - origClientW);
+        const int ncH = static_cast<int> ((origOuterWr.bottom - origOuterWr.top) - origClientH);
+        auto resizeClient = [&] (int cw, int ch) {
+            SetWindowPos (hwnd, nullptr, 0, 0, cw + ncW, ch + ncH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            const std::string want = "px=" + std::to_string (cw) + "x" + std::to_string (ch);
+            return PumpUntil (
+                [&] () { return LastLineFor (readLog (), "event=layout width=").find (want) != std::string::npos; },
+                2500);
+        };
+
+        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+        SendMessageW (children.host, kMsgPage, 0, 0);
+        PumpFor (500);
+        SetWindowTextW (children.linkEdit, L"");
+        SetActiveWindow (hwnd);
+        SetFocus (children.host);
+
+        // --- A. Native-child visibility inside body + close button clicks at many scroll offsets ---
+        check (resizeClient (700, 460), "T11: host resized to 700x460 client for drawer scroll tests");
+        SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+        PumpFor (500);
+        const std::string baseLine = t11LayoutLine ();
+        double hdrR[4], ceR[4], qR[4], fR[4];
+        t11Rect (baseLine, "drawerHeader", hdrR);
+        t11Rect (baseLine, "cookieEdit", ceR);
+        t11Rect (baseLine, "qualityCombo", qR);
+        t11Rect (baseLine, "fontCombo", fR);
+        const double hdrBottom = hdrR[3];
+        // Offset that leaves Cookie EDIT partially exposed above the header bottom edge.
+        const double partialScroll = ceR[1] - hdrBottom + 14.0;
+        const double maxScrollAtStart = std::strtod (FieldOf (baseLine, "drawerScrollMax=").c_str (), nullptr);
+        const double positions[6] = {0.0, 12.0, std::max (partialScroll - 6.0, 1.0), partialScroll,
+                                     std::min (partialScroll + 20.0, maxScrollAtStart), -1.0};
+        int posChecked = 0;
+        bool overlapViolation = false;
+        bool partialHiddenSeen = false;
+        bool partialHiddenAll = true;
+        bool previewDrawn = false;
+        bool fullVisibleOk = true;
+        bool closePointUnobstructed = true;
+        for (double target : positions)
+        {
+            const double maxScroll = std::strtod (FieldOf (t11LayoutLine (), "drawerScrollMax=").c_str (), nullptr);
+            const double goal = target < 0 ? maxScroll : std::min (target, maxScroll);
+            setWheelToScroll (goal);
+            PumpFor (40);
+            const std::string line = t11LayoutLine ();
+            const double actualScroll = std::strtod (FieldOf (line, "drawerScroll=" ).c_str (), nullptr);
+            const double scale = t11Scale ();
+            RECT hostCr {};
+            GetClientRect (children.host, &hostCr);
+            HWND drawerControls[3] = {cookieCtl, qualityCtl, fontCtl};
+            for (HWND ctl : drawerControls)
+            {
+                if (! ctl || ! IsWindowVisible (ctl))
+                    continue;
+                RECT r {};
+                GetWindowRect (ctl, &r);
+                POINT origin {0, 0};
+                ClientToScreen (children.host, &origin);
+                const double topDip = (r.top - origin.y) / scale;
+                const double botDip = (r.bottom - origin.y) / scale;
+                if (topDip < hdrBottom - 0.5 || botDip > (hostCr.bottom - hostCr.top) / scale + 2.0)
+                    overlapViolation = true;
+            }
+            const double cookieShiftTop = ceR[1] - actualScroll;
+            const double cookieShiftBot = ceR[3] - actualScroll;
+            const double windowDipH = (hostCr.bottom - hostCr.top) / scale;
+            const double basesTop[3] = {ceR[1], qR[1], fR[1]};
+            const double basesBot[3] = {ceR[3], qR[3], fR[3]};
+            for (int ci = 0; ci < 3; ++ci)
+            {
+                const bool wantNative = (basesTop[ci] - actualScroll) >= hdrBottom - 1e-4 &&
+                                        (basesBot[ci] - actualScroll) <= windowDipH + 1e-4;
+                if (OwnWindowShown (drawerControls[ci]) != wantNative)
+                    overlapViolation = true;
+            }
+            if (actualScroll < 10.0)
+                fullVisibleOk = fullVisibleOk && OwnWindowShown (cookieCtl);
+            if (cookieShiftTop < hdrBottom - 1.0 && cookieShiftBot > hdrBottom + 10.0)
+            {
+                if (! OwnWindowShown (cookieCtl))
+                {
+                    partialHiddenSeen = true;
+                    SetWindowTextW (cookieCtl, L"T11_PREVIEW_SENTINEL_TEXT_0123456789");
+                    SendMessageW (children.host, kMsgSnapshot, 0, 0);
+                    const std::string snapWithText = ReadFileBytes (snapshotPath);
+                    SetWindowTextW (cookieCtl, L"");
+                    SendMessageW (children.host, kMsgSnapshot, 0, 0);
+                    const std::string snapEmpty = ReadFileBytes (snapshotPath);
+                    if (! snapWithText.empty () && snapWithText != snapEmpty)
+                        previewDrawn = true;
+                    SetWindowTextW (cookieCtl, origCookieText.c_str ());
+                }
+                else
+                    partialHiddenAll = false;
+            }
+            double closeR[4];
+            t11Rect (line, "drawerClose", closeR);
+            const double sc2 = t11Scale ();
+            POINT cpt {static_cast<LONG> (std::lround ((closeR[0] + closeR[2]) * 0.5 * sc2)),
+                       static_cast<LONG> (std::lround ((closeR[1] + closeR[3]) * 0.5 * sc2))};
+            if (ChildWindowFromPoint (children.host, cpt) != children.host)
+                closePointUnobstructed = false;
+            if (clickCloseButtonReal ())
+                ++posChecked;
+            SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+            PumpFor (500);
+        }
+        check (! overlapViolation, "T11: native drawer child visibility matches full-body containment and never overlaps header");
+        check (fullVisibleOk, "T11: Cookie EDIT stays native-visible while fully inside drawer body");
+        check (partialHiddenSeen && partialHiddenAll && previewDrawn,
+               "T11: partially exposed Cookie EDIT is hidden natively and drawn by clipped D2D preview");
+        check (closePointUnobstructed && posChecked == 6,
+               "T11: close button unobstructed and real hit-tested clicks close drawer at 6 scroll offsets");
+
+        // --- B. Focus handoff to plugin child window when closing via button or Esc ---
+        const bool caseEsc[4] = {false, true, false, true};
+        const bool caseCombo[4] = {false, false, true, true};
+        for (int i = 0; i < 4; ++i)
+        {
+            SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+            PumpFor (450);
+            SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+            PumpFor (500);
+            HWND targetCtl = caseCombo[i] ? qualityCtl : cookieCtl;
+            SetActiveWindow (hwnd);
+            SetFocus (targetCtl);
+            const bool hadFocus = GetFocus () == targetCtl;
+            bool closedOk = false;
+            if (caseEsc[i])
+            {
+                SendMessageW (targetCtl, WM_KEYDOWN, VK_ESCAPE, 0);
+                PumpFor (600);
+                closedOk = std::strtod (FieldOf (t11LayoutLine (), "drawerAnim=").c_str (), nullptr) < 0.01;
+            }
+            else
+                closedOk = clickCloseButtonReal ();
+            check (hadFocus && closedOk && focusInPluginChild (),
+                   caseCombo[i]
+                       ? (caseEsc[i] ? "T11: focus on quality combo + Esc closes drawer with focus in plugin child window"
+                                     : "T11: focus on quality combo + close click closes drawer with focus in plugin child window")
+                       : (caseEsc[i] ? "T11: focus on Cookie EDIT + Esc closes drawer with focus in plugin child window"
+                                     : "T11: focus on Cookie EDIT + close click closes drawer with focus in plugin child window"));
+        }
+
+        // --- C. GetKeyState-based hook, external modifier release, non-composing shortcuts ---
+        // Deliver one key through the thread WH_KEYBOARD hook decision first (exact KeyboardHookProc),
+        // and only when the hook does not swallow (returns 0) run the host loop's TranslateAccelerator
+        // -> TranslateMessage -> DispatchMessage sequence. PostMessageW bypasses WH_KEYBOARD on Win32.
+        auto deliverKey = [&] (HWND target, WPARAM vk, LPARAM lp) -> LRESULT {
+            const LRESULT hookRet = SendMessageW (children.host, kMsgHookKeyTest, vk, lp);
+            if (hookRet != 0)
+                return hookRet;
+            MSG m {};
+            m.hwnd = target;
+            m.message = WM_KEYDOWN;
+            m.wParam = vk;
+            m.lParam = lp;
+            m.time = GetTickCount ();
+            GetCursorPos (&m.pt);
+            if (gHostAccel && TranslateAcceleratorW (gHostWnd, gHostAccel, &m))
+                return 1;
+            TranslateMessage (&m);
+            DispatchMessageW (&m);
+            PumpFor (40); // dispatch any WM_CHAR posted by TranslateMessage
+            return 0;
+        };
+        SendMessageW (children.host, kMsgPage, 0, 0);
+        PumpFor (100);
+        SetActiveWindow (hwnd);
+        SetFocus (children.linkEdit);
+        check (GetFocus () == children.linkEdit, "T11: URL EDIT holds thread focus for hook tests");
+        SetWindowTextW (children.linkEdit, L"https://music.163.com/song?id=1333340512");
+        SendMessageW (children.linkEdit, EM_SETSEL, 0, 0);
+        setCtrlModifier (true);
+        gAccelHits = 0;
+        const LRESULT ctrlASwallowed = deliverKey (children.linkEdit, 'A', 1);
+        DWORD selS = 0, selE = 0;
+        SendMessageW (children.linkEdit, EM_GETSEL, reinterpret_cast<WPARAM> (&selS),
+                      reinterpret_cast<LPARAM> (&selE));
+        check (ctrlASwallowed == 1 && selS == 0 && selE == 40 && gAccelHits == 0,
+               "T11: hook swallows Ctrl+A via GetKeyState and selects all with host accelerator hits 0");
+        setCtrlModifier (false);
+        SetWindowTextW (children.linkEdit, L"xyz");
+        SendMessageW (children.linkEdit, EM_SETSEL, 3, 3);
+        gAccelHits = 0;
+        const LRESULT releasedHookRet = SendMessageW (children.host, kMsgHookKeyTest, 'A', 1);
+        deliverKey (children.linkEdit, 'A', 1);
+        const std::wstring afterA = getTextW (children.linkEdit);
+        SendMessageW (children.linkEdit, EM_GETSEL, reinterpret_cast<WPARAM> (&selS),
+                      reinterpret_cast<LPARAM> (&selE));
+        check (releasedHookRet == 0 && afterA == L"xyza" && selS == 4 && selE == 4 && gAccelHits == 0,
+               "T11: after external Ctrl release plain 'a' types into URL EDIT instead of select-all");
+        SetWindowTextW (children.linkEdit, L"abcDEF");
+        SendMessageW (children.linkEdit, EM_SETSEL, 0, 3);
+        gAccelHits = 0;
+        setCtrlModifier (true);
+        deliverKey (children.linkEdit, 'C', 1);
+        check (readClipboardW () == L"abc" && gAccelHits == 0,
+               "T11: Ctrl+C copies selection via shared shortcut");
+        SetWindowTextW (children.linkEdit, L"start|");
+        SendMessageW (children.linkEdit, EM_SETSEL, 6, 6);
+        writeClipboardW (L"clip");
+        gAccelHits = 0;
+        deliverKey (children.linkEdit, 'V', 1);
+        setCtrlModifier (false);
+        check (getTextW (children.linkEdit) == L"start|clip" && gAccelHits == 0,
+               "T11: Ctrl+V pastes via shared shortcut without duplicate WM_CHAR");
+        SetWindowTextW (children.linkEdit, L"abcd");
+        SendMessageW (children.linkEdit, EM_SETSEL, 4, 4);
+        gAccelHits = 0;
+        deliverKey (children.linkEdit, VK_BACK, 1);
+        check (getTextW (children.linkEdit) == L"abc" && gAccelHits == 0,
+               "T11: non-composing Backspace deletes once via hook with host accelerator hits 0");
+        SendMessageW (children.linkEdit, EM_SETSEL, 0, 0);
+        gAccelHits = 0;
+        deliverKey (children.linkEdit, VK_DELETE, 1);
+        check (getTextW (children.linkEdit) == L"bc" && gAccelHits == 0,
+               "T11: non-composing Delete deletes once via hook with host accelerator hits 0");
+        SetWindowTextW (children.linkEdit, L"");
+        SetFocus (children.linkEdit);
+        gAccelHits = 0;
+        const size_t enterLogBefore = readLog ().size ();
+        deliverKey (children.linkEdit, VK_RETURN, 1);
+        PumpFor (150);
+        const std::string enterTail = readLog ().substr (enterLogBefore);
+        check (LastLineFor (enterTail, "event=banner").find ("level=1") != std::string::npos && gAccelHits == 0,
+               "T11: non-composing Enter triggers resolve locally with host accelerator hits 0");
+        SendMessageW (children.linkEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+        PumpFor (60);
+        SendMessageW (children.linkEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+        PumpFor (60);
+
+        SetWindowTextW (children.linkEdit, L"subclass");
+        SendMessageW (children.linkEdit, EM_SETSEL, 0, 0);
+        setCtrlModifier (true);
+        SendMessageW (children.linkEdit, WM_KEYDOWN, 'A', 0);
+        setCtrlModifier (false);
+        SendMessageW (children.linkEdit, EM_GETSEL, reinterpret_cast<WPARAM> (&selS),
+                      reinterpret_cast<LPARAM> (&selE));
+        check (selS == 0 && selE == 8, "T11: subclass WM_KEYDOWN Ctrl+A uses shared action directly");
+        SendMessageW (children.linkEdit, WM_CHAR, 0x01, 0);
+        SendMessageW (children.linkEdit, EM_GETSEL, reinterpret_cast<WPARAM> (&selS),
+                      reinterpret_cast<LPARAM> (&selE));
+        check (selS == 0 && selE == 8, "T11: WM_CHAR 0x01 fallback uses shared SelectAll action");
+
+        SetWindowTextW (children.linkEdit, L"altkey");
+        SendMessageW (children.linkEdit, EM_SETSEL, 2, 2);
+        setKeyStateVk (VK_MENU, true);
+        SendMessageW (children.linkEdit, WM_KEYDOWN, 'A', 0);
+        setKeyStateVk (VK_MENU, false);
+        SendMessageW (children.linkEdit, EM_GETSEL, reinterpret_cast<WPARAM> (&selS),
+                      reinterpret_cast<LPARAM> (&selE));
+        check (!(selS == 0 && selE == 6), "T11: Alt+A is not mapped to SelectAll shortcut");
+
+        // --- D. Simulated IME composition: Backspace/Enter pass through hook without replay ---
+        auto runImeCase = [&] (HWND target, const std::function<LRESULT (HWND, WPARAM, LPARAM)>& deliver) -> bool {
+            HIMC himc = ImmCreateContext ();
+            HIMC oldImc = himc ? ImmAssociateContext (target, himc) : nullptr;
+            bool ok = false;
+            if (himc)
+            {
+                ImmSetOpenStatus (himc, TRUE);
+                wchar_t comp[] = L"ni";
+                ImmSetCompositionStringW (himc, SCS_SETSTR, comp, 4, nullptr, 0);
+                SendMessageW (target, WM_IME_STARTCOMPOSITION, 0, 0);
+                SendMessageW (target, WM_IME_COMPOSITION, GCS_COMPSTR, 0);
+                const LONG compBytes = ImmGetCompositionStringW (himc, GCS_COMPSTR, nullptr, 0);
+                if (compBytes > 0)
+                {
+                    const std::wstring textBefore = getTextW (target);
+                    gAccelHits = 0;
+                    deliver (target, VK_BACK, 1);
+                    PumpFor (80);
+                    const std::wstring textAfterBack = getTextW (target);
+                    const int backHits = gAccelHits;
+                    gAccelHits = 0;
+                    deliver (target, VK_RETURN, 1);
+                    PumpFor (80);
+                    const std::wstring textAfterEnter = getTextW (target);
+                    ok = backHits > 0 && gAccelHits > 0 && textAfterBack == textBefore &&
+                         textAfterEnter == textBefore;
+                }
+                ImmNotifyIME (himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                SendMessageW (target, WM_IME_ENDCOMPOSITION, 0, 0);
+                ImmAssociateContext (target, oldImc);
+                ImmDestroyContext (himc);
+            }
+            return ok;
+        };
+        SetActiveWindow (hwnd);
+        SetWindowTextW (children.linkEdit, L"compose");
+        SendMessageW (children.linkEdit, EM_SETSEL, 7, 7);
+        SetFocus (children.linkEdit);
+        check (runImeCase (children.linkEdit, deliverKey),
+               "T11: IME composing Backspace/Enter on URL EDIT are not swallowed/replayed by hook");
+        SetWindowTextW (children.linkEdit, L"abcd");
+        SendMessageW (children.linkEdit, EM_SETSEL, 4, 4);
+        SetActiveWindow (hwnd);
+        SetFocus (children.linkEdit);
+        gAccelHits = 0;
+        const bool refocusedLink = GetFocus () == children.linkEdit;
+        deliverKey (children.linkEdit, VK_BACK, 1);
+        check (refocusedLink && getTextW (children.linkEdit) == L"abc" && gAccelHits == 0,
+               "T11: after IME composition ends, non-composing Backspace protection works again");
+
+        SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+        PumpFor (500);
+        if (cookieCtl)
+        {
+            SetWindowTextW (cookieCtl, L"line1");
+            SendMessageW (cookieCtl, EM_SETSEL, 5, 5);
+            SetActiveWindow (hwnd);
+            SetFocus (cookieCtl);
+            check (runImeCase (cookieCtl, deliverKey),
+                   "T11: IME composing Backspace/Enter on Cookie EDIT do not insert newline or delete char");
+            SetWindowTextW (cookieCtl, L"ab");
+            SendMessageW (cookieCtl, EM_SETSEL, 2, 2);
+            SendMessageW (cookieCtl, WM_KEYDOWN, VK_RETURN, 0);
+            check (SendMessageW (cookieCtl, EM_GETLINECOUNT, 0, 0) == 2,
+                   "T11: non-composing Cookie Enter inserts newline through shared action");
+            SetWindowTextW (cookieCtl, origCookieText.c_str ());
+        }
+        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+        PumpFor (500);
+
+        // --- E. Placeholder painting, palette token, combo constants, non-own owner-draw default ---
+        SetActiveWindow (hwnd);
+        SetWindowTextW (children.linkEdit, L"");
+        SetFocus (children.host);
+        const int phPixels = static_cast<int> (SendMessageW (children.host, kMsgLinkPlaceholderTest, 0, 0));
+        const std::string phLog = LastLineFor (readLog (), "event=link-placeholder");
+        const long long expectedColor = static_cast<long long> (RGB (0x6B, 0x6B, 0x68));
+        SetFocus (children.linkEdit);
+        const int phFocusedPixels = static_cast<int> (SendMessageW (children.host, kMsgLinkPlaceholderTest, 0, 0));
+        SetFocus (children.host);
+        SetWindowTextW (children.linkEdit, L"has text");
+        const int phTextPixels = static_cast<int> (SendMessageW (children.host, kMsgLinkPlaceholderTest, 0, 0));
+        check (phPixels > 0 && phFocusedPixels == 0 && phTextPixels == 0 &&
+                   NumberFieldOf (phLog, "color=") == expectedColor,
+               "T11: placeholder paints into memory DC only when empty+unfocused using Pal::TextTertiary");
+        SetWindowTextW (children.linkEdit, L"");
+        InvalidateRect (children.linkEdit, nullptr, TRUE);
+        UpdateWindow (children.linkEdit);
+        check (GetUpdateRect (children.linkEdit, nullptr, FALSE) == FALSE,
+               "T11: link WM_PAINT consumes its update region via BeginPaint/EndPaint");
+        {
+            SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", nullptr);
+            const LRESULT unhookedPixels = SendMessageW (children.host, kMsgLinkPlaceholderTest, 0, 0);
+            SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", L"1");
+            check (unhookedPixels == 0 && phPixels > 0,
+                   "T11: link placeholder hook is ignored when NETMUSIC_EDITOR_TEST is unset");
+        }
+
+        const double scaleNow = t11Scale ();
+        MEASUREITEMSTRUCT misOwn {};
+        misOwn.CtlType = ODT_COMBOBOX;
+        misOwn.CtlID = 103;
+        const LRESULT ownMeasureR = SendMessageW (children.host, WM_MEASUREITEM, 0, reinterpret_cast<LPARAM> (&misOwn));
+        MEASUREITEMSTRUCT misForeign {};
+        misForeign.CtlType = ODT_LISTBOX;
+        misForeign.CtlID = 9999;
+        misForeign.itemHeight = 123;
+        const LRESULT expectedForeignMeasure =
+            DefWindowProcW (children.host, WM_MEASUREITEM, 0, reinterpret_cast<LPARAM> (&misForeign));
+        misForeign.itemHeight = 123;
+        const LRESULT foreignMeasureR =
+            SendMessageW (children.host, WM_MEASUREITEM, 0, reinterpret_cast<LPARAM> (&misForeign));
+        double qR2[4], fR2[4];
+        const std::string l2 = t11LayoutLine ();
+        t11Rect (l2, "qualityCombo", qR2);
+        t11Rect (l2, "fontCombo", fR2);
+        check (ownMeasureR == TRUE && misOwn.itemHeight == static_cast<UINT> (std::lround (26.0 * scaleNow)) &&
+                   std::fabs ((qR2[3] - qR2[1]) - 34.0) < 0.05 && std::fabs ((fR2[3] - fR2[1]) - 34.0) < 0.05 &&
+                   foreignMeasureR == expectedForeignMeasure && misForeign.itemHeight == 123,
+               "T11: combo height constants unify layout/measure and foreign WM_MEASUREITEM uses default flow");
+        {
+            HDC scr = GetDC (children.host);
+            HDC mem = scr ? CreateCompatibleDC (scr) : nullptr;
+            HBITMAP bmp = (scr && mem) ? CreateCompatibleBitmap (scr, 32, 32) : nullptr;
+            if (bmp)
+            {
+                HGDIOBJ oldB = SelectObject (mem, bmp);
+                HBRUSH white = CreateSolidBrush (RGB (255, 255, 255));
+                RECT rc {0, 0, 32, 32};
+                FillRect (mem, &rc, white);
+                DeleteObject (white);
+                DRAWITEMSTRUCT disOwn {};
+                disOwn.CtlType = ODT_COMBOBOX;
+                disOwn.CtlID = 103;
+                disOwn.hwndItem = fontCtl;
+                disOwn.itemID = 0;
+                disOwn.hDC = mem;
+                disOwn.rcItem = {0, 0, 32, 32};
+                const LRESULT ownDrawR = SendMessageW (children.host, WM_DRAWITEM, 0, reinterpret_cast<LPARAM> (&disOwn));
+
+                FillRect (mem, &rc, white);
+                DeleteObject (white);
+                DRAWITEMSTRUCT disForeign = disOwn;
+                disForeign.hwndItem = children.host;
+                disForeign.CtlID = 9999;
+                const LRESULT foreignDrawR =
+                    SendMessageW (children.host, WM_DRAWITEM, 0, reinterpret_cast<LPARAM> (&disForeign));
+                const LRESULT expectedForeignDraw =
+                    DefWindowProcW (children.host, WM_DRAWITEM, 0, reinterpret_cast<LPARAM> (&disForeign));
+                bool pixelsUntouched = true;
+                for (int y = 0; y < 32 && pixelsUntouched; ++y)
+                    for (int x = 0; x < 32 && pixelsUntouched; ++x)
+                        if (GetPixel (mem, x, y) != RGB (255, 255, 255))
+                            pixelsUntouched = false;
+                check (ownDrawR == TRUE && foreignDrawR == expectedForeignDraw && pixelsUntouched,
+                       "T11: own WM_DRAWITEM handled and non-own WM_DRAWITEM falls through to default flow");
+                SelectObject (mem, oldB);
+                DeleteObject (bmp);
+            }
+            else
+                check (false, "T11: memory DC created for WM_DRAWITEM test");
+            if (mem)
+                DeleteDC (mem);
+            if (scr)
+                ReleaseDC (children.host, scr);
+        }
+
+        setCtrlModifier (false);
+        SetKeyboardState (origKeyState);
+        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+        PumpFor (450);
+        SendMessageW (children.host, WM_KEYDOWN, VK_ESCAPE, 0);
+        SendMessageW (children.host, kMsgPage, 0, 0);
+        SetWindowTextW (children.linkEdit, origLinkText.c_str ());
+        if (cookieCtl)
+            SetWindowTextW (cookieCtl, origCookieText.c_str ());
+        resizeClient (origClientW, origClientH);
+        SetActiveWindow (hwnd);
+        SetFocus (children.linkEdit);
+        PumpFor (150);
     }
 
     // OLE drag data object: CF_HDROP must expose the cached audio absolute path.
@@ -3820,6 +4428,29 @@ int main ()
                 SendMessageW (prodChildren.host, kMsgLayoutMetrics, 0, 0);
                 SendMessageW (prodChildren.host, kMsgLayoutRects, 0, 0);
                 SendMessageW (prodChildren.host, kMsgDropAnimStats, 0, 0);
+                SendMessageW (prodChildren.host, kMsgLinkPlaceholderTest, 0, 0);
+                {
+                    HWND prodLink = GetDlgItem (prodChildren.host, 101);
+                    if (prodLink)
+                    {
+                        SetActiveWindow (prodHost);
+                        SetFocus (prodLink);
+                        SetWindowTextW (prodLink, L"abc");
+                        SendMessageW (prodLink, EM_SETSEL, 0, 0);
+                        BYTE ks[256] {};
+                        GetKeyboardState (ks);
+                        BYTE savedKs[256];
+                        std::memcpy (savedKs, ks, sizeof (ks));
+                        ks[VK_CONTROL] = ks[VK_LCONTROL] = 0x80;
+                        SetKeyboardState (ks);
+                        const LRESULT prodHookR = SendMessageW (prodChildren.host, kMsgHookKeyTest, 'A', 1);
+                        SetKeyboardState (savedKs);
+                        DWORD ps = 1, pe = 2;
+                        SendMessageW (prodLink, EM_GETSEL, reinterpret_cast<WPARAM> (&ps), reinterpret_cast<LPARAM> (&pe));
+                        check (prodHookR == 0 && ps == 0 && pe == 0,
+                               "production-gate: hook key test hook is ignored outside test mode (non-zero baseline)");
+                    }
+                }
                 SendMessageW (prodChildren.host, kMsgFontTest, 0,
                               reinterpret_cast<LPARAM> (L"Microsoft YaHei"));
                 PumpFor (200);
@@ -3852,6 +4483,8 @@ int main ()
                        "production-gate: layout metrics hook is ignored");
                 check (prodTail.find ("event=layout-rects") == std::string::npos,
                        "production-gate: layout rectangles hook is ignored");
+                check (prodTail.find ("event=link-placeholder") == std::string::npos,
+                       "production-gate: link placeholder hook is ignored");
                 check (prodTail.find ("event=font-test") == std::string::npos,
                        "production-gate: font test hook is ignored");
                 check (SendMessageW (prodChildren.host, kMsgMsgStats, 0, 0) == 0,
