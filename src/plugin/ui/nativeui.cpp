@@ -1554,6 +1554,7 @@ struct NativeUi::Impl
     bool beatKeyFromModel = false;
     std::wstring beatKey;
     std::wstring beatError;
+    std::wstring lastBeatHintRendered; // test observability: exact text last passed to DrawUiText
     uint64_t beatToken = 0;
     std::atomic<uint64_t> beatTokenLatest {0};
     std::thread beatThread;
@@ -1589,6 +1590,7 @@ struct NativeUi::Impl
     bool topbarShowBrand = true;
     bool topbarTabsCompact = false;
     bool topbarSettingsCompact = false;
+    bool topbarEmergency = false; // structurally disjoint proportional fallback for tiny DIP widths
     int topbarVersionMode = 0; // 0 hidden, 1 short "0.1.0", 2 full "VST3 // 0.1.0"
     std::wstring topbarAuthText;
     std::wstring topbarVersionText;
@@ -2145,7 +2147,8 @@ struct NativeUi::Impl
         auto planZoomValW = [&] (const TopbarPlan& p) {
             return p.dense ? std::max (34.f, zoomTextW + 8.f) : zoomValW;
         };
-        TopbarPlan chosen = plans[sizeof (plans) / sizeof (plans[0]) - 1];
+        TopbarPlan chosen = plans[0];
+        bool planFound = false;
         for (const TopbarPlan& plan : plans)
         {
             const float settingsLeft = W - pad - planSettingsW (plan);
@@ -2162,39 +2165,94 @@ struct NativeUi::Impl
             if (tabBeatRight + 8.f <= zoomOutLeft && zoomOutLeft >= pad && settingsLeft >= pad)
             {
                 chosen = plan;
+                planFound = true;
                 break;
             }
         }
-        topbarShowBrand = chosen.showBrand;
-        topbarTabsCompact = chosen.compactTabs;
-        topbarSettingsCompact = chosen.compactSettings;
-        topbarAuth = static_cast<TopbarAuthMode> (chosen.auth);
-        topbarAuthText = chosen.auth == 1 ? authShortText : authFullText;
-        const float settingsW = planSettingsW (chosen);
-        rSettingsBtn = {W - pad - settingsW, (topH - 28.f) / 2.f, W - pad, (topH + 28.f) / 2.f};
-        const float authW = planAuthW (chosen);
-        if (chosen.auth == 3)
-            rAuthPill = D2D1_RECT_F {};
-        else
-            rAuthPill = {rSettingsBtn.left - chosen.authGap - authW, (topH - 28.f) / 2.f,
-                         rSettingsBtn.left - chosen.authGap, (topH + 28.f) / 2.f};
-        const float authLeft = chosen.auth == 3 ? rSettingsBtn.left : rAuthPill.left;
-        const float chosenZoomBtnW = planZoomBtnW (chosen);
-        const float chosenZoomValW = planZoomValW (chosen);
-        rZoomIn = {authLeft - chosen.zoomGap - chosenZoomBtnW, (topH - zoomBtnH) / 2.f,
-                   authLeft - chosen.zoomGap, (topH + zoomBtnH) / 2.f};
-        rZoomValue = {rZoomIn.left - 2.f - chosenZoomValW, (topH - 28.f) / 2.f, rZoomIn.left - 2.f,
-                      (topH + 28.f) / 2.f};
-        rZoomOut = {rZoomValue.left - 2.f - chosenZoomBtnW, (topH - zoomBtnH) / 2.f, rZoomValue.left - 2.f,
-                    (topH + zoomBtnH) / 2.f};
-        // Page tabs: 解析 | 节拍, sitting between the brand divider and the version label.
-        const float tabStart = chosen.showBrand ? (pad + brandW + 12.f + 12.f) : pad;
-        const float tabGap = chosen.compactTabs ? 4.f : 6.f;
-        const float tabParseW = planTabW (tabParseTextW, chosen);
-        const float tabBeatW = planTabW (tabBeatTextW, chosen);
-        rTabParse = {tabStart, tabY, tabStart + tabParseW, tabY + tabH};
-        rTabBeat = {rTabParse.right + tabGap, tabY, rTabParse.right + tabGap + tabBeatW, tabY + tabH};
+        topbarEmergency = ! planFound;
+        if (topbarEmergency)
         {
+            // Structurally disjoint emergency layout for extremely small effective DIP widths
+            // (e.g. 560 px minimum window at 175%-200% OS DPI plus 150% UI zoom => W ~ 160-215).
+            // Every functional control is shrunk proportionally on one row with fixed gaps, so
+            // the rectangles stay pairwise disjoint for any W > 0; decorative items are hidden.
+            topbarShowBrand = false;
+            topbarTabsCompact = true;
+            topbarSettingsCompact = true;
+            topbarAuth = TopbarAuthMode::Hidden;
+            topbarAuthText = authFullText;
+            rAuthPill = D2D1_RECT_F {};
+            topbarVersionMode = 0;
+            topbarVersionText.clear ();
+            rTopVersion = D2D1_RECT_F {};
+            float edge = 4.f;
+            float gap = 2.f;
+            float innerGap = 1.f;
+            if (W <= 24.f)
+            {
+                edge = 0.f;
+                gap = 0.f;
+                innerGap = 0.f;
+            }
+            else if (edge * 2.f + gap * 3.f + innerGap * 2.f >= W)
+            {
+                gap = 0.f;
+                innerGap = 0.f;
+                if (edge * 2.f >= W)
+                    edge = 0.f;
+            }
+            const float remaining = std::max (0.f, W - edge * 2.f - gap * 3.f - innerGap * 2.f);
+            // Preferred proportions: two tabs, zoom out, zoom value, zoom in, settings.
+            const float weights[] = {40.f, 40.f, 20.f, 26.f, 20.f, 36.f};
+            const float scaleW = remaining / 182.f;
+            float x = edge;
+            auto put = [&] (D2D1_RECT_F& r, float w, float top, float bottom) {
+                r = {x, top, x + w, bottom};
+                x += w;
+            };
+            put (rTabParse, weights[0] * scaleW, tabY, tabY + tabH);
+            x += gap;
+            put (rTabBeat, weights[1] * scaleW, tabY, tabY + tabH);
+            x += gap;
+            put (rZoomOut, weights[2] * scaleW, (topH - zoomBtnH) / 2.f, (topH + zoomBtnH) / 2.f);
+            x += innerGap;
+            put (rZoomValue, weights[3] * scaleW, (topH - 28.f) / 2.f, (topH + 28.f) / 2.f);
+            x += innerGap;
+            put (rZoomIn, weights[4] * scaleW, (topH - zoomBtnH) / 2.f, (topH + zoomBtnH) / 2.f);
+            x += gap;
+            put (rSettingsBtn, weights[5] * scaleW, (topH - 28.f) / 2.f, (topH + 28.f) / 2.f);
+        }
+        else
+        {
+            topbarShowBrand = chosen.showBrand;
+            topbarTabsCompact = chosen.compactTabs;
+            topbarSettingsCompact = chosen.compactSettings;
+            topbarAuth = static_cast<TopbarAuthMode> (chosen.auth);
+            topbarAuthText = chosen.auth == 1 ? authShortText : authFullText;
+            const float settingsW = planSettingsW (chosen);
+            rSettingsBtn = {W - pad - settingsW, (topH - 28.f) / 2.f, W - pad, (topH + 28.f) / 2.f};
+            const float authW = planAuthW (chosen);
+            if (chosen.auth == 3)
+                rAuthPill = D2D1_RECT_F {};
+            else
+                rAuthPill = {rSettingsBtn.left - chosen.authGap - authW, (topH - 28.f) / 2.f,
+                             rSettingsBtn.left - chosen.authGap, (topH + 28.f) / 2.f};
+            const float authLeft = chosen.auth == 3 ? rSettingsBtn.left : rAuthPill.left;
+            const float chosenZoomBtnW = planZoomBtnW (chosen);
+            const float chosenZoomValW = planZoomValW (chosen);
+            rZoomIn = {authLeft - chosen.zoomGap - chosenZoomBtnW, (topH - zoomBtnH) / 2.f,
+                       authLeft - chosen.zoomGap, (topH + zoomBtnH) / 2.f};
+            rZoomValue = {rZoomIn.left - 2.f - chosenZoomValW, (topH - 28.f) / 2.f, rZoomIn.left - 2.f,
+                          (topH + 28.f) / 2.f};
+            rZoomOut = {rZoomValue.left - 2.f - chosenZoomBtnW, (topH - zoomBtnH) / 2.f, rZoomValue.left - 2.f,
+                        (topH + zoomBtnH) / 2.f};
+            // Page tabs: 解析 | 节拍, sitting between the brand divider and the version label.
+            const float tabStart = chosen.showBrand ? (pad + brandW + 12.f + 12.f) : pad;
+            const float tabGap = chosen.compactTabs ? 4.f : 6.f;
+            const float tabParseW = planTabW (tabParseTextW, chosen);
+            const float tabBeatW = planTabW (tabBeatTextW, chosen);
+            rTabParse = {tabStart, tabY, tabStart + tabParseW, tabY + tabH};
+            rTabBeat = {rTabParse.right + tabGap, tabY, rTabParse.right + tabGap + tabBeatW, tabY + tabH};
             const float gapLeft = rTabBeat.right + (chosen.compactTabs ? 8.f : 12.f);
             const float gapRight = rZoomOut.left - 8.f;
             if (gapLeft + verFullW + 4.f <= gapRight)
@@ -2304,31 +2362,29 @@ struct NativeUi::Impl
             avail = 120.f;
 
         beatLayoutStacked = false;
+        if (page != 1)
+        {
+            rBeatPanel = rBeatIndex = rBeatSide = rBeatTrack = rBeatBpm = rBeatBpmUnit = rBeatKeyLabel =
+                rBeatKeyValue = rBeatStatus = rBeatHint = rBeatCopyBtn = rBeatRetryBtn = D2D1_RECT_F {};
+        }
         if (page == 1)
         {
             // --- 节拍页 (beat page): one deck with the BPM / key readout and the copy action ---
             rCard = rCover = rTitle = rArtists = rAlbum = rMeta = rNote = D2D1_RECT_F {};
             rEmptyPanel = rEmptyTitle = rEmptySub = rDropZone = D2D1_RECT_F {};
-            float panelBottom = contentBottom;
-            if (panelBottom < contentTop + 232.f)
-                panelBottom = contentTop + 232.f;
+            // The panel never extends into the opaque footer: contentBottom already leaves a gap
+            // above rFooter. Vertical tiers compact rows and finally drop the decorative header
+            // (and, if there is still no room, optional rows/buttons) instead of pushing buttons
+            // below the footer where they would be hidden yet still clickable (T10 review).
+            const float panelBottom = std::max (contentTop + 1.f, contentBottom);
             rBeatPanel = {pad, contentTop, W - pad, panelBottom};
             const float bx0 = rBeatPanel.left + 20.f;
             const float bx1 = rBeatPanel.right - 20.f;
             const float innerW = std::max (40.f, bx1 - bx0);
-            const float idxW = gfx.Measure (L"02 // BEAT & KEY", gfx.Format (10.f, 700, 8 | 32), 300.f).width + 4.f;
-            rBeatIndex = {bx0, contentTop + 14.f, bx0 + std::min (idxW, innerW), contentTop + 30.f};
-            const float sideW =
-                gfx.Measure (L"LOCAL ANALYSIS", gfx.Format (9.5f, 400, 8 | 16 | 32), 300.f).width + 4.f;
-            const float sideLeft = bx1 - sideW;
-            rBeatSide = sideLeft >= rBeatIndex.right + 8.f
-                            ? D2D1_RECT_F {sideLeft, contentTop + 14.f, bx1, contentTop + 30.f}
-                            : D2D1_RECT_F {};
-            rBeatTrack = {bx0, contentTop + 34.f, bx1, contentTop + 54.f};
 
             // BPM value, BPM unit and the KEY block use measured text widths instead of fixed
             // offsets, so the three areas never overlap at 560 px / 150% zoom. When even the
-            // measured row would not fit, the key block moves under the BPM row (stacked compact).
+            // measured row would not fit, the key block moves under the BPM row (stacked).
             IDWriteTextFormat* fBpm = gfx.Format (46.f, 800, 8 | 32);
             IDWriteTextFormat* fUnit = gfx.Format (11.f, 700, 8 | 32);
             IDWriteTextFormat* fKeyLabel = gfx.Format (9.5f, 700, 8 | 32);
@@ -2350,44 +2406,128 @@ struct NativeUi::Impl
             const float keyValueH = std::max (22.f, std::ceil (keyValueMaxM.height));
             const float bpmUnitGap = 6.f;
             const float keyGapX = 14.f;
-            const float bpmTop = contentTop + 62.f;
             const float bpmRectW = std::min (bpmW, std::max (30.f, innerW - bpmUnitGap - unitW));
-            rBeatBpm = {bx0, bpmTop, bx0 + bpmRectW, bpmTop + bpmRowH};
-            const float unitLeft = rBeatBpm.right + bpmUnitGap;
-            rBeatBpmUnit = {unitLeft, bpmTop + bpmRowH - 8.f - unitH, std::min (bx1, unitLeft + unitW),
-                            bpmTop + bpmRowH - 8.f};
             const float keyMinW = std::max (keyLabelW, keyValueW);
             beatLayoutStacked = bpmW + bpmUnitGap + unitW + keyGapX + keyMinW > innerW;
-            if (! beatLayoutStacked)
+
+            // Button row widths always fit inside the panel (shrink proportionally on ultra-narrow
+            // host windows); the row is later placed inside the visible area above the footer.
+            const float btnH = 34.f;
+            IDWriteTextFormat* fCopyBtn = gfx.Format (12.5f, 700, 4 | 8);
+            IDWriteTextFormat* fRetryBtn = gfx.Format (11.5f, 600, 4 | 8);
+            float copyW = std::max (132.f, gfx.Measure (L"已复制 BPM", fCopyBtn, 200.f).width + 44.f);
+            float retryW = std::max (96.f, gfx.Measure (L"重新分析", fRetryBtn, 200.f).width + 32.f);
+            const float btnGap = std::min (10.f, std::max (0.f, innerW * 0.1f));
+            if (copyW + btnGap + retryW > innerW)
             {
-                const float keyX = rBeatBpmUnit.right + keyGapX;
-                rBeatKeyLabel = {keyX, bpmTop + 10.f, bx1, bpmTop + 10.f + keyLabelH};
-                rBeatKeyValue = {keyX, rBeatKeyLabel.bottom + 2.f, bx1, rBeatKeyLabel.bottom + 2.f + keyValueH};
-                rBeatStatus = {bx0, bpmTop + 68.f, bx1, bpmTop + 68.f + 16.f};
-                rBeatHint = {bx0, bpmTop + 88.f, bx1, bpmTop + 88.f + 15.f};
+                const float availBtn = std::max (0.f, innerW - btnGap);
+                const float ratio = copyW / std::max (1.f, copyW + retryW);
+                copyW = availBtn * ratio;
+                retryW = std::max (0.f, availBtn - copyW);
+            }
+
+            auto layoutRows = [&] (bool withHeader, bool compact) {
+                const float bpmTop = contentTop + (withHeader ? 62.f : 4.f);
+                rBeatBpm = {bx0, bpmTop, bx0 + bpmRectW, bpmTop + bpmRowH};
+                const float unitLeft = rBeatBpm.right + bpmUnitGap;
+                rBeatBpmUnit = {unitLeft, bpmTop + bpmRowH - 8.f - unitH, std::min (bx1, unitLeft + unitW),
+                                bpmTop + bpmRowH - 8.f};
+                const float g1 = compact ? 1.f : 2.f;
+                const float g2 = compact ? 1.f : 4.f;
+                const float g3 = compact ? 1.f : 2.f;
+                float keyBottom = rBeatBpm.bottom;
+                if (! beatLayoutStacked)
+                {
+                    const float keyX = rBeatBpmUnit.right + keyGapX;
+                    const float keyLabelTop = bpmTop + (compact ? 8.f : 10.f);
+                    rBeatKeyLabel = {keyX, keyLabelTop, bx1, keyLabelTop + keyLabelH};
+                    const float keyValueTop = rBeatKeyLabel.bottom + g1;
+                    rBeatKeyValue = {keyX, keyValueTop, bx1, keyValueTop + keyValueH};
+                    keyBottom = std::max (rBeatBpm.bottom, rBeatKeyValue.bottom);
+                }
+                else
+                {
+                    const float keyTop = rBeatBpm.bottom + g1;
+                    const float rowH = std::max (keyValueH, keyLabelH);
+                    if (innerW >= keyLabelW + 8.f + 40.f)
+                    {
+                        rBeatKeyLabel = {bx0, keyTop + (rowH - keyLabelH), bx0 + keyLabelW, keyTop + rowH};
+                        rBeatKeyValue = {rBeatKeyLabel.right + 8.f, keyTop, bx1, keyTop + rowH};
+                        keyBottom = std::max (rBeatBpm.bottom, keyTop + rowH);
+                    }
+                    else
+                    {
+                        // No room even for label + a readable value side by side: stack them.
+                        rBeatKeyLabel = {bx0, keyTop, bx1, keyTop + keyLabelH};
+                        const float keyValueTop = rBeatKeyLabel.bottom + g1;
+                        rBeatKeyValue = {bx0, keyValueTop, bx1, keyValueTop + keyValueH};
+                        keyBottom = rBeatKeyValue.bottom;
+                    }
+                }
+                const float statusTop = keyBottom + g2;
+                rBeatStatus = {bx0, statusTop, bx1, statusTop + (compact ? 15.f : 16.f)};
+                const float hintTop = rBeatStatus.bottom + g3;
+                rBeatHint = {bx0, hintTop, bx1, hintTop + (compact ? 14.f : 15.f)};
+            };
+            auto tierFits = [&] (bool withHeader, bool compact, float bottomPad) {
+                layoutRows (withHeader, compact);
+                const float btnTopTry = panelBottom - bottomPad - btnH;
+                return rBeatHint.bottom + 4.f <= btnTopTry && rBeatBpm.bottom + 4.f <= btnTopTry;
+            };
+            bool showHeader = true;
+            float bottomPad = 20.f;
+            if (tierFits (true, false, bottomPad))
+            {
+                showHeader = true;
+            }
+            else if (tierFits (true, true, 8.f))
+            {
+                showHeader = true;
+                bottomPad = 8.f;
+            }
+            else if (tierFits (false, true, 4.f))
+            {
+                showHeader = false;
+                bottomPad = 4.f;
             }
             else
             {
-                const float keyTop = rBeatBpm.bottom + 2.f;
-                const float rowH = std::max (keyValueH, keyLabelH);
-                const float labelW = std::min (keyLabelW, std::max (0.f, innerW - 8.f));
-                rBeatKeyLabel = {bx0, keyTop + (rowH - keyLabelH), bx0 + labelW, keyTop + rowH};
-                const float keyValueLeft = std::min (bx1, rBeatKeyLabel.right + 8.f);
-                rBeatKeyValue = {keyValueLeft, keyTop, bx1, keyTop + rowH};
-                rBeatStatus = {bx0, keyTop + rowH + 2.f, bx1, keyTop + rowH + 2.f + 15.f};
-                rBeatHint = {bx0, rBeatStatus.bottom + 2.f, bx1, rBeatStatus.bottom + 2.f + 14.f};
-                panelBottom = std::max (panelBottom, contentTop + 252.f);
-                rBeatPanel = {pad, contentTop, W - pad, panelBottom};
+                // Extremely short content area (e.g. a tall banner at minimum height): keep the
+                // BPM/key readout, hide optional rows, and only keep buttons when they still fit
+                // above the footer so nothing hidden under the footer can be clicked.
+                showHeader = false;
+                bottomPad = 4.f;
+                layoutRows (false, true);
+                rBeatStatus = D2D1_RECT_F {};
+                rBeatHint = D2D1_RECT_F {};
             }
-            const float btnH = 34.f;
-            const float btnBottom = panelBottom - 20.f;
+            if (showHeader)
+            {
+                const float idxW =
+                    gfx.Measure (L"02 // BEAT & KEY", gfx.Format (10.f, 700, 8 | 32), 300.f).width + 4.f;
+                rBeatIndex = {bx0, contentTop + 14.f, bx0 + std::min (idxW, innerW), contentTop + 30.f};
+                const float sideW =
+                    gfx.Measure (L"LOCAL ANALYSIS", gfx.Format (9.5f, 400, 8 | 16 | 32), 300.f).width + 4.f;
+                const float sideLeft = bx1 - sideW;
+                rBeatSide = sideLeft >= rBeatIndex.right + 8.f
+                                ? D2D1_RECT_F {sideLeft, contentTop + 14.f, bx1, contentTop + 30.f}
+                                : D2D1_RECT_F {};
+                rBeatTrack = {bx0, contentTop + 34.f, bx1, contentTop + 54.f};
+            }
+            else
+            {
+                rBeatIndex = rBeatSide = rBeatTrack = D2D1_RECT_F {};
+            }
+            const float btnBottom = panelBottom - bottomPad;
             const float btnTop = btnBottom - btnH;
-            const float copyW =
-                std::max (132.f, gfx.Measure (L"已复制 BPM", gfx.Format (12.5f, 700, 4 | 8), 200.f).width + 44.f);
-            rBeatCopyBtn = {bx0, btnTop, bx0 + copyW, btnBottom};
-            const float retryW =
-                std::max (96.f, gfx.Measure (L"重新分析", gfx.Format (11.5f, 600, 4 | 8), 200.f).width + 32.f);
-            rBeatRetryBtn = {rBeatCopyBtn.right + 10.f, btnTop, rBeatCopyBtn.right + 10.f + retryW, btnBottom};
+            rBeatCopyBtn = D2D1_RECT_F {};
+            rBeatRetryBtn = D2D1_RECT_F {};
+            if (btnTop > contentTop && rBeatBpm.bottom + 4.f <= btnTop && copyW > 0.f && retryW > 0.f)
+            {
+                rBeatCopyBtn = {bx0, btnTop, bx0 + copyW, btnBottom};
+                rBeatRetryBtn = {rBeatCopyBtn.right + btnGap, btnTop, rBeatCopyBtn.right + btnGap + retryW,
+                                 btnBottom};
+            }
         }
         else if (hasTrack)
         {
@@ -2918,6 +3058,10 @@ struct NativeUi::Impl
                 return WCookieBox;
             return WNone;
         }
+        // The opaque footer is painted after the page content: anything below its top edge is
+        // hidden and must never trigger the button underneath it (T10 review).
+        if (y >= rFooter.top)
+            return WNone;
         // Hit-test order matches the topbar paint z-order (settings painted last, then zoom
         // stepper, then tabs); ComputeLayout also keeps those rectangles disjoint (T10).
         if (InRect (rSettingsBtn, x, y))
@@ -2945,10 +3089,11 @@ struct NativeUi::Impl
         }
         else
         {
-            if (InRect (rBeatCopyBtn, x, y) && beatState == BeatState::Done)
+            if (rBeatCopyBtn.right > rBeatCopyBtn.left && InRect (rBeatCopyBtn, x, y) &&
+                beatState == BeatState::Done)
                 return WBeatCopy;
-            if (InRect (rBeatRetryBtn, x, y) && hasTrack && ! trFilePath.empty () &&
-                beatState != BeatState::Running)
+            if (rBeatRetryBtn.right > rBeatRetryBtn.left && InRect (rBeatRetryBtn, x, y) && hasTrack &&
+                ! trFilePath.empty () && beatState != BeatState::Running)
                 return WBeatRetry;
         }
         if (bannerVisible && InRect (rBannerClose, x, y))
@@ -4799,7 +4944,10 @@ void NativeUi::Impl::LogLayoutRects ()
     line += L" topbarTabs=" + std::wstring (topbarTabsCompact ? L"1" : L"0");
     line += L" topbarSettings=" + std::wstring (topbarSettingsCompact ? L"1" : L"0");
     line += L" versionMode=" + std::to_wstring (topbarVersionMode);
+    line += L" topbarEmergency=" + std::wstring (topbarEmergency ? L"1" : L"0");
     line += L" beatStacked=" + std::wstring (beatLayoutStacked ? L"1" : L"0");
+    const std::wstring bpmDisplay = BpmText ();
+    line += L" bpmDisplay=" + (bpmDisplay.empty () ? std::wstring (L"--") : bpmDisplay);
     auto add = [&] (const wchar_t* name, const D2D1_RECT_F& r) {
         line += L" ";
         line += name;
@@ -4813,6 +4961,7 @@ void NativeUi::Impl::LogLayoutRects ()
     add (L"settings=", rSettingsBtn);
     add (L"auth=", rAuthPill);
     add (L"version=", rTopVersion);
+    add (L"footer=", rFooter);
     add (L"beatPanel=", rBeatPanel);
     add (L"bpm=", rBeatBpm);
     add (L"bpmUnit=", rBeatBpmUnit);
@@ -4824,6 +4973,8 @@ void NativeUi::Impl::LogLayoutRects ()
     add (L"beatRetry=", rBeatRetryBtn);
     line += L" hint=";
     line += kBeatHintText;
+    line += L" rendered=";
+    line += lastBeatHintRendered;
     Log (line);
 }
 
@@ -5860,6 +6011,7 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         if (! self->snapshotPath.empty ())
         {
+            self->CancelAnalysisAndReset (); // drop any analysis result/worker of the previous track
             if (wp)
             {
                 self->hasTrack = true;
@@ -6772,10 +6924,13 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
     }
     DrawUiText (gfx, rt, trackLine, rBeatTrack, gfx.Format (12.f, 400, 2 | 8),
                 hasTrack ? Pal::TextSecondary : Pal::TextTertiary);
-    FillRect (rt,
-              D2D1_RECT_F {rBeatPanel.left + 20.f, rBeatTrack.bottom + 5.f, rBeatPanel.right - 20.f,
-                           rBeatTrack.bottom + 6.f},
-              Pal::Border);
+    if (rBeatTrack.bottom > rBeatTrack.top)
+    {
+        FillRect (rt,
+                  D2D1_RECT_F {rBeatPanel.left + 20.f, rBeatTrack.bottom + 5.f, rBeatPanel.right - 20.f,
+                               rBeatTrack.bottom + 6.f},
+                  Pal::Border);
+    }
 
     const std::wstring bpmValue = BpmText ();
     const bool done = ! bpmValue.empty ();
@@ -6819,6 +6974,8 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
         statusText = L"等待分析";
     }
     DrawUiText (gfx, rt, statusText, rBeatStatus, gfx.Format (11.5f, 400, 2 | 8), statusColor);
+    if (Runtime::TestMode ())
+        lastBeatHintRendered = kBeatHintText;
     DrawUiText (gfx, rt, kBeatHintText, rBeatHint, gfx.Format (10.5f, 400, 2 | 8), Pal::TextTertiary);
 
     const bool copyEnabled = done;
