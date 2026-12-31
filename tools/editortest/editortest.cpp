@@ -2182,6 +2182,8 @@ int main ()
                                "T03 QR hang host: removed() after cascade teardown returns ok");
                         check (logSince (h0).find ("event=shutdown") != std::string::npos,
                                "T03 QR hang host: shutdown completed");
+                        check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
+                               "T03 QR hang host: no payload leak after closing during hung QR poll");
                     }
                     closeHangHost (h, hComp, hCtrl, hView);
                 }
@@ -2213,6 +2215,8 @@ int main ()
                                      static_cast<unsigned long long> (remMs));
                         check (logSince (h0).find ("event=detached") != std::string::npos,
                                "T03 cover hang host: teardown completed");
+                        check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
+                               "T03 cover hang host: no payload leak after closing during hung cover");
                     }
                     closeHangHost (h, hComp, hCtrl, hView);
                 }
@@ -2224,8 +2228,9 @@ int main ()
                     SendMessageW (children.host, kMsgLinkEnter, 0, 0);
                     PumpFor (15 + burst * 5);
                     SendMessageW (children.host, kMsgCancelTest, 0, 0);
-                    PumpUntil (
+                    const bool burstSettled = PumpUntil (
                         [&] () { return logSince (s0).find ("event=fetchResult") != std::string::npos; }, 4000);
+                    check (burstSettled, "T03: cancelled burst settles without hanging");
                 }
                 PumpFor (150);
                 check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,

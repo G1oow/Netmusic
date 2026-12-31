@@ -38,7 +38,9 @@ public:
     bool WaitCancelled (int waitMs) const;
 
     // Transport-internal: registers / releases the active request handle of this token.
-    // Attach returns false when the token was already cancelled.
+    // One token carries at most one active request at a time (each transport call owns its
+    // own token or completes before the next call); Attach returns false when the token was
+    // already cancelled.
     bool AttachRequestHandle (void* handle) const;
     // Returns true when the caller still owns the handle and must close it, false when
     // Cancel() already closed it.

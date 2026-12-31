@@ -497,7 +497,15 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
     const int status = StatusCode (r.req);
     if (status != 200)
     {
-        res.error = L"下载失败：HTTP " + std::to_wstring (status);
+        if (Cancelled (cancel))
+        {
+            res.cancelled = true;
+            res.error = L"已取消";
+        }
+        else
+        {
+            res.error = L"下载失败：HTTP " + std::to_wstring (status);
+        }
         cleanup ();
         DeleteFileW (partPath.c_str ());
         return res;

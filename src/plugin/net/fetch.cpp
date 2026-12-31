@@ -169,7 +169,7 @@ Result Run (const std::wstring& shareText, const Config& config, const Callbacks
     const std::wstring headers = L"User-Agent: " + Http::UserAgent () + L"\r\nAccept: */*\r\nReferer: https://music.163.com/\r\n";
     const Http::DownloadResult dl = Http::Download (urlInfo.url, headers, dest.wstring (), urlInfo.md5, cb.onProgress,
                                                     cb.cancel);
-    if (dl.cancelled)
+    if (dl.cancelled || Cancelled (cb))
         return fail (L"cancel", L"已取消");
     if (! dl.ok)
         return fail (L"download", dl.error.empty () ? L"下载失败" : dl.error);

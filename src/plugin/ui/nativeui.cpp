@@ -1377,8 +1377,7 @@ struct NativeUi::Impl
     std::wstring footerStatus = L"就绪";
     bool busy = false;
     std::shared_ptr<Http::CancelToken> resolveCancel;
-    uint64_t resolveToken = 0;
-    std::atomic<uint64_t> resolveTokenLatest {0};
+    uint64_t resolveToken = 0; // resolve generation token (checked on the UI thread)
     std::atomic<bool> workerDone {true};
     std::thread worker;
     std::wstring stage;
@@ -3052,7 +3051,10 @@ void NativeUi::Impl::ShutdownCore (bool destroyWindow)
 
     // 1. Cancel all background work and unregister the keyboard hook first. HTTP tasks are
     //    interrupted at the transport level (their blocked WinHTTP handle is closed by the
-    //    cancel token), so the joins below stay bounded.
+    //    cancel token), so the joins below stay bounded in practice. JoinThread itself has no
+    //    timeout: an unexpected WinHTTP stall would still block teardown, which is accepted
+    //    because every HTTP entry point now carries a cancel token (the QR thread is the only
+    //    fully decoupled one and uses a bounded wait + detach).
     CancelResolve ();
     if (resolveCancel)
         resolveCancel->Cancel ();
@@ -3252,7 +3254,6 @@ void NativeUi::Impl::StartResolve ()
         resolveCancel->Cancel ();
     ++resolveToken;
     const uint64_t token = resolveToken;
-    resolveTokenLatest = token;
     auto cancel = std::make_shared<Http::CancelToken> ();
     resolveCancel = cancel;
     workerDone = false;
@@ -3327,7 +3328,8 @@ void NativeUi::Impl::OnFetchStage (const std::wstring& stageName)
     got = 0;
     total = 0;
     indeterminate = true;
-    cancelPending = false;
+    // cancelPending is owned by StartResolve / OnFetchResult: a stage message queued just
+    // before cancellation must not flip the progress strip back out of "cancelling".
     if (hwnd)
         SetTimer (hwnd, kTimerProgress, 33, nullptr);
     InvalidateUi ();
