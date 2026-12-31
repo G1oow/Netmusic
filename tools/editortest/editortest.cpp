@@ -2482,8 +2482,9 @@ int main ()
             const std::string tail = full.size () > before ? full.substr (before) : std::string ();
             return LastLineFor (tail, "event=layout-metrics");
         };
-        static const char* kMetricKeys[] = {"brand=", "tabParse=", "tabBeat=", "cookieHint=",
-                                            "qualityHint=", "fontHint=", "probeW=", "probeH="};
+        static const char* kMetricKeys[] = {"brand=", "tabParse=", "tabBeat=", "tabParseText=",
+                                            "tabBeatText=", "cookieHint=", "qualityHint=", "fontHint=",
+                                            "probeW=", "probeH="};
         auto metricsPositive = [&] (const std::string& line) -> bool
         {
             if (line.empty ())
@@ -2506,6 +2507,7 @@ int main ()
         {
             T05Editor first;
             T05Editor second;
+            const size_t t05LogStart = readLog ().size ();
             const bool okFirst = openEditor (first, L"Netmusic T05 A");
             const bool okSecond = openEditor (second, L"Netmusic T05 B");
             check (okFirst && okSecond, "T05: two editors attach on the same UI thread");
@@ -2520,6 +2522,17 @@ int main ()
                 check (metricsPositive (after) && sameMetrics (before, after),
                        closeFirst ? "T05: closing A keeps instance B's brand/tab/hint/Measure results identical"
                                   : "T05: closing B keeps instance A's brand/tab/hint/Measure results identical");
+                {
+                    // The survivor still renders through the rewritten DrawUiText path (clip + shifted
+                    // layout box) without raising a UI exception.
+                    const size_t snapStart = readLog ().size ();
+                    SendMessageW (survivor.nativeHost, kMsgSnapshot, 0, 0);
+                    const std::string full = readLog ();
+                    const std::string tail = full.size () > snapStart ? full.substr (snapStart) : std::string ();
+                    check (tail.find ("event=snapshot ok=1") != std::string::npos &&
+                               tail.find ("event=ui-exception") == std::string::npos,
+                           "T05: surviving instance renders a snapshot after the close");
+                }
                 if (! t05Font.empty ())
                 {
                     SendMessageW (survivor.nativeHost, kMsgFontTest, 0, reinterpret_cast<LPARAM> (t05Font.c_str ()));
@@ -2544,8 +2557,14 @@ int main ()
                        "T05: surviving instance keeps measuring with the drawer open");
                 SendMessageW (survivor.nativeHost, kMsgOpenSettings, 0, 0);
                 PumpFor (200);
-                check (metricsPositive (metricsFor (survivor.nativeHost)),
-                       "T05: surviving instance keeps measuring after the drawer closes");
+                check (sameMetrics (before, metricsFor (survivor.nativeHost)),
+                       "T05: surviving instance restores its measurements after the drawer closes");
+                {
+                    const std::string full = readLog ();
+                    const std::string tail = full.size () > t05LogStart ? full.substr (t05LogStart) : std::string ();
+                    check (tail.find ("event=measure-fallback") == std::string::npos,
+                           "T05: surviving instance never fell back to the estimated text size");
+                }
             }
             closeEditor (first);
             closeEditor (second);

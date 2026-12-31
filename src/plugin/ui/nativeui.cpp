@@ -4491,13 +4491,18 @@ void NativeUi::Impl::LogLayoutMetrics ()
     EnsureLayout ();
     const D2D1_SIZE_F brand = gfx.Measure (L"NETMUSIC", gfx.Format (14.5f, 800, 8), 200.f);
     const D2D1_SIZE_F probe = gfx.Measure (L"NETMUSIC 解析 节拍", gfx.Format (11.5f, 600, 4 | 8), 200.f);
+    // The tab rects are clamped to 58 DIP by the layout, so also log the raw tab label widths.
+    IDWriteTextFormat* fTab = gfx.Format (11.5f, 600, 4 | 8);
+    const D2D1_SIZE_F tabParseText = gfx.Measure (L"解析", fTab, 200.f);
+    const D2D1_SIZE_F tabBeatText = gfx.Measure (L"节拍", fTab, 200.f);
     wchar_t buf[512];
     std::swprintf (buf, 512,
-                   L"event=layout-metrics brand=%.2f tabParse=%.2f tabBeat=%.2f cookieHint=%.2f "
-                   L"qualityHint=%.2f fontHint=%.2f probeW=%.2f probeH=%.2f",
+                   L"event=layout-metrics brand=%.2f tabParse=%.2f tabBeat=%.2f tabParseText=%.2f "
+                   L"tabBeatText=%.2f cookieHint=%.2f qualityHint=%.2f fontHint=%.2f probeW=%.2f probeH=%.2f",
                    brand.width, rTabParse.right - rTabParse.left, rTabBeat.right - rTabBeat.left,
-                   rCookieHint.bottom - rCookieHint.top, rQualityHint.bottom - rQualityHint.top,
-                   rFontHint.bottom - rFontHint.top, probe.width, probe.height);
+                   tabParseText.width, tabBeatText.width, rCookieHint.bottom - rCookieHint.top,
+                   rQualityHint.bottom - rQualityHint.top, rFontHint.bottom - rFontHint.top, probe.width,
+                   probe.height);
     Log (buf);
 }
 
