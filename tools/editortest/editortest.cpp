@@ -1250,6 +1250,163 @@ int main ()
         std::filesystem::remove_all (beatDir, ec);
     }
 
+    // T08: beat-analysis trust — corrupted sidecars are recomputed, forced DSP results report their
+    // source without writing a cache, and re-analysing mid-flight returns quickly with the newest
+    // track's result.
+    if (children.host)
+    {
+        const std::filesystem::path t08Dir = sandbox.cacheDir / L"_editortest_t08";
+        std::filesystem::remove_all (t08Dir, ec);
+        std::filesystem::create_directories (t08Dir, ec);
+        wchar_t prevModelsT08[2048] {};
+        const DWORD prevModelsLenT08 = GetEnvironmentVariableW (L"NETMUSIC_MODELS_DIR", prevModelsT08, 2048);
+        const bool hadPrevModelsT08 = prevModelsLenT08 > 0 && prevModelsLenT08 < 2048;
+        const std::wstring prevModelsValueT08 =
+            hadPrevModelsT08 ? std::wstring (prevModelsT08, prevModelsLenT08) : std::wstring ();
+        auto setModelsT08 = [&] (const std::wstring& value) {
+            if (value.empty ())
+                SetEnvironmentVariableW (L"NETMUSIC_MODELS_DIR", nullptr);
+            else
+                SetEnvironmentVariableW (L"NETMUSIC_MODELS_DIR", value.c_str ());
+        };
+        auto oneDecimal = [] (const std::string& s) {
+            const size_t dot = s.find ('.');
+            if (dot == std::string::npos || dot == 0 || dot + 2 != s.size ())
+                return false;
+            for (size_t i = 0; i < s.size (); ++i)
+                if (i != dot && (s[i] < '0' || s[i] > '9'))
+                    return false;
+            return true;
+        };
+        auto readClipboardText = [] () {
+            std::wstring text;
+            if (IsClipboardFormatAvailable (CF_UNICODETEXT) && OpenClipboard (nullptr))
+            {
+                if (HANDLE hData = GetClipboardData (CF_UNICODETEXT))
+                {
+                    if (const wchar_t* ptr = static_cast<const wchar_t*> (GlobalLock (hData)))
+                    {
+                        text = ptr;
+                        GlobalUnlock (hData);
+                    }
+                }
+                CloseClipboard ();
+            }
+            return text;
+        };
+        std::string t08CopyRect;
+
+        // 1) Corrupted sidecar (version/size match, bpm=nan) is ignored -> model recompute.
+        {
+            const std::filesystem::path wav = t08Dir / L"t08-corrupt-cache.wav";
+            check (TestWav::Write (wav, 120.0, 0, false, 16.0), "T08: corrupt-cache WAV generated");
+            const std::filesystem::path sidecar = std::filesystem::path (wav.wstring () + L".analysis.txt");
+            const auto wavSize = std::filesystem::file_size (wav, ec);
+            const std::string corrupt = "version=3\nsource=model\nsize=" +
+                                        std::to_string (static_cast<unsigned long long> (wavSize)) +
+                                        "\nbpm=nan\nbpmInt=120\ntonic=0\nminor=0\n";
+            WriteTextFile (sidecar, corrupt);
+            const std::string logBefore = readLog ();
+            const std::wstring path = wav.wstring ();
+            SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (path.c_str ()));
+            const bool done = PumpUntil ([&] () {
+                return readLog ().substr (logBefore.size ()).find ("event=analysis ok=1") != std::string::npos;
+            }, 10000);
+            const std::string fresh = readLog ().substr (logBefore.size ());
+            const std::string line = LastLineFor (fresh, "event=analysis ok=1");
+            check (done && FieldOf (line, "cached=") == "0" && FieldOf (line, "source=") == "model" &&
+                       FieldOf (line, "bpmInt=") == "120",
+                   "T08: nan cache is ignored and recomputed by the models");
+            check (line.find ("nan") == std::string::npos, "T08: no non-finite BPM reaches the analysis log");
+            t08CopyRect = FieldOf (LastLineFor (fresh, "event=beat-page"), "copy=");
+            int rx = 0, ry = 0, rw = 0, rh = 0;
+            if (std::sscanf (t08CopyRect.c_str (), "%d,%d,%d,%d", &rx, &ry, &rw, &rh) == 4)
+            {
+                const LPARAM pt = MAKELPARAM (rx + rw / 2, ry + rh / 2);
+                SendMessageW (children.host, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+                SendMessageW (children.host, WM_LBUTTONUP, 0, pt);
+                PumpFor (60);
+            }
+            const std::string copyLine = LastLineFor (readLog ().substr (logBefore.size ()), "event=copy-bpm");
+            const std::string copyValue = FieldOf (copyLine, "value=");
+            check (copyLine.find ("ok=1") != std::string::npos && copyValue == "120.0" &&
+                       oneDecimal (copyValue),
+                   "T08: copied BPM after corrupted cache is 120.0 (one decimal)");
+            check (readClipboardText () == L"120.0", "T08: clipboard holds the legal one-decimal BPM");
+            std::printf ("[editortest] T08 corrupted-cache analysis: %s\n", line.c_str ());
+        }
+
+        // 2) Forced DSP (empty model override): source=dsp, legal copy text, no sidecar cache.
+        {
+            const std::filesystem::path emptyModels = t08Dir / L"empty-models";
+            std::filesystem::create_directories (emptyModels, ec);
+            const std::filesystem::path wav = t08Dir / L"t08-dsp.wav";
+            check (TestWav::Write (wav, 120.0, 0, false, 16.0), "T08: DSP WAV generated");
+            const std::filesystem::path sidecar = std::filesystem::path (wav.wstring () + L".analysis.txt");
+            setModelsT08 (emptyModels.wstring ());
+            const std::string logBefore = readLog ();
+            const std::wstring path = wav.wstring ();
+            SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (path.c_str ()));
+            const bool done = PumpUntil ([&] () {
+                return readLog ().substr (logBefore.size ()).find ("event=analysis ok=1") != std::string::npos;
+            }, 10000);
+            const std::string line = LastLineFor (readLog ().substr (logBefore.size ()), "event=analysis ok=1");
+            check (done && FieldOf (line, "source=") == "dsp" && FieldOf (line, "cached=") == "0",
+                   "T08: forced DSP analysis reports source=dsp");
+            check (! std::filesystem::exists (sidecar, ec), "T08: DSP fallback writes no sidecar cache");
+            int rx = 0, ry = 0, rw = 0, rh = 0;
+            if (std::sscanf (t08CopyRect.c_str (), "%d,%d,%d,%d", &rx, &ry, &rw, &rh) == 4)
+            {
+                const LPARAM pt = MAKELPARAM (rx + rw / 2, ry + rh / 2);
+                SendMessageW (children.host, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+                SendMessageW (children.host, WM_LBUTTONUP, 0, pt);
+                PumpFor (60);
+            }
+            const std::string copyLine = LastLineFor (readLog ().substr (logBefore.size ()), "event=copy-bpm");
+            const std::string copyValue = FieldOf (copyLine, "value=");
+            const std::wstring clip = readClipboardText ();
+            check (copyLine.find ("ok=1") != std::string::npos && oneDecimal (copyValue) &&
+                       clip == Utf8ToWide (copyValue),
+                   "T08: DSP copy shows a legal one-decimal BPM on screen and clipboard");
+            std::printf ("[editortest] T08 DSP analysis: %s (copy %s)\n", line.c_str (), copyValue.c_str ());
+        }
+        setModelsT08 (hadPrevModelsT08 ? prevModelsValueT08 : std::wstring ());
+
+        // 3) Re-analysis mid-flight: the synchronous UI call returns quickly and the newest track wins.
+        {
+            const std::filesystem::path longWav = t08Dir / L"t08-long-120s.wav";
+            check (TestWav::Write (longWav, 90.0, 2, false, 120.0), "T08: long 90 BPM WAV generated");
+            const std::filesystem::path shortWav = t08Dir / L"t08-second-track.wav";
+            check (TestWav::Write (shortWav, 120.0, 0, false, 16.0), "T08: second WAV generated");
+            const std::wstring longPath = longWav.wstring ();
+            SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (longPath.c_str ()));
+            PumpFor (250);
+            const size_t afterStart = readLog ().size ();
+            const std::wstring shortPath = shortWav.wstring ();
+            const ULONGLONG t0 = GetTickCount64 ();
+            SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (shortPath.c_str ()));
+            const ULONGLONG waitMs = GetTickCount64 () - t0;
+            check (waitMs < 2000, "T08: re-analysis mid-flight returns in under 2 s");
+            const bool done = PumpUntil ([&] () {
+                const std::string line = LastLineFor (readLog ().substr (afterStart), "event=analysis ok=1");
+                return ! line.empty () && FieldOf (line, "bpmInt=") == "120" && FieldOf (line, "tonic=") == "0";
+            }, 10000);
+            check (done, "T08: UI finishes with the newest track result (120 BPM C major)");
+            PumpFor (600);
+            const std::string after = readLog ().substr (afterStart);
+            check (after.find ("tonic=2") == std::string::npos && after.find ("bpmInt=90") == std::string::npos,
+                   "T08: cancelled long-track result never reaches the UI");
+            std::printf ("[editortest] T08 re-analysis wait: %llu ms\n",
+                         static_cast<unsigned long long> (waitMs));
+        }
+
+        SendMessageW (children.host, kMsgPage, 0, 0);
+        PumpFor (40);
+        SendMessageW (children.host, kMsgBeatTest, 0, 0);
+        PumpFor (40);
+        std::filesystem::remove_all (t08Dir, ec);
+    }
+
     // Settings drawer QR login: deterministic states via the test hook (no network) plus the
     // confirmed-cookie persistence path (config.json is restored afterwards).
     if (children.host)

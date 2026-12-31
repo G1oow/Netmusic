@@ -17,9 +17,12 @@ struct Result
     std::wstring keyName; // e.g. "C 大调" / "A 小调"
     std::wstring error;   // user facing (Chinese)
     bool cached = false;  // served from the sidecar cache file
+    bool bpmFromModel = false; // BPM came from Beat This! (false = DSP fallback)
+    bool keyFromModel = false; // key came from S-KEY (false = DSP fallback)
 };
 
 // Analyzes audioPath. A sidecar cache next to the file (analysis.txt) is reused unless force is set.
+// The sidecar is only written for full model results (no DSP fallback in either dimension).
 Result AnalyzeFile (const std::wstring& audioPath, bool force = false, const std::atomic<bool>* cancel = nullptr);
 
 std::wstring KeyName (int tonic, bool minor);

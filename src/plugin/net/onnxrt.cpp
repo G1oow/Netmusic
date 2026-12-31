@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
 
 namespace Netmusic::Onnx {
 
@@ -194,12 +195,17 @@ bool Session::Load (const std::wstring& modelPath, std::wstring& error)
 
 bool Session::Run (const char* inputName, const float* input, const int64_t* shape, size_t rank,
                    std::vector<std::vector<float>>& outputs, std::vector<std::vector<int64_t>>& shapes,
-                   std::wstring& error)
+                   std::wstring& error, const std::atomic<bool>* cancel)
 {
     const OrtApi* api = Api ();
     if (! api || ! session_)
     {
         error = L"ONNX 会话不可用";
+        return false;
+    }
+    if (cancel && cancel->load ())
+    {
+        error = L"已取消";
         return false;
     }
     auto* session = static_cast<OrtSession*> (session_);
@@ -214,6 +220,22 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
         error = L"ONNX 输入尺寸无效";
         return false;
     }
+
+    // One OrtRunOptions per inference call: it is released when this call returns. A tiny watcher
+    // calls RunOptionsSetTerminate as soon as cancel flips so a long inference stops promptly.
+    OrtRunOptions* runOptions = nullptr;
+    if (! Check (api, api->CreateRunOptions (&runOptions), error))
+        return false;
+    struct RunOptionsGuard
+    {
+        const OrtApi* api;
+        OrtRunOptions* options;
+        ~RunOptionsGuard ()
+        {
+            if (options)
+                api->ReleaseRunOptions (options);
+        }
+    } runOptionsGuard {api, runOptions};
 
     OrtMemoryInfo* memInfo = nullptr;
     if (! Check (api, api->CreateCpuMemoryInfo (OrtArenaAllocator, OrtMemTypeDefault, &memInfo), error))
@@ -235,11 +257,60 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
     const char* inputNames[1] = {inputName};
     const OrtValue* inputs[1] = {inputValue};
 
-    status = api->Run (session, nullptr, inputNames, inputs, 1, outputNamePtrs.data (), outputCount,
+    std::atomic<bool> runDone {false};
+    std::thread watcher;
+    struct WatcherGuard
+    {
+        std::atomic<bool>& done;
+        std::thread& thread;
+        ~WatcherGuard ()
+        {
+            done.store (true, std::memory_order_release);
+            if (thread.joinable ())
+                thread.join ();
+        }
+    } watcherGuard {runDone, watcher};
+    if (cancel)
+    {
+        watcher = std::thread ([api, runOptions, cancel, &runDone] () {
+            while (! runDone.load (std::memory_order_acquire))
+            {
+                if (cancel->load (std::memory_order_acquire))
+                {
+                    if (OrtStatus* term = api->RunOptionsSetTerminate (runOptions))
+                        api->ReleaseStatus (term);
+                    return;
+                }
+                Sleep (2);
+            }
+        });
+    }
+
+    status = api->Run (session, runOptions, inputNames, inputs, 1, outputNamePtrs.data (), outputCount,
                        outputValues.data ());
     api->ReleaseValue (inputValue);
-    if (! Check (api, status, error))
+    runDone.store (true, std::memory_order_release);
+    if (watcher.joinable ())
+        watcher.join ();
+    if (status)
+    {
+        const bool cancelled = cancel && cancel->load ();
+        if (cancelled)
+        {
+            api->ReleaseStatus (status);
+            error = L"已取消";
+        }
+        else
+        {
+            Check (api, status, error);
+        }
+        for (OrtValue* v : outputValues)
+        {
+            if (v)
+                api->ReleaseValue (v);
+        }
         return false;
+    }
 
     bool ok = true;
     for (size_t i = 0; i < outputCount && ok; ++i)

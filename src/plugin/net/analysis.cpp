@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -37,6 +38,16 @@ constexpr double kMaxBpm = 200.0;
 // Tempo prior (librosa defaults): log-normal around 120 BPM resolves the half/double ambiguity.
 constexpr double kPriorCenterBpm = 120.0;
 constexpr double kPriorOctaves = 1.0;
+// The DSP fallback looks at the same first 240 s as the models. Both estimators fold into
+// 85-185 BPM, so 20-300 BPM is a generous plausibility window for cached/displayed results.
+constexpr double kDspMaxSeconds = 240.0;
+constexpr double kMinPlausibleBpm = 20.0;
+constexpr double kMaxPlausibleBpm = 300.0;
+// Silence guards: a zero / near-zero signal must fail instead of yielding a confident-looking BPM.
+constexpr float kSilencePeak = 1e-5f;
+constexpr double kMinOnsetEnergyPerFrame = 0.01;
+constexpr double kMinChromaPeak = 0.01;
+constexpr int kCacheVersion = 3;
 
 const wchar_t* const kTonicNames[12] = {L"C",  L"C#", L"D",  L"D#", L"E",  L"F",
                                         L"F#", L"G",  L"G#", L"A",  L"A#", L"B"};
@@ -128,12 +139,14 @@ std::vector<float> HannWindow (int size)
 
 // Chroma vector from spectral peaks: a long window keeps low notes in one pitch class, and peak
 // picking (with parabolic frequency interpolation) ignores broadband noise such as hi-hats.
-void AccumulateChroma (const std::vector<float>& mono, int rate, double chroma[12])
+bool AccumulateChroma (const std::vector<float>& mono, int rate, double chroma[12],
+                       const std::atomic<bool>* cancel)
 {
-    const int total = static_cast<int> (mono.size ());
+    const int total = static_cast<int> (std::min<size_t> (
+        mono.size (), static_cast<size_t> (static_cast<double> (rate) * kDspMaxSeconds)));
     const int frames = (total - kChromaSize) / (kHop * 2) + 1;
     if (frames <= 0)
-        return;
+        return true;
     const std::vector<float> window = HannWindow (kChromaSize);
     Fft fft (kChromaSize);
     std::vector<float> re (kChromaSize), im (kChromaSize);
@@ -144,6 +157,8 @@ void AccumulateChroma (const std::vector<float>& mono, int rate, double chroma[1
 
     for (int f = 0; f < frames; ++f)
     {
+        if (cancel && (f & 7) == 0 && cancel->load ())
+            return false;
         const int start = f * kHop * 2;
         for (int i = 0; i < kChromaSize; ++i)
         {
@@ -183,12 +198,14 @@ void AccumulateChroma (const std::vector<float>& mono, int rate, double chroma[1
             chroma[(p0 + 1) % 12] += b * frac;
         }
     }
+    return true;
 }
 
 // Onset-envelope autocorrelation for tempo, chroma + Krumhansl profiles for key.
-bool EstimateTrack (const std::vector<float>& mono, int rate, Estimate& out)
+bool EstimateTrack (const std::vector<float>& mono, int rate, Estimate& out, const std::atomic<bool>* cancel)
 {
-    const int total = static_cast<int> (mono.size ());
+    const int total = static_cast<int> (std::min<size_t> (
+        mono.size (), static_cast<size_t> (static_cast<double> (rate) * kDspMaxSeconds)));
     if (total < rate)
         return false;
     const int frames = (total - kFftSize) / kHop + 1;
@@ -201,9 +218,12 @@ bool EstimateTrack (const std::vector<float>& mono, int rate, Estimate& out)
     std::vector<float> prevLog (kFftSize / 2 + 1, 0.f);
     std::vector<float> curLog (kFftSize / 2 + 1, 0.f);
     std::vector<float> onset (static_cast<size_t> (frames), 0.f);
+    double onsetSum = 0.0;
 
     for (int f = 0; f < frames; ++f)
     {
+        if (cancel && (f & 31) == 0 && cancel->load ())
+            return false;
         const int start = f * kHop;
         for (int i = 0; i < kFftSize; ++i)
         {
@@ -223,8 +243,13 @@ bool EstimateTrack (const std::vector<float>& mono, int rate, Estimate& out)
                 flux += diff;
         }
         onset[static_cast<size_t> (f)] = flux;
+        onsetSum += flux;
         std::swap (prevLog, curLog);
     }
+    // Silence / near-silence has (almost) no spectral flux: reject it before the autocorrelation
+    // so it cannot settle on a meaningless lag.
+    if (! (onsetSum > kMinOnsetEnergyPerFrame * static_cast<double> (frames)))
+        return false;
 
     // Tempo: remove the local mean from the onset envelope, autocorrelate, pick the best lag
     // weighted by a log-normal prior.
@@ -251,6 +276,8 @@ bool EstimateTrack (const std::vector<float>& mono, int rate, Estimate& out)
     std::vector<double> acf (static_cast<size_t> (maxLag) + 2, 0.0);
     for (int lag = 0; lag <= maxLag + 1; ++lag)
     {
+        if (cancel && (lag & 15) == 0 && cancel->load ())
+            return false;
         double sum = 0.0;
         const int count = frames - lag;
         for (int i = 0; i < count; ++i)
@@ -292,11 +319,18 @@ bool EstimateTrack (const std::vector<float>& mono, int rate, Estimate& out)
 
     // Key: Pearson correlation of the chroma vector with each rotated key profile.
     double chroma[12] = {};
-    AccumulateChroma (mono, rate, chroma);
+    if (! AccumulateChroma (mono, rate, chroma, cancel))
+        return false;
+    double chromaPeak = 0.0;
     double chromaMean = 0.0;
     for (double v : chroma)
+    {
+        chromaPeak = std::max (chromaPeak, v);
         chromaMean += v;
+    }
     chromaMean /= 12.0;
+    if (! (chromaPeak > kMinChromaPeak))
+        return false;
     double bestCorr = -2.0;
     for (int tonic = 0; tonic < 12; ++tonic)
     {
@@ -365,6 +399,48 @@ std::filesystem::path CachePath (const std::wstring& audioPath)
     return audio.parent_path () / (audio.filename ().wstring () + L".analysis.txt");
 }
 
+// Strict field parsers: a corrupted / hand-edited sidecar is rejected as a whole instead of
+// silently parsing as 0 / NaN. Full-string consumption plus isfinite checks reject "nan", "inf",
+// overflowing values and trailing garbage.
+bool ParseDoubleStrict (const std::string& s, double& out)
+{
+    if (s.empty ())
+        return false;
+    errno = 0;
+    char* end = nullptr;
+    const double value = std::strtod (s.c_str (), &end);
+    if (end == s.c_str () || *end != '\0')
+        return false;
+    out = value;
+    return true;
+}
+
+bool ParseIntStrict (const std::string& s, long long& out)
+{
+    if (s.empty ())
+        return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long value = std::strtoll (s.c_str (), &end, 10);
+    if (end == s.c_str () || *end != '\0' || errno == ERANGE)
+        return false;
+    out = value;
+    return true;
+}
+
+bool ParseSizeStrict (const std::string& s, uint64_t& out)
+{
+    if (s.empty () || s[0] < '0' || s[0] > '9')
+        return false;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull (s.c_str (), &end, 10);
+    if (end == s.c_str () || *end != '\0' || errno == ERANGE)
+        return false;
+    out = static_cast<uint64_t> (value);
+    return true;
+}
+
 bool LoadCache (const std::wstring& audioPath, Result& out)
 {
     std::string raw;
@@ -374,56 +450,108 @@ bool LoadCache (const std::wstring& audioPath, Result& out)
     const uint64_t size = std::filesystem::file_size (audioPath, ec);
     if (ec)
         return false;
-    int version = 0;
-    uint64_t cachedSize = 0;
+
+    // Every required field must be present with a valid value: version / source pin the sidecar to
+    // the model-only v3 format, the rest must be plausible estimates.
+    bool seenVersion = false, seenSource = false, seenSize = false;
+    bool seenBpm = false, seenBpmInt = false, seenTonic = false, seenMinor = false;
+    bool validVersion = false, validSource = false, validSize = false;
+    bool validBpm = false, validBpmInt = false, validTonic = false, validMinor = false;
     double bpm = 0.0;
-    int bpmInt = 0;
-    int tonic = -1;
-    int minor = 0;
+    long long bpmInt = 0, tonic = 0, minor = 0;
     std::istringstream in (raw);
     std::string line;
     while (std::getline (in, line))
     {
+        if (! line.empty () && line.back () == '\r')
+            line.pop_back ();
         const size_t eq = line.find ('=');
         if (eq == std::string::npos)
             continue;
         const std::string key = line.substr (0, eq);
         const std::string value = line.substr (eq + 1);
         if (key == "version")
-            version = std::atoi (value.c_str ());
+        {
+            long long v = 0;
+            seenVersion = true;
+            validVersion = ParseIntStrict (value, v) && v == kCacheVersion;
+        }
+        else if (key == "source")
+        {
+            seenSource = true;
+            validSource = value == "model";
+        }
         else if (key == "size")
-            cachedSize = std::strtoull (value.c_str (), nullptr, 10);
+        {
+            seenSize = true;
+            uint64_t v = 0;
+            validSize = ParseSizeStrict (value, v) && v == size;
+        }
         else if (key == "bpm")
-            bpm = std::atof (value.c_str ());
+        {
+            seenBpm = true;
+            double v = 0.0;
+            validBpm = ParseDoubleStrict (value, v) && std::isfinite (v) && v >= kMinPlausibleBpm &&
+                       v <= kMaxPlausibleBpm;
+            bpm = v;
+        }
         else if (key == "bpmInt")
-            bpmInt = std::atoi (value.c_str ());
+        {
+            seenBpmInt = true;
+            long long v = 0;
+            validBpmInt = ParseIntStrict (value, v) && v >= static_cast<long long> (kMinPlausibleBpm) &&
+                          v <= static_cast<long long> (kMaxPlausibleBpm);
+            bpmInt = v;
+        }
         else if (key == "tonic")
-            tonic = std::atoi (value.c_str ());
+        {
+            seenTonic = true;
+            long long v = 0;
+            validTonic = ParseIntStrict (value, v) && v >= 0 && v <= 11;
+            tonic = v;
+        }
         else if (key == "minor")
-            minor = std::atoi (value.c_str ());
+        {
+            seenMinor = true;
+            long long v = 0;
+            validMinor = ParseIntStrict (value, v) && (v == 0 || v == 1);
+            minor = v;
+        }
     }
-    // v2: model-based estimates (v1 sidecars hold the DSP-only results and are recomputed).
-    if (version != 2 || cachedSize != size || bpm <= 0.0 || bpmInt <= 0 || tonic < 0 || tonic > 11)
+    if (! seenVersion || ! seenSource || ! seenSize || ! seenBpm || ! seenBpmInt || ! seenTonic ||
+        ! seenMinor)
+        return false;
+    if (! validVersion || ! validSource || ! validSize || ! validBpm || ! validBpmInt || ! validTonic ||
+        ! validMinor)
+        return false;
+    if (std::llabs (bpmInt - static_cast<long long> (std::llround (bpm))) > 1)
         return false;
     out.ok = true;
     out.bpm = bpm;
-    out.bpmInt = bpmInt;
-    out.tonic = tonic;
+    out.bpmInt = static_cast<int> (bpmInt);
+    out.tonic = static_cast<int> (tonic);
     out.minor = minor != 0;
     out.keyName = KeyName (out.tonic, out.minor);
     out.cached = true;
+    out.bpmFromModel = true;
+    out.keyFromModel = true;
     return true;
 }
 
 void SaveCache (const std::wstring& audioPath, const Result& r)
 {
+    // Only full model results are cached: a DSP fallback must never occupy the model cache (it
+    // would otherwise come back as cached=true on a later run where the models are available).
+    if (! r.bpmFromModel || ! r.keyFromModel)
+        return;
     std::error_code ec;
     const uint64_t size = std::filesystem::file_size (audioPath, ec);
     if (ec)
         return;
     char buf[256];
     std::string body;
-    std::snprintf (buf, sizeof buf, "version=2\nsize=%llu\n", static_cast<unsigned long long> (size));
+    std::snprintf (buf, sizeof buf, "version=%d\nsource=model\nsize=%llu\n", kCacheVersion,
+                   static_cast<unsigned long long> (size));
     body += buf;
     std::snprintf (buf, sizeof buf, "bpm=%.2f\nbpmInt=%d\ntonic=%d\nminor=%d\n", r.bpm, r.bpmInt, r.tonic,
                    r.minor ? 1 : 0);
@@ -448,6 +576,11 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
         result.error = L"尚未解析曲目";
         return result;
     }
+    if (cancel && cancel->load ())
+    {
+        result.error = L"已取消";
+        return result;
+    }
     if (! force && LoadCache (audioPath, result))
         return result;
 
@@ -466,6 +599,21 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
         return result;
     }
 
+    // Silence is a failure on every path: a model can still emit a confident-looking beat grid for
+    // a zero signal, and the DSP estimator has no energy to work with.
+    {
+        const size_t n = std::min<size_t> (
+            pcm.mono.size (), static_cast<size_t> (static_cast<double> (kSampleRate) * kDspMaxSeconds));
+        float peak = 0.f;
+        for (size_t i = 0; i < n; ++i)
+            peak = std::max (peak, std::fabs (pcm.mono[i]));
+        if (peak <= kSilencePeak)
+        {
+            result.error = L"音频过短或过于安静，无法估计 BPM 与调性";
+            return result;
+        }
+    }
+
     // Models first (Beat This! for tempo, S-KEY for key); the DSP estimator fills in whatever the
     // models cannot provide (missing runtime/model files, very short audio, ...).
     double modelBpm = 0.0;
@@ -473,7 +621,13 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
     bool modelMinor = false;
     std::wstring modelError;
     const bool haveBpm = BeatModel::EstimateBpm (pcm.mono, pcm.sampleRate, modelBpm, modelError, cancel);
-    const bool haveKey = KeyModel::EstimateKey (pcm.mono, pcm.sampleRate, modelTonic, modelMinor, modelError, cancel);
+    if (cancel && cancel->load ())
+    {
+        result.error = L"已取消";
+        return result;
+    }
+    const bool haveKey = KeyModel::EstimateKey (pcm.mono, pcm.sampleRate, modelTonic, modelMinor, modelError,
+                                                cancel);
     if (cancel && cancel->load ())
     {
         result.error = L"已取消";
@@ -483,21 +637,44 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
     Estimate est;
     if (! haveBpm || ! haveKey)
     {
-        if (! EstimateTrack (pcm.mono, pcm.sampleRate, est))
+        if (! EstimateTrack (pcm.mono, pcm.sampleRate, est, cancel))
         {
-            result.error = L"音频过短或过于安静，无法估计 BPM 与调性";
+            result.error = (cancel && cancel->load ())
+                               ? std::wstring (L"已取消")
+                               : std::wstring (L"音频过短或过于安静，无法估计 BPM 与调性");
+            return result;
+        }
+        if (cancel && cancel->load ())
+        {
+            result.error = L"已取消";
             return result;
         }
     }
 
+    const double bpm = haveBpm ? modelBpm : est.bpm;
+    const int tonic = haveKey ? modelTonic : est.tonic;
+    if (! std::isfinite (bpm) || bpm <= 0.0)
+    {
+        result.error = L"BPM 估计失败";
+        return result;
+    }
+    if (tonic < 0 || tonic > 11)
+    {
+        result.error = L"调性估计失败";
+        return result;
+    }
     result.ok = true;
-    result.bpm = haveBpm ? modelBpm : est.bpm;
-    result.bpmInt = std::max (1, static_cast<int> (std::lround (result.bpm)));
-    result.tonic = haveKey ? modelTonic : est.tonic;
+    result.bpm = bpm;
+    result.bpmInt = std::max (1, static_cast<int> (std::lround (bpm)));
+    result.tonic = tonic;
     result.minor = haveKey ? modelMinor : est.minor;
     result.keyName = KeyName (result.tonic, result.minor);
     result.cached = false;
-    SaveCache (audioPath, result);
+    result.bpmFromModel = haveBpm;
+    result.keyFromModel = haveKey;
+    // A DSP fallback in either dimension keeps the sidecar unwritten so the next run recomputes.
+    if (result.bpmFromModel && result.keyFromModel)
+        SaveCache (audioPath, result);
     return result;
 }
 

@@ -2,6 +2,7 @@
 #include "analysis.h"
 #include "audio.h"
 #include "beatmodel.h"
+#include "keymodel.h"
 
 #include "fetch.h"
 #include "http.h"
@@ -20,6 +21,7 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
@@ -307,6 +309,8 @@ int CmdAnalyze (int argc, wchar_t** argv)
     Print (L"minor", r.minor ? L"true" : L"false");
     Print (L"key", r.keyName);
     Print (L"cached", r.cached ? L"true" : L"false");
+    Print (L"bpmFromModel", r.bpmFromModel ? L"true" : L"false");
+    Print (L"keyFromModel", r.keyFromModel ? L"true" : L"false");
     Print (L"elapsedMs", std::to_wstring (GetTickCount64 () - t0));
     return 0;
 }
@@ -1718,6 +1722,200 @@ int CmdConfigTest ()
     return ok ? 0 : 1;
 }
 
+int CmdAnalyzeTest ()
+{
+    bool ok = true;
+    EnvGuard modelsGuard (L"NETMUSIC_MODELS_DIR");
+
+    wchar_t tmp[1024] = {};
+    const DWORD n = GetTempPathW (1024, tmp);
+    const std::filesystem::path dir = std::filesystem::path (std::wstring (tmp, n)) /
+                                      (L"netmusic-t08-" + std::to_wstring (GetCurrentProcessId ()) + L"-" +
+                                       std::to_wstring (GetTickCount64 ()));
+    std::error_code ec;
+    std::filesystem::create_directories (dir, ec);
+
+    wchar_t exeBuf[1024] = {};
+    const DWORD exeLen = GetModuleFileNameW (nullptr, exeBuf, 1024);
+    const std::filesystem::path exeDir = std::filesystem::path (std::wstring (exeBuf, exeLen)).parent_path ();
+    const std::filesystem::path realModels = exeDir / L"models";
+    const bool haveModels = std::filesystem::exists (realModels / L"beat_this_small0.onnx", ec) &&
+                            std::filesystem::exists (realModels / L"skey.onnx", ec) &&
+                            std::filesystem::exists (exeDir / L"onnxruntime.dll", ec);
+    TCheck (ok, L"t08-models-available", haveModels);
+    const std::filesystem::path emptyModels = dir / L"empty-models";
+    std::filesystem::create_directories (emptyModels, ec);
+    auto setModels = [&] (const std::filesystem::path& p) { SetEnvironmentVariableW (L"NETMUSIC_MODELS_DIR", p.c_str ()); };
+
+    // --- model / DSP cache isolation -------------------------------------------------------
+    const std::filesystem::path sample = dir / L"sample-120-c-major.wav";
+    TCheck (ok, L"t08-sample-generated", TestWav::Write (sample, 120.0, 0, false, 16.0));
+    const std::filesystem::path sidecar = std::filesystem::path (sample.wstring () + L".analysis.txt");
+    if (! ok)
+    {
+        std::filesystem::remove_all (dir, ec);
+        Print (L"analyzetest", L"FAIL");
+        return 1;
+    }
+
+    // 1) Empty model override -> DSP fallback, nothing cached.
+    setModels (emptyModels);
+    const Analysis::Result dsp = Analysis::AnalyzeFile (sample.wstring (), false, nullptr);
+    TCheck (ok, L"t08-dsp-ok", dsp.ok && ! dsp.cached && ! dsp.bpmFromModel && ! dsp.keyFromModel);
+    TCheck (ok, L"t08-dsp-plausible", std::isfinite (dsp.bpm) && dsp.bpm >= 20.0 && dsp.bpm <= 300.0 &&
+                                          dsp.bpmInt > 0 && dsp.keyName == L"C 大调");
+    TCheck (ok, L"t08-dsp-no-sidecar", ! std::filesystem::exists (sidecar, ec));
+
+    // 2) Models restored -> the DSP run must not satisfy the cache: full model recompute.
+    setModels (realModels);
+    const Analysis::Result model = Analysis::AnalyzeFile (sample.wstring (), false, nullptr);
+    TCheck (ok, L"t08-model-recompute", model.ok && ! model.cached && model.bpmFromModel && model.keyFromModel &&
+                                           std::isfinite (model.bpm) && model.tonic == 0 && ! model.minor);
+    TCheck (ok, L"t08-model-sidecar-written", std::filesystem::exists (sidecar, ec));
+
+    // 3) Second model run is served from the sidecar.
+    const Analysis::Result hit = Analysis::AnalyzeFile (sample.wstring (), false, nullptr);
+    TCheck (ok, L"t08-model-cached", hit.ok && hit.cached && hit.bpmFromModel && hit.keyFromModel &&
+                                        hit.bpm == model.bpm && hit.bpmInt == model.bpmInt &&
+                                        hit.tonic == model.tonic);
+
+    // --- corrupted sidecars are rejected and recomputed ----------------------------------
+    const uint64_t sampleSize = std::filesystem::file_size (sample, ec);
+    const std::string sizeText = std::to_string (static_cast<unsigned long long> (sampleSize));
+    auto sidecarText = [&] (const std::string& bpm, const std::string& bpmInt, const std::string& tonic,
+                            const std::string& minor, const std::string& version = "3",
+                            const std::string& source = "model", const std::string& size = std::string ()) {
+        std::string body = "version=" + version + "\n";
+        if (! source.empty ())
+            body += "source=" + source + "\n";
+        body += "size=" + (size.empty () ? sizeText : size) + "\n";
+        body += "bpm=" + bpm + "\n";
+        if (! bpmInt.empty ())
+            body += "bpmInt=" + bpmInt + "\n";
+        if (! tonic.empty ())
+            body += "tonic=" + tonic + "\n";
+        if (! minor.empty ())
+            body += "minor=" + minor + "\n";
+        return body;
+    };
+    struct BadCache
+    {
+        const wchar_t* name;
+        std::string body;
+    };
+    const BadCache badCases[] = {
+        {L"nan", sidecarText ("nan", "120", "0", "0")},
+        {L"inf-overflow", sidecarText ("1e999", "120", "0", "0")},
+        {L"negative", sidecarText ("-120.00", "-120", "0", "0")},
+        {L"too-small", sidecarText ("12.00", "12", "0", "0")},
+        {L"bpmInt-zero", sidecarText ("120.00", "0", "0", "0")},
+        {L"tonic-range", sidecarText ("120.00", "120", "12", "0")},
+        {L"minor-invalid", sidecarText ("120.00", "120", "0", "2")},
+        {L"missing-minor", sidecarText ("120.00", "120", "0", "")},
+        {L"missing-source", sidecarText ("120.00", "120", "0", "0", "3", "")},
+        {L"version-2", sidecarText ("120.00", "120", "0", "0", "2")},
+        {L"size-mismatch", sidecarText ("120.00", "120", "0", "0", "3", "model", sizeText + "0")},
+        {L"garbage-bpm", sidecarText ("120abc", "120", "0", "0")},
+    };
+    for (const BadCache& bad : badCases)
+    {
+        {
+            std::ofstream out (sidecar, std::ios::binary | std::ios::trunc);
+            out.write (bad.body.data (), static_cast<std::streamsize> (bad.body.size ()));
+        }
+        const Analysis::Result r = Analysis::AnalyzeFile (sample.wstring (), false, nullptr);
+        const bool valid = r.ok && ! r.cached && std::isfinite (r.bpm) && r.bpm >= 20.0 && r.bpm <= 300.0 &&
+                           r.bpmInt == static_cast<int> (std::lround (r.bpm)) && r.tonic >= 0 && r.tonic <= 11 &&
+                           r.bpmFromModel && r.keyFromModel;
+        TCheck (ok, std::wstring (L"t08-cache-") + bad.name + L"-recomputed", valid);
+    }
+    const Analysis::Result afterBad = Analysis::AnalyzeFile (sample.wstring (), false, nullptr);
+    TCheck (ok, L"t08-cache-rewritten-cached", afterBad.ok && afterBad.cached && afterBad.bpm == model.bpm);
+
+    // --- 10 s of pure silence fails on both paths and never writes a cache ----------------
+    const std::filesystem::path silent = dir / L"silent-10s.wav";
+    TCheck (ok, L"t08-silence-generated", TestWav::WriteSilence (silent, 10.0));
+    const std::filesystem::path silentSidecar = std::filesystem::path (silent.wstring () + L".analysis.txt");
+    setModels (realModels);
+    const Analysis::Result silentModel = Analysis::AnalyzeFile (silent.wstring (), false, nullptr);
+    TCheck (ok, L"t08-silence-model-fails", ! silentModel.ok && ! silentModel.cached &&
+                                                silentModel.error.find (L"安静") != std::wstring::npos);
+    TCheck (ok, L"t08-silence-model-no-cache", ! std::filesystem::exists (silentSidecar, ec));
+    setModels (emptyModels);
+    const Analysis::Result silentDsp = Analysis::AnalyzeFile (silent.wstring (), false, nullptr);
+    TCheck (ok, L"t08-silence-dsp-fails", ! silentDsp.ok && ! silentDsp.cached &&
+                                              silentDsp.error.find (L"安静") != std::wstring::npos);
+    TCheck (ok, L"t08-silence-dsp-no-cache", ! std::filesystem::exists (silentSidecar, ec));
+
+    // --- 2 s short audio: S-KEY skips quietly (no Conv shape error), DSP key fills in -----
+    setModels (realModels);
+    const std::filesystem::path shortWav = dir / L"short-2s.wav";
+    TCheck (ok, L"t08-short-generated", TestWav::Write (shortWav, 120.0, 0, false, 2.0));
+    {
+        Audio::Pcm pcm;
+        std::wstring decErr;
+        const bool decoded = Audio::DecodeMono (shortWav.wstring (), 22050, pcm, decErr, nullptr);
+        TCheck (ok, L"t08-short-decoded", decoded);
+        int tonic = -1;
+        bool minor = false;
+        std::wstring keyErr;
+        const bool keyOk =
+            decoded && KeyModel::EstimateKey (pcm.mono, pcm.sampleRate, tonic, minor, keyErr, nullptr);
+        TCheck (ok, L"t08-short-keymodel-skipped", ! keyOk && keyErr == L"音频过短");
+    }
+    const std::filesystem::path shortSidecar = std::filesystem::path (shortWav.wstring () + L".analysis.txt");
+    const Analysis::Result shortRes = Analysis::AnalyzeFile (shortWav.wstring (), false, nullptr);
+    TCheck (ok, L"t08-short-dsp-key-fallback", shortRes.ok && ! shortRes.keyFromModel &&
+                                                   std::isfinite (shortRes.bpm) && shortRes.bpm > 0.0 &&
+                                                   shortRes.tonic >= 0 && shortRes.tonic <= 11 &&
+                                                   shortRes.keyName == L"C 大调");
+    TCheck (ok, L"t08-short-no-sidecar", ! std::filesystem::exists (shortSidecar, ec));
+
+    // The calibrated S-KEY lower bound (3 s) still runs the real model.
+    const std::filesystem::path boundWav = dir / L"bound-3s.wav";
+    TCheck (ok, L"t08-bound-generated", TestWav::Write (boundWav, 120.0, 0, false, 3.0));
+    {
+        Audio::Pcm pcm;
+        std::wstring decErr;
+        const bool decoded = Audio::DecodeMono (boundWav.wstring (), 22050, pcm, decErr, nullptr);
+        int tonic = -1;
+        bool minor = false;
+        std::wstring keyErr;
+        const bool keyOk =
+            decoded && KeyModel::EstimateKey (pcm.mono, pcm.sampleRate, tonic, minor, keyErr, nullptr);
+        TCheck (ok, L"t08-bound-keymodel-runs", keyOk && tonic == 0 && ! minor);
+    }
+
+    // --- cancellation: long analyses stop promptly with "已取消" --------------------------
+    const std::filesystem::path longWav = dir / L"long-100s.wav";
+    TCheck (ok, L"t08-long-generated", TestWav::Write (longWav, 90.0, 2, false, 100.0));
+    const std::filesystem::path longSidecar = std::filesystem::path (longWav.wstring () + L".analysis.txt");
+    for (int mode = 0; mode < 2; ++mode)
+    {
+        setModels (mode == 0 ? realModels : emptyModels);
+        std::atomic<bool> cancel {false};
+        // Model mode waits until Beat This! inference is under way (decode + log-mel take a few
+        // hundred ms for 100 s); the DSP path finishes in ~440 ms, so it is cancelled earlier.
+        const DWORD delayMs = mode == 0 ? 600 : 80;
+        std::thread kick ([&cancel, delayMs] () {
+            Sleep (delayMs);
+            cancel.store (true);
+        });
+        const ULONGLONG t0 = GetTickCount64 ();
+        const Analysis::Result cr = Analysis::AnalyzeFile (longWav.wstring (), false, &cancel);
+        const ULONGLONG elapsed = GetTickCount64 () - t0;
+        kick.join ();
+        TCheck (ok, mode == 0 ? L"t08-cancel-model" : L"t08-cancel-dsp",
+                ! cr.ok && ! cr.cached && cr.error == L"已取消");
+        TCheck (ok, mode == 0 ? L"t08-cancel-model-fast" : L"t08-cancel-dsp-fast", elapsed < 2000);
+        std::filesystem::remove (longSidecar, ec);
+    }
+
+    std::filesystem::remove_all (dir, ec);
+    Print (L"analyzetest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
 int CmdSelfTest ()
 {
     const int crypto = CmdCryptoTest ();
@@ -1727,9 +1925,10 @@ int CmdSelfTest ()
     const int env = CmdEnvTest ();
     const int redirect = CmdRedirectTest ();
     const int fetch = CmdFetchTest ();
+    const int analyze = CmdAnalyzeTest ();
     const int cfg = CmdConfigTest ();
     const bool ok = crypto == 0 && parse == 0 && http == 0 && cancel == 0 && env == 0 && redirect == 0 &&
-                    fetch == 0 && cfg == 0;
+                    fetch == 0 && analyze == 0 && cfg == 0;
     Print (L"selftest", ok ? L"ok" : L"FAIL");
     return ok ? 0 : 1;
 }
@@ -1743,7 +1942,7 @@ int main ()
     wchar_t** argv = CommandLineToArgvW (GetCommandLineW (), &argc);
     if (! argv || argc < 2)
     {
-        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache [--yes]|cfgtest|rsa|aes|analyze|beatgen|qr|qrkey|qrcheck|selftest ...");
+        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache [--yes]|cfgtest|analyzetest|rsa|aes|analyze|beatgen|logmel|qr|qrkey|qrcheck|selftest ...");
         if (argv)
             LocalFree (argv);
         return 2;
@@ -1794,6 +1993,8 @@ int main ()
         rc = CmdRedirectTest ();
     else if (cmd == L"fetchtest")
         rc = CmdFetchTest ();
+    else if (cmd == L"analyzetest")
+        rc = CmdAnalyzeTest ();
     else if (cmd == L"envtest")
         rc = CmdEnvTest ();
     else if (cmd == L"selftest")

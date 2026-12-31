@@ -21,11 +21,47 @@ inline double MidiToFreq (double semitonesFromC3)
     return 130.81278265 * std::pow (2.0, semitonesFromC3 / 12.0);
 }
 
+// Writes the stereo / 44.1 kHz / 16-bit PCM payload with a canonical RIFF header.
+inline bool WritePcm (const std::filesystem::path& path, const std::vector<int16_t>& pcm)
+{
+    constexpr int kRate = 44100;
+    constexpr int kChannels = 2;
+    const uint32_t dataBytes = static_cast<uint32_t> (pcm.size () * sizeof (int16_t));
+    std::ofstream out (path, std::ios::binary | std::ios::trunc);
+    if (! out)
+        return false;
+    auto u32 = [&out] (uint32_t v) {
+        const char b[4] = {static_cast<char> (v & 0xFF), static_cast<char> ((v >> 8) & 0xFF),
+                           static_cast<char> ((v >> 16) & 0xFF), static_cast<char> ((v >> 24) & 0xFF)};
+        out.write (b, 4);
+    };
+    auto u16 = [&out] (uint16_t v) {
+        const char b[2] = {static_cast<char> (v & 0xFF), static_cast<char> ((v >> 8) & 0xFF)};
+        out.write (b, 2);
+    };
+    out.write ("RIFF", 4);
+    u32 (36 + dataBytes);
+    out.write ("WAVE", 4);
+    out.write ("fmt ", 4);
+    u32 (16);
+    u16 (1); // PCM
+    u16 (kChannels);
+    u32 (kRate);
+    u32 (kRate * kChannels * 2);
+    u16 (kChannels * 2);
+    u16 (16);
+    out.write ("data", 4);
+    u32 (dataBytes);
+    if (dataBytes > 0)
+        out.write (reinterpret_cast<const char*> (pcm.data ()), static_cast<std::streamsize> (dataBytes));
+    return static_cast<bool> (out);
+}
+
 inline bool Write (const std::filesystem::path& path, double bpm, int tonic, bool minor, double seconds = 24.0)
 {
     constexpr int kRate = 44100;
     constexpr int kChannels = 2;
-    if (bpm < 30.0 || bpm > 300.0 || tonic < 0 || tonic > 11 || seconds < 4.0)
+    if (bpm < 30.0 || bpm > 300.0 || tonic < 0 || tonic > 11 || seconds < 2.0)
         return false;
     std::error_code ec;
     if (path.has_parent_path ())
@@ -79,34 +115,22 @@ inline bool Write (const std::filesystem::path& path, double bpm, int tonic, boo
         pcm[i * kChannels + 1] = s;
     }
 
-    const uint32_t dataBytes = static_cast<uint32_t> (pcm.size () * sizeof (int16_t));
-    std::ofstream out (path, std::ios::binary | std::ios::trunc);
-    if (! out)
+    return WritePcm (path, pcm);
+}
+
+// Pure digital silence with the same WAV layout (silence must be rejected, not estimated).
+inline bool WriteSilence (const std::filesystem::path& path, double seconds = 10.0)
+{
+    constexpr int kRate = 44100;
+    constexpr int kChannels = 2;
+    if (seconds < 1.0 || seconds > 600.0)
         return false;
-    auto u32 = [&out] (uint32_t v) {
-        const char b[4] = {static_cast<char> (v & 0xFF), static_cast<char> ((v >> 8) & 0xFF),
-                           static_cast<char> ((v >> 16) & 0xFF), static_cast<char> ((v >> 24) & 0xFF)};
-        out.write (b, 4);
-    };
-    auto u16 = [&out] (uint16_t v) {
-        const char b[2] = {static_cast<char> (v & 0xFF), static_cast<char> ((v >> 8) & 0xFF)};
-        out.write (b, 2);
-    };
-    out.write ("RIFF", 4);
-    u32 (36 + dataBytes);
-    out.write ("WAVE", 4);
-    out.write ("fmt ", 4);
-    u32 (16);
-    u16 (1); // PCM
-    u16 (kChannels);
-    u32 (kRate);
-    u32 (kRate * kChannels * 2);
-    u16 (kChannels * 2);
-    u16 (16);
-    out.write ("data", 4);
-    u32 (dataBytes);
-    out.write (reinterpret_cast<const char*> (pcm.data ()), static_cast<std::streamsize> (dataBytes));
-    return static_cast<bool> (out);
+    std::error_code ec;
+    if (path.has_parent_path ())
+        std::filesystem::create_directories (path.parent_path (), ec);
+    const size_t frames = static_cast<size_t> (kRate * seconds);
+    std::vector<int16_t> pcm (frames * kChannels, 0);
+    return WritePcm (path, pcm);
 }
 
 } // namespace TestWav

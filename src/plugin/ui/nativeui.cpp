@@ -1221,6 +1221,8 @@ struct WorkerMsg
     int tonic = -1;
     bool minor = false;
     bool cached = false;
+    bool bpmFromModel = false;
+    bool keyFromModel = false;
     std::wstring keyName;
     std::wstring analysisError;
 };
@@ -1542,6 +1544,8 @@ struct NativeUi::Impl
     BeatState beatState = BeatState::None;
     double beatBpm = 0.0;
     int beatBpmInt = 0;
+    bool beatBpmFromModel = false;
+    bool beatKeyFromModel = false;
     std::wstring beatKey;
     std::wstring beatError;
     uint64_t beatToken = 0;
@@ -3482,6 +3486,8 @@ void NativeUi::Impl::ClearTrack ()
     beatState = BeatState::None;
     beatBpm = 0.0;
     beatBpmInt = 0;
+    beatBpmFromModel = false;
+    beatKeyFromModel = false;
     beatKey.clear ();
     beatError.clear ();
     StartCover (); // empty cover URL: resets the bitmap, bumps the token and joins the thread
@@ -3685,19 +3691,32 @@ void NativeUi::Impl::OnWorker (WorkerMsg* msg)
     case WKind::Analysis:
         if (msg->token == beatToken)
         {
-            beatState = msg->analysisOk ? BeatState::Done : BeatState::Failed;
-            beatBpm = msg->bpm;
-            beatBpmInt = msg->bpmInt;
-            beatKey = msg->keyName;
-            beatError = msg->analysisError;
-            wchar_t buf[320];
-            if (msg->analysisOk)
-                std::swprintf (buf, 320,
-                               L"event=analysis ok=1 bpm=%.2f bpmInt=%d tonic=%d minor=%d cached=%d key=%ls",
+            // Display-side guard: a non-finite / non-positive BPM or out-of-range tonic never reaches
+            // the UI or the clipboard, even if an unexpected result slipped past the cache parser.
+            const bool validBpm = std::isfinite (msg->bpm) && msg->bpm > 0.0 && msg->bpm < 1000.0;
+            const bool validResult = msg->analysisOk && validBpm && msg->bpmInt > 0 && msg->tonic >= 0 &&
+                                     msg->tonic <= 11;
+            beatState = validResult ? BeatState::Done : BeatState::Failed;
+            beatBpm = validResult ? msg->bpm : 0.0;
+            beatBpmInt = validResult ? msg->bpmInt : 0;
+            beatKey = validResult ? msg->keyName : std::wstring ();
+            beatError = validResult ? std::wstring ()
+                                    : (msg->analysisOk ? std::wstring (L"分析结果无效") : msg->analysisError);
+            beatBpmFromModel = validResult && msg->bpmFromModel;
+            beatKeyFromModel = validResult && msg->keyFromModel;
+            wchar_t buf[400];
+            if (validResult)
+            {
+                const wchar_t* source = msg->bpmFromModel ? (msg->keyFromModel ? L"model" : L"bpm-model")
+                                                          : (msg->keyFromModel ? L"key-model" : L"dsp");
+                std::swprintf (buf, 400,
+                               L"event=analysis ok=1 bpm=%.2f bpmInt=%d tonic=%d minor=%d cached=%d "
+                               L"source=%ls key=%ls",
                                msg->bpm, msg->bpmInt, msg->tonic, msg->minor ? 1 : 0, msg->cached ? 1 : 0,
-                               msg->keyName.c_str ());
+                               source, msg->keyName.c_str ());
+            }
             else
-                std::swprintf (buf, 320, L"event=analysis ok=0 error=%ls", msg->analysisError.c_str ());
+                std::swprintf (buf, 400, L"event=analysis ok=0 error=%ls", beatError.c_str ());
             Log (buf);
             if (hwnd)
                 InvalidateRect (hwnd, nullptr, FALSE);
@@ -3708,7 +3727,9 @@ void NativeUi::Impl::OnWorker (WorkerMsg* msg)
 
 std::wstring NativeUi::Impl::BpmText () const
 {
-    if (beatState != BeatState::Done || beatBpm <= 0.0)
+    // Both the on-screen readout and the clipboard copy go through here: only a finite, positive
+    // (and formattable) BPM is ever rendered as a one-decimal number.
+    if (beatState != BeatState::Done || ! std::isfinite (beatBpm) || beatBpm <= 0.0 || beatBpm >= 1000.0)
         return {};
     wchar_t buf[32];
     std::swprintf (buf, 32, L"%.1f", beatBpm);
@@ -3760,6 +3781,8 @@ void NativeUi::Impl::StartAnalysis (bool force)
         beatState = BeatState::None;
         beatBpm = 0.0;
         beatBpmInt = 0;
+        beatBpmFromModel = false;
+        beatKeyFromModel = false;
         beatKey.clear ();
         beatError.clear ();
         if (hwnd)
@@ -3775,6 +3798,8 @@ void NativeUi::Impl::StartAnalysis (bool force)
     beatState = BeatState::Running;
     beatBpm = 0.0;
     beatBpmInt = 0;
+    beatBpmFromModel = false;
+    beatKeyFromModel = false;
     beatKey.clear ();
     beatError.clear ();
     const std::wstring path = trFilePath;
@@ -3796,6 +3821,8 @@ void NativeUi::Impl::StartAnalysis (bool force)
             m->tonic = r.tonic;
             m->minor = r.minor;
             m->cached = r.cached;
+            m->bpmFromModel = r.bpmFromModel;
+            m->keyFromModel = r.keyFromModel;
             m->keyName = r.keyName;
             m->analysisError = r.error;
             PostWorkerMsg (target, m.release ());
@@ -5661,6 +5688,8 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         self->beatState = BeatState::None;
         self->beatBpm = 0.0;
         self->beatBpmInt = 0;
+        self->beatBpmFromModel = false;
+        self->beatKeyFromModel = false;
         self->beatKey.clear ();
         self->beatError.clear ();
         self->SyncDropTimer ();
@@ -6519,7 +6548,14 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
     }
     else if (beatState == BeatState::Done)
     {
-        statusText = L"分析完成 · 本地模型估计，半速/倍速可能有两种解读，请与曲目核对";
+        if (beatBpmFromModel && beatKeyFromModel)
+            statusText = L"分析完成 · 全模型估计（BPM 与调性），半速/倍速可能有两种解读，请与曲目核对";
+        else if (beatBpmFromModel)
+            statusText = L"分析完成 · BPM 模型估计 + 调性传统估计（DSP），请与曲目核对";
+        else if (beatKeyFromModel)
+            statusText = L"分析完成 · BPM 传统估计（DSP）+ 调性模型估计，请与曲目核对";
+        else
+            statusText = L"分析完成 · 本地传统估计（DSP 回退），半速/倍速可能有两种解读，请与曲目核对";
         statusColor = Pal::Success;
     }
     else if (beatState == BeatState::Failed)

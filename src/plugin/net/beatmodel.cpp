@@ -245,7 +245,7 @@ bool RunModel (const std::vector<float>& mel, int frames, std::vector<float>& be
                          static_cast<size_t> (hi - lo) * kMels * sizeof (float));
 
         const int64_t shape[3] = {1, chunkFrames, kMels};
-        if (! session.Run ("mel", chunk.data (), shape, 3, outputs, shapes, error))
+        if (! session.Run ("mel", chunk.data (), shape, 3, outputs, shapes, error, cancel))
             return false;
         if (outputs.size () < 2 || outputs[0].size () != static_cast<size_t> (chunkFrames) ||
             outputs[1].size () != static_cast<size_t> (chunkFrames))
@@ -268,7 +268,8 @@ bool RunModel (const std::vector<float>& mel, int frames, std::vector<float>& be
 
 } // namespace
 
-std::vector<float> ComputeLogMel (const float* mono, size_t sampleCount, int& frames)
+std::vector<float> ComputeLogMel (const float* mono, size_t sampleCount, int& frames,
+                                  const std::atomic<bool>* cancel)
 {
     frames = 0;
     const int pad = kFftSize / 2;
@@ -299,6 +300,11 @@ std::vector<float> ComputeLogMel (const float* mono, size_t sampleCount, int& fr
 
     for (int f = 0; f < frames; ++f)
     {
+        if (cancel && (f & 63) == 0 && cancel->load ())
+        {
+            frames = 0;
+            return {};
+        }
         const size_t start = static_cast<size_t> (f) * kHop;
         for (int i = 0; i < kFftSize; ++i)
         {
@@ -341,15 +347,15 @@ bool EstimateBpm (const std::vector<float>& mono, int sampleRate, double& bpm, s
         return false;
     }
     int frames = 0;
-    const std::vector<float> mel = ComputeLogMel (mono.data (), mono.size (), frames);
-    if (frames < kMinFrames)
-    {
-        error = L"音频过短";
-        return false;
-    }
+    const std::vector<float> mel = ComputeLogMel (mono.data (), mono.size (), frames, cancel);
     if (cancel && cancel->load ())
     {
         error = L"已取消";
+        return false;
+    }
+    if (frames < kMinFrames)
+    {
+        error = L"音频过短";
         return false;
     }
 

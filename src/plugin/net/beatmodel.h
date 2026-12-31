@@ -12,7 +12,9 @@ namespace Netmusic::BeatModel {
 bool EstimateBpm (const std::vector<float>& mono, int sampleRate, double& bpm, std::wstring& error,
                   const std::atomic<bool>* cancel = nullptr);
 
-// Log-mel front end of the model (128 bands, 50 fps) — exposed for tests.
-std::vector<float> ComputeLogMel (const float* mono, size_t sampleCount, int& frames);
+// Log-mel front end of the model (128 bands, 50 fps) — exposed for tests. Returns an empty
+// vector with frames = 0 when cancel flips while the front end is running.
+std::vector<float> ComputeLogMel (const float* mono, size_t sampleCount, int& frames,
+                                  const std::atomic<bool>* cancel = nullptr);
 
 } // namespace Netmusic::BeatModel

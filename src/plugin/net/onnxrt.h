@@ -3,6 +3,7 @@
 // system-wide install); only the small subset of the C API used by the models is resolved.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -33,9 +34,10 @@ public:
     bool Load (const std::wstring& modelPath, std::wstring& error);
 
     // One float input (by name) -> all float outputs, flattened, with their shapes.
+    // A per-call OrtRunOptions terminates the inference when cancel flips to true while it runs.
     bool Run (const char* inputName, const float* input, const int64_t* shape, size_t rank,
               std::vector<std::vector<float>>& outputs, std::vector<std::vector<int64_t>>& shapes,
-              std::wstring& error);
+              std::wstring& error, const std::atomic<bool>* cancel = nullptr);
 
 private:
     void* session_ = nullptr;

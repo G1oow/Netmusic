@@ -11,6 +11,10 @@ namespace {
 
 constexpr int kRate = 22050;
 constexpr double kMaxSeconds = 240.0;
+// The S-KEY graph runs a VQT whose strided convolutions fail (shape mismatch) on inputs that are
+// too short. 3 s is the measured lower bound where the graph runs cleanly; shorter audio skips the
+// model quietly and falls back to the DSP key estimator.
+constexpr double kMinSeconds = 3.0;
 
 // Class order of the S-KEY export: 12 major keys starting at A, then 12 minor keys starting at
 // B ("A Major", "Bb Major", ..., "Bb minor"). Values are pitch classes (0 = C).
@@ -29,7 +33,7 @@ bool EstimateKey (const std::vector<float>& mono, int sampleRate, int& tonic, bo
         error = L"仅支持 22050 Hz 单声道";
         return false;
     }
-    if (mono.size () < static_cast<size_t> (kRate * 2))
+    if (mono.size () < static_cast<size_t> (static_cast<double> (kRate) * kMinSeconds))
     {
         error = L"音频过短";
         return false;
@@ -68,7 +72,7 @@ bool EstimateKey (const std::vector<float>& mono, int sampleRate, int& tonic, bo
     const int64_t shape[2] = {1, static_cast<int64_t> (n)};
     std::vector<std::vector<float>> outputs;
     std::vector<std::vector<int64_t>> shapes;
-    if (! session.Run ("audio", input.data (), shape, 2, outputs, shapes, error))
+    if (! session.Run ("audio", input.data (), shape, 2, outputs, shapes, error, cancel))
         return false;
     if (outputs.empty () || outputs[0].size () != 24)
     {
