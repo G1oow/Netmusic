@@ -11,8 +11,10 @@
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <cwctype>
 #include <cwchar>
 #include <fstream>
+#include <functional>
 #include <sstream>
 
 namespace Netmusic {
@@ -22,8 +24,19 @@ namespace {
 void ModuleMarker () {}
 
 // Guards every read-modify-write of config.json across plugin instances (and host processes in
-// the same user session) so two instances never clobber each other's fields.
-constexpr wchar_t kConfigMutexName[] = L"Local\\NetmusicVST.Config";
+// the same user session) so two instances never clobber each other's fields. The mutex name is
+// derived from the active config path so isolated data directories never contend with each other.
+std::wstring ConfigMutexName ()
+{
+    std::wstring key = Runtime::ConfigPath ().lexically_normal ().wstring ();
+    for (auto& c : key)
+        c = static_cast<wchar_t> (std::towlower (c));
+    const size_t h = std::hash<std::wstring> {} (key);
+    wchar_t buf[64];
+    std::swprintf (buf, sizeof buf / sizeof buf[0], L"Local\\NetmusicVST.Config.%08llx",
+                   static_cast<unsigned long long> (h));
+    return buf;
+}
 
 struct ConfigMutex
 {
@@ -32,7 +45,7 @@ struct ConfigMutex
 
     explicit ConfigMutex (DWORD timeoutMs)
     {
-        handle = CreateMutexW (nullptr, FALSE, kConfigMutexName);
+        handle = CreateMutexW (nullptr, FALSE, ConfigMutexName ().c_str ());
         if (! handle)
             return;
         const DWORD w = WaitForSingleObject (handle, timeoutMs);
@@ -71,14 +84,40 @@ Path LocalAppDataDir ()
     return result;
 }
 
-std::string ReadAll (const Path& p)
+enum class ReadStatus { Missing, Ok, Error };
+
+// Distinguishes "no config yet / zero bytes" from "the file exists but could not be read"
+// (permissions, share lock, I/O error): the latter must never be treated as an empty config that
+// a later save would write over.
+ReadStatus ReadAll (const Path& p, std::string& out)
 {
+    out.clear ();
+    std::error_code ec;
+    const std::filesystem::file_status st = std::filesystem::status (p, ec);
+    if (ec)
+    {
+        if (ec == std::errc::no_such_file_or_directory)
+            return ReadStatus::Missing;
+        return ReadStatus::Error;
+    }
+    if (! std::filesystem::exists (st))
+        return ReadStatus::Missing;
     std::ifstream in (p, std::ios::binary);
     if (! in)
-        return {};
+        return ReadStatus::Error;
     std::ostringstream ss;
     ss << in.rdbuf ();
-    return ss.str ();
+    if (in.bad ())
+        return ReadStatus::Error;
+    out = ss.str ();
+    return ReadStatus::Ok;
+}
+
+std::string ReadAllBestEffort (const Path& p)
+{
+    std::string out;
+    ReadAll (p, out);
+    return out;
 }
 
 // Writes |data| to a sibling temp file whose name is unique per process and call (pid + sequence),
@@ -141,6 +180,16 @@ void ReadFieldsFromObject (const Json::Value& root, Config& cfg)
     }
 }
 
+// True when the byte after a JSON string/value ends it as a valid object member (`,` / `}` / EOF).
+// Guards against treating a following key's opening quote as this string's closing quote.
+bool IsValueBoundary (const std::string& raw, size_t after)
+{
+    size_t i = after;
+    while (i < raw.size () && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n'))
+        ++i;
+    return i >= raw.size () || raw[i] == ',' || raw[i] == '}';
+}
+
 // Locates the JSON literal that follows "key": in |raw| (used only to salvage what is still
 // readable from a damaged config.json).
 bool FindFieldLiteral (const std::string& raw, const char* key, std::string& literal)
@@ -177,22 +226,30 @@ bool FindFieldLiteral (const std::string& raw, const char* key, std::string& lit
                         break; // raw control character: not a valid JSON string
                     if (c == '"')
                     {
-                        literal = raw.substr (i, j - i + 1);
-                        return true;
+                        // A closing quote not followed by a member separator belongs to another
+                        // token (e.g. the next key); do not accept it as this value's end.
+                        if (IsValueBoundary (raw, j + 1))
+                        {
+                            literal = raw.substr (i, j - i + 1);
+                            return true;
+                        }
+                        break;
                     }
                 }
-                return false;
             }
-            if (i < raw.size () && (raw[i] == '-' || raw[i] == '+' || std::isdigit (static_cast<unsigned char> (raw[i]))))
+            else if (i < raw.size () && (raw[i] == '-' || raw[i] == '+' ||
+                                         std::isdigit (static_cast<unsigned char> (raw[i]))))
             {
                 size_t j = i;
                 while (j < raw.size () && (std::isdigit (static_cast<unsigned char> (raw[j])) || raw[j] == '-' ||
                                            raw[j] == '+' || raw[j] == '.' || raw[j] == 'e' || raw[j] == 'E'))
                     ++j;
-                literal = raw.substr (i, j - i);
-                return true;
+                if (IsValueBoundary (raw, j))
+                {
+                    literal = raw.substr (i, j - i);
+                    return true;
+                }
             }
-            return false;
         }
         pos = raw.find (needle, pos + needle.size ());
     }
@@ -266,6 +323,19 @@ bool LooksLikeLoginCookie (const std::string& raw)
     return lower.find ("music_u=") != std::string::npos;
 }
 
+// True when |cookie| carries a non-empty MUSIC_U value (the only credential that actually logs in).
+bool HasUsableLoginCookie (const std::wstring& cookie)
+{
+    const std::wstring lower = Text::ToLower (cookie);
+    const size_t pos = lower.find (L"music_u=");
+    if (pos == std::wstring::npos)
+        return false;
+    const size_t end = lower.find (L';', pos);
+    const std::wstring value =
+        lower.substr (pos + 8, end == std::wstring::npos ? std::wstring::npos : end - pos - 8);
+    return ! Text::Trim (value).empty ();
+}
+
 // Copies the damaged config.json to a timestamped sibling (config.json.corrupt-<stamp>[-n]).
 // Idempotent: an existing backup with identical bytes is reused so Load+Save do not pile up
 // duplicate copies. Returns the backup file name, or empty on failure with |error| set.
@@ -283,7 +353,7 @@ std::wstring BackupCorruptConfig (const Path& path, const std::string& raw, std:
         const std::wstring name = it->path ().filename ().wstring ();
         if (name.rfind (prefix, 0) != 0)
             continue;
-        if (ReadAll (it->path ()) == raw)
+        if (ReadAllBestEffort (it->path ()) == raw)
             return name;
     }
     SYSTEMTIME st {};
@@ -375,16 +445,21 @@ bool IsFallback ()
     return RepoRoot ().empty ();
 }
 
+Path DefaultDataDir ()
+{
+    const Path root = RepoRoot ();
+    if (! root.empty ())
+        return root / L".runtime";
+    return LocalAppDataDir ();
+}
+
 Path DataDir ()
 {
     // Test seam (T01): NETMUSIC_DATA_DIR redirects runtime data to an isolated directory.
     const std::wstring overrideDir = ReadEnv (L"NETMUSIC_DATA_DIR");
     if (! overrideDir.empty ())
         return Path (overrideDir);
-    const Path root = RepoRoot ();
-    if (! root.empty ())
-        return root / L".runtime";
-    return LocalAppDataDir ();
+    return DefaultDataDir ();
 }
 
 Path CacheDir ()
@@ -407,13 +482,30 @@ bool TestMode ()
     return ReadEnv (L"NETMUSIC_EDITOR_TEST") == L"1";
 }
 
+namespace {
+
+// Case-insensitive, separator-normalized key for comparing the cache path with its data dir.
+std::wstring PathKeyForCompare (const Path& p)
+{
+    std::wstring s = p.lexically_normal ().wstring ();
+    while (s.size () > 1 && (s.back () == L'\\' || s.back () == L'/'))
+        s.pop_back ();
+    for (auto& c : s)
+        c = static_cast<wchar_t> (std::towlower (c));
+    return s;
+}
+
+} // namespace
+
 CacheClearResult ClearCache ()
 {
     CacheClearResult res;
     const Path dataDir = DataDir ();
     const Path cache = dataDir / L"cache";
-    // Only ever delete the cache child of the active data directory.
-    if (dataDir.empty () || cache.parent_path () != dataDir)
+    // Only ever delete <DataDir>/cache. Paths are compared after normalization and
+    // case-folding so a trailing separator in NETMUSIC_DATA_DIR does not break the guard.
+    if (dataDir.empty () || cache.filename () != Path (L"cache") ||
+        PathKeyForCompare (cache.parent_path ()) != PathKeyForCompare (dataDir))
     {
         res.error = L"缓存目录路径异常，未执行清理：" + cache.wstring ();
         return res;
@@ -441,15 +533,17 @@ CacheClearResult ClearCache ()
         return res;
     }
     std::error_code rmEc;
-    std::filesystem::remove_all (cache, rmEc);
+    const uintmax_t deleted = std::filesystem::remove_all (cache, rmEc);
     if (rmEc)
     {
+        res.removedFiles = static_cast<int> (deleted);
         res.error = L"删除缓存失败：" + cache.wstring ();
         return res;
     }
     std::error_code checkEc;
     if (std::filesystem::exists (cache, checkEc) || checkEc)
     {
+        res.removedFiles = static_cast<int> (deleted);
         res.error = L"缓存目录未能完全删除：" + cache.wstring ();
         return res;
     }
@@ -463,8 +557,18 @@ CacheClearResult ClearCache ()
 Config Config::Load ()
 {
     const Path path = Runtime::ConfigPath ();
-    const std::string first = ReadAll (path);
-    if (first.empty ())
+    std::string first;
+    const ReadStatus firstStatus = ReadAll (path, first);
+    if (firstStatus == ReadStatus::Error)
+    {
+        // The file exists but cannot be read: never pretend it is empty (a later save would then
+        // replace the only copy of a possibly logged-in config).
+        Config cfg;
+        cfg.corrupt = true;
+        cfg.loadNote = L"读取配置文件 config.json 失败（无权限或被占用），已回退默认设置且未改动原文件：" + path.wstring ();
+        return cfg;
+    }
+    if (firstStatus == ReadStatus::Missing || first.empty ())
         return Config (); // missing or zero-byte config: defaults, not "corrupt"
     {
         Json::Value root;
@@ -479,20 +583,32 @@ Config Config::Load ()
     // would write over the only copy of a (possibly logged-in) config. Back it up under the same
     // inter-process mutex writers use, then fall back to defaults with a readable warning.
     ConfigMutex mutex (5000);
-    const std::string raw = ReadAll (path);
-    if (! raw.empty ())
+    std::string raw = first;
+    if (mutex.held)
     {
-        Json::Value root;
-        if (Json::Parse (raw, root) && root.isObject ())
+        const ReadStatus reStatus = ReadAll (path, raw);
+        if (reStatus == ReadStatus::Missing)
+            return Config (); // removed meanwhile
+        if (reStatus == ReadStatus::Ok && ! raw.empty ())
         {
-            Config repaired;
-            ReadFieldsFromObject (root, repaired);
-            return repaired; // another instance repaired/rewrote it meanwhile
+            Json::Value root;
+            if (Json::Parse (raw, root) && root.isObject ())
+            {
+                Config repaired;
+                ReadFieldsFromObject (root, repaired);
+                return repaired; // another instance repaired/rewrote it meanwhile
+            }
         }
     }
-    const std::wstring backup = raw.empty () ? std::wstring () : BackupCorruptConfig (path, raw, nullptr);
     Config cfg;
     cfg.corrupt = true;
+    if (! mutex.held)
+    {
+        cfg.loadNote = L"配置文件 config.json 已损坏，但等待配置锁超时，未能备份；已回退默认设置，请检查：" +
+                       path.wstring ();
+        return cfg;
+    }
+    const std::wstring backup = raw.empty () ? std::wstring () : BackupCorruptConfig (path, raw, nullptr);
     cfg.corruptBackup = backup;
     if (! backup.empty ())
         cfg.loadNote = L"配置文件 config.json 已损坏，原文件已备份为 " + backup + L"，已回退默认设置。";
@@ -517,9 +633,12 @@ bool Config::SaveFields (unsigned fields, std::wstring* error, Config* merged) c
     if (! mutex.held)
         return fail (L"等待配置写入锁超时，未保存：" + path.wstring ());
 
-    const std::string raw = ReadAll (path);
+    std::string raw;
+    const ReadStatus readStatus = ReadAll (path, raw);
+    if (readStatus == ReadStatus::Error)
+        return fail (L"读取配置文件失败（无权限或被占用），未写入：" + path.wstring ());
     Config base;
-    if (! raw.empty ())
+    if (readStatus == ReadStatus::Ok && ! raw.empty ())
     {
         Json::Value root;
         if (Json::Parse (raw, root) && root.isObject ())
@@ -534,9 +653,10 @@ bool Config::SaveFields (unsigned fields, std::wstring* error, Config* merged) c
                 return fail (bkError.empty () ? L"配置文件损坏且备份失败，未写入：" + path.wstring ()
                                               : bkError + L"，未写入：" + path.wstring ());
             const unsigned salvaged = SalvageFields (raw, base);
-            const bool loginLost = (salvaged & kCfgCookie) == 0 && LooksLikeLoginCookie (raw);
-            const bool writingCookie = (fields & kCfgCookie) != 0;
-            if (loginLost && ! (writingCookie && ! cookie.empty ()))
+            const bool salvagedLogin = (salvaged & kCfgCookie) != 0 && HasUsableLoginCookie (base.cookie);
+            const bool loginLost = ! salvagedLogin && LooksLikeLoginCookie (raw);
+            const bool writingNewLogin = (fields & kCfgCookie) != 0 && HasUsableLoginCookie (cookie);
+            if (loginLost && ! writingNewLogin)
                 return fail (L"配置文件损坏（已备份为 " + backup + L"），原登录态无法安全恢复，为避免空登录态覆盖已取消保存。");
         }
     }

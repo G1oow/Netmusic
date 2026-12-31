@@ -11,6 +11,7 @@ using Path = std::filesystem::path;
 namespace Runtime {
 Path ModuleDir ();
 Path RepoRoot ();
+Path DefaultDataDir (); // real data dir (repo .runtime or %LOCALAPPDATA% fallback), ignores NETMUSIC_DATA_DIR
 Path DataDir ();
 bool IsFallback ();
 Path CacheDir ();

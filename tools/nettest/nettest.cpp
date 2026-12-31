@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <atomic>
 #include <string>
 #include <thread>
 #include <vector>
@@ -209,8 +210,29 @@ int CmdConfig ()
     return ok ? 0 : 1;
 }
 
+// Normalized, separator-trimmed directory key for comparing NETMUSIC_DATA_DIR with the real dir.
+std::wstring NormDirKey (const Path& p)
+{
+    std::wstring s = p.lexically_normal ().wstring ();
+    while (s.size () > 1 && (s.back () == L'\\' || s.back () == L'/'))
+        s.pop_back ();
+    return s;
+}
+
+// True only when NETMUSIC_DATA_DIR points somewhere other than the real runtime data directory
+// (an isolated test dir is cleared without --yes; the real directory always needs --yes).
+bool IsIsolatedDataDir ()
+{
+    const std::wstring overrideDir = Runtime::EnvString (L"NETMUSIC_DATA_DIR");
+    if (overrideDir.empty ())
+        return false;
+    const std::wstring a = NormDirKey (Path (overrideDir));
+    const std::wstring b = NormDirKey (Runtime::DefaultDataDir ());
+    return _wcsicmp (a.c_str (), b.c_str ()) != 0;
+}
+
 // Clear-cache CLI (T04): clearing the real data directory requires an explicit --yes; an isolated
-// test data directory (NETMUSIC_DATA_DIR) is cleared without confirmation.
+// data directory (NETMUSIC_DATA_DIR pointing elsewhere) is cleared without confirmation.
 bool ClearCacheCliAllowed (bool isolated, bool confirmed)
 {
     return isolated || confirmed;
@@ -222,7 +244,7 @@ int CmdClearCache (int argc, wchar_t** argv)
     for (int i = 2; i < argc; ++i)
         if (std::wstring (argv[i]) == L"--yes" || std::wstring (argv[i]) == L"-y")
             confirmed = true;
-    const bool isolated = ! Runtime::EnvString (L"NETMUSIC_DATA_DIR").empty ();
+    const bool isolated = IsIsolatedDataDir ();
     if (! ClearCacheCliAllowed (isolated, confirmed))
     {
         Print (L"error", L"clear-cache 会删除当前数据目录的缓存：" + Runtime::CacheDir ().wstring () +
@@ -892,27 +914,32 @@ int CmdConfigTest ()
         std::wstring err;
         TCheck (ok, L"cfg-seed", seeder.SaveFields (kCfgAll, &err));
         std::vector<std::thread> workers;
+        std::atomic<int> failedSaves {0};
         for (int t = 0; t < 4; ++t)
         {
-            workers.emplace_back ([t] () {
+            workers.emplace_back ([t, &failedSaves] () {
                 for (int i = 0; i < 40; ++i)
                 {
                     Config c;
+                    bool saved = false;
                     if (t % 2 == 0)
                     {
                         c.zoom = kZoomMin + ((i * 10) % 60);
-                        c.SaveFields (kCfgZoom);
+                        saved = c.SaveFields (kCfgZoom);
                     }
                     else
                     {
                         c.font = (i % 2 == 0) ? L"Microsoft YaHei" : L"Segoe UI";
-                        c.SaveFields (kCfgFont);
+                        saved = c.SaveFields (kCfgFont);
                     }
+                    if (! saved)
+                        ++failedSaves;
                 }
             });
         }
         for (auto& w : workers)
             w.join ();
+        TCheck (ok, L"cfg-concurrent-all-saves-ok", failedSaves.load () == 0);
         Json::Value root;
         TCheck (ok, L"cfg-concurrent-valid-json", Json::Parse (CfgTestRead (cfgPath), root) && root.isObject ());
         const Config disk = Config::Load ();
@@ -973,6 +1000,20 @@ int CmdConfigTest ()
         std::wstring err2;
         TCheck (ok, L"cfg-corrupt2-refuses-empty-login", ! z2.SaveFields (kCfgZoom, &err2) && ! err2.empty ());
         TCheck (ok, L"cfg-corrupt2-file-preserved", CfgTestRead (cfgPath) == broken2);
+
+        // Quote boundary: a value whose closing quote is followed by the next key (not , or })
+        // must not be accepted as a valid literal, so the login state still counts as lost.
+        const std::string broken3 =
+            std::string ("{\"cookie\":\"") + Text::ToUtf8 (cookieValue) +
+            "\"quality\":\"exhigh\", \"zoom\": 110}";
+        CfgTestWrite (cfgPath, broken3);
+        const Config stillBroken3 = Config::Load ();
+        TCheck (ok, L"cfg-corrupt3-flagged", stillBroken3.corrupt);
+        Config z3;
+        z3.zoom = 80;
+        std::wstring err3;
+        TCheck (ok, L"cfg-corrupt3-refuses-empty-login", ! z3.SaveFields (kCfgZoom, &err3) && ! err3.empty ());
+        TCheck (ok, L"cfg-corrupt3-file-preserved", CfgTestRead (cfgPath) == broken3);
     }
 
     // 4) ClearCache on a clean isolated dir: real counts, idempotent, failures reported (not 0).
@@ -992,6 +1033,7 @@ int CmdConfigTest ()
         CfgTestWrite (locked, "locked");
         HANDLE hold = CreateFileW (locked.c_str (), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+        TCheck (ok, L"cfg-cache-lock-hold", hold != INVALID_HANDLE_VALUE);
         const Runtime::CacheClearResult failed = Runtime::ClearCache ();
         if (hold != INVALID_HANDLE_VALUE)
             CloseHandle (hold);
@@ -1004,6 +1046,18 @@ int CmdConfigTest ()
         TCheck (ok, L"cfg-clear-cli-confirm-required", ! ClearCacheCliAllowed (false, false));
         TCheck (ok, L"cfg-clear-cli-yes-allowed", ClearCacheCliAllowed (false, true));
         TCheck (ok, L"cfg-clear-cli-isolated-allowed", ClearCacheCliAllowed (true, false));
+        // End-to-end CLI path in the isolated data dir: no --yes still clears (rc 0) and reports.
+        {
+            const Path cliCache = dir / L"cache";
+            std::filesystem::create_directories (cliCache, ec);
+            CfgTestWrite (cliCache / L"cli.txt", "cli");
+            wchar_t a0[] = L"nettest";
+            wchar_t a1[] = L"clear-cache";
+            wchar_t* av[2] = {a0, a1};
+            const int rc = CmdClearCache (2, av);
+            TCheck (ok, L"cfg-clear-cli-isolated-rc0", rc == 0);
+            TCheck (ok, L"cfg-clear-cli-isolated-removed", ! std::filesystem::exists (cliCache));
+        }
     }
 
     std::filesystem::remove_all (dir, ec);

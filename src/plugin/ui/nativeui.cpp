@@ -1369,6 +1369,8 @@ struct NativeUi::Impl
     std::wstring snapshotPath;
 
     Config config;
+    bool cookieEdited = false;           // user touched the Cookie edit box since it was last filled
+    bool cookieEditProgrammatic = false; // SetWindowTextW from code must not mark it dirty
     std::vector<std::wstring> fonts;
     std::vector<std::wstring> fontNames;  // display names, index 0 = "系统默认"
     std::vector<std::wstring> fontValues; // config values, index 0 = ""
@@ -2706,6 +2708,7 @@ struct NativeUi::Impl
     void ClearCacheAction ();
     void ApplyZoom (int deltaSteps, bool persist = true);
     void AdoptMergedConfig (const Config& merged);
+    void SetCookieEditText (const std::wstring& text);
 
     void StartDrag ();
     void CompleteDrag (HRESULT hr, DWORD effect);
@@ -3945,8 +3948,7 @@ void NativeUi::Impl::ApplyQrConfirmed (const std::wstring& rawCookie)
         return;
     }
     AdoptMergedConfig (merged);
-    if (editCookie)
-        SetWindowTextW (editCookie, config.cookie.c_str ());
+    SetCookieEditText (config.cookie);
     qrState = QrState::Confirmed;
     qrStatus = L"扫码登录成功";
     qrDetail = L"登录态已保存到本机 config.json，可直接解析无损 FLAC。";
@@ -4154,7 +4156,7 @@ void NativeUi::Impl::OpenSettings ()
     settingsOpen = true;
     pendingLinkFocus = false;
     if (editCookie)
-        SetWindowTextW (editCookie, config.cookie.c_str ());
+    SetCookieEditText (config.cookie);
     PopulateCombos ();
     saveStatus.clear ();
     saveStatusKind = 0;
@@ -4251,7 +4253,7 @@ void NativeUi::Impl::SaveSettingsAction ()
     // Cookie is only written when the user actually edited the box (the on-disk value may be a
     // newer login state written by another instance); saving never touches zoom.
     unsigned fields = kCfgQuality | kCfgFont;
-    if (cookieText != config.cookie)
+    if (cookieEdited)
     {
         next.cookie = cookieText;
         fields |= kCfgCookie;
@@ -4267,7 +4269,7 @@ void NativeUi::Impl::SaveSettingsAction ()
     }
     AdoptMergedConfig (merged);
     if (editCookie)
-        SetWindowTextW (editCookie, config.cookie.c_str ());
+    SetCookieEditText (config.cookie);
     ApplyFonts ();
     PopulateCombos ();
     saveStatus = L"已保存 · 音质 " + QualitySettingLabel (config.quality);
@@ -4318,10 +4320,13 @@ void NativeUi::Impl::AdoptMergedConfig (const Config& merged)
 {
     const int oldZoom = config.zoom;
     const std::wstring oldFont = config.font;
+    const std::wstring oldQuality = config.quality;
     config = merged;
     config.corrupt = false;
     config.loadNote.clear ();
     config.corruptBackup.clear ();
+    if (config.quality != oldQuality || config.font != oldFont)
+        PopulateCombos ();
     if (config.zoom != oldZoom)
     {
         SyncScale ();
@@ -4332,6 +4337,16 @@ void NativeUi::Impl::AdoptMergedConfig (const Config& merged)
     }
     if (config.font != oldFont)
         ApplyFonts ();
+}
+
+// Sets the Cookie edit box from code (never counts as a user edit) and clears the dirty flag.
+void NativeUi::Impl::SetCookieEditText (const std::wstring& text)
+{
+    cookieEditProgrammatic = true;
+    if (editCookie)
+        SetWindowTextW (editCookie, text.c_str ());
+    cookieEditProgrammatic = false;
+    cookieEdited = false;
 }
 void NativeUi::Impl::ApplyZoom (int deltaSteps, bool persist)
 {
@@ -4750,6 +4765,14 @@ void NativeUi::Impl::OnMouseWheel (int delta)
 void NativeUi::Impl::OnCommand (int id, int code, HWND ctl)
 {
     (void) ctl;
+    if (id == kIdCookie && code == EN_CHANGE)
+    {
+        if (! cookieEditProgrammatic)
+            cookieEdited = true;
+        if (hwnd)
+            InvalidateRect (hwnd, nullptr, FALSE);
+        return;
+    }
     if (id == kIdLink && code == EN_CHANGE)
     {
         if (editLink)

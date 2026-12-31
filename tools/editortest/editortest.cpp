@@ -2305,8 +2305,9 @@ int main ()
                            ReadFileBytes (sandbox.dataDir / std::filesystem::path (backupName)) == corrupt,
                        "T04 corrupt config backup holds the original bytes");
 
-                const int delta = initialZoom >= 150 ? -1 : 1;
-                const int expectedZoom = initialZoom + delta * 10;
+                // A corrupt config loads with defaults (zoom 100), not the user's initial zoom.
+                const int delta = 1;
+                const int expectedZoom = 100 + delta * 10;
                 SendMessageW (info.host, kMsgZoomPersist, delta, 0);
                 PumpFor (150);
                 const std::string zoomLine = LastLineFor (readLog ().substr (t04LogStart), "event=zoom value=");
