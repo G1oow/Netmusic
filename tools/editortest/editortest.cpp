@@ -24,6 +24,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <imm.h>
+#include <wincodec.h>
+#include <cstdint>
 
 #include <algorithm>
 #include <cmath>
@@ -69,6 +71,9 @@ constexpr UINT kMsgLayoutRects = WM_APP + 0x75;   // test hook: log layout recta
 constexpr UINT kMsgDropAnimStats = WM_APP + 0x76; // test hook: drop-stripe timer frame counter (T10)
 constexpr UINT kMsgLinkPlaceholderTest = WM_APP + 0x77; // test hook: link placeholder memory-DC render (T11)
 constexpr UINT kMsgHookKeyTest = WM_APP + 0x78;     // test hook: run thread WH_KEYBOARD decision (T11)
+constexpr UINT kMsgMainFrameTest = WM_APP + 0x79;     // test hook: main-window render-target frame (T12)
+constexpr UINT kMsgMainCoverSampleTest = WM_APP + 0x7A; // test hook: main-target cover pixel readback (T12)
+constexpr UINT kMsgRenderFailTest = WM_APP + 0x7B;     // test hook: EndDraw failure recovery path (T12)
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -126,6 +131,217 @@ bool WriteTextFile (const std::filesystem::path& path, const std::string& conten
         return false;
     out.write (content.data (), static_cast<std::streamsize> (content.size ()));
     return static_cast<bool> (out);
+}
+
+// Real native-child HWND pixel capture (distinct from offscreen D2D layer snapshots via kMsgSnapshot):
+// uses PrintWindow first, falling back to sending WM_PRINTCLIENT into the child's window DC when the
+// non-composited hidden test desktop has no DWM surface for PrintWindow. Untouched pixels keep the
+// magenta sentinel so partial draws never masquerade as background.
+struct NativeChildPixelCapture
+{
+    bool ok = false;
+    bool usedPrintWindow = false;
+    int w = 0, h = 0, bw = 0, bh = 0, painted = 0, nonBg = 0, bg = 0, bright = 0;
+    COLORREF modeColor = 0;
+};
+
+NativeChildPixelCapture CaptureNativeChildPixels (HWND child)
+{
+    NativeChildPixelCapture out;
+    if (! child || ! IsWindow (child))
+        return out;
+    RECT rc {};
+    GetClientRect (child, &rc);
+    const int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0)
+        return out;
+    HDC winDc = GetDC (child);
+    if (! winDc)
+        return out;
+    HDC mem = CreateCompatibleDC (winDc);
+    HBITMAP bmp = CreateCompatibleBitmap (winDc, w, h);
+    ReleaseDC (child, winDc);
+    if (! mem || ! bmp)
+    {
+        if (bmp)
+            DeleteObject (bmp);
+        if (mem)
+            DeleteDC (mem);
+        return out;
+    }
+    HGDIOBJ oldBmp = SelectObject (mem, bmp);
+    const COLORREF sentinel = RGB (255, 0, 255);
+    HBRUSH fill = CreateSolidBrush (sentinel);
+    RECT full {0, 0, w, h};
+    FillRect (mem, &full, fill);
+    if (PrintWindow (child, mem, PW_CLIENTONLY | PW_RENDERFULLCONTENT))
+        out.usedPrintWindow = true;
+    else
+    {
+        FillRect (mem, &full, fill);
+        SendMessageW (child, WM_PRINTCLIENT, reinterpret_cast<WPARAM> (mem),
+                      static_cast<LPARAM> (PRF_CLIENT | PRF_ERASEBKGND));
+    }
+    DeleteObject (fill);
+    out.w = w;
+    out.h = h;
+    // WM_PRINTCLIENT may draw at window-relative offsets inside the DC: measure the bounding box of
+    // non-sentinel pixels and use its mode colour as the painted control's background.
+    int minX = w, minY = h, maxX = -1, maxY = -1;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if (GetPixel (mem, x, y) != sentinel)
+            {
+                minX = std::min (minX, x);
+                minY = std::min (minY, y);
+                maxX = std::max (maxX, x);
+                maxY = std::max (maxY, y);
+            }
+    if (maxX >= minX && maxY >= minY)
+    {
+        out.bw = maxX - minX + 1;
+        out.bh = maxY - minY + 1;
+        std::vector<uint32_t> colors;
+        colors.reserve (static_cast<size_t> (out.bw) * out.bh);
+        for (int y = minY; y <= maxY; ++y)
+            for (int x = minX; x <= maxX; ++x)
+            {
+                const COLORREF c = GetPixel (mem, x, y);
+                if (c != sentinel)
+                    colors.push_back (static_cast<uint32_t> (c));
+            }
+        out.painted = static_cast<int> (colors.size ());
+        if (! colors.empty ())
+        {
+            std::sort (colors.begin (), colors.end ());
+            size_t bestStart = 0, bestLen = 1, curStart = 0;
+            for (size_t i = 1; i <= colors.size (); ++i)
+            {
+                if (i < colors.size () && colors[i] == colors[curStart])
+                    continue;
+                if (i - curStart > bestLen)
+                {
+                    bestStart = curStart;
+                    bestLen = i - curStart;
+                }
+                curStart = i;
+            }
+            out.modeColor = static_cast<COLORREF> (colors[bestStart]);
+            out.bg = static_cast<int> (bestLen);
+            for (size_t i = 0; i < colors.size (); ++i)
+            {
+                const COLORREF c = static_cast<COLORREF> (colors[i]);
+                if (c == out.modeColor)
+                    continue;
+                ++out.nonBg;
+                if (GetRValue (c) > 180 && GetGValue (c) > 180 && GetBValue (c) > 180)
+                    ++out.bright;
+            }
+        }
+    }
+    SelectObject (mem, oldBmp);
+    DeleteObject (bmp);
+    DeleteDC (mem);
+    out.ok = out.painted > 0;
+    return out;
+}
+
+// 200x100 (2:1 wide) 32bpp BMP with five vertical colour bands. Center square crop is x in [50, 150):
+// target u=0.04/0.12 -> Green (stretch would be Red), u=0.50 -> Yellow, u=0.88/0.96 -> Blue
+// (stretch would be Magenta). Columns are uniform vertically so vertical position does not matter.
+std::string MakeBandedWideBmp ()
+{
+    constexpr int W = 200, H = 100;
+    const uint32_t dataBytes = static_cast<uint32_t> (W * H * 4);
+    std::vector<unsigned char> b (54 + dataBytes, 0);
+    b[0] = 'B';
+    b[1] = 'M';
+    auto put32 = [&] (size_t off, uint32_t v) { std::memcpy (b.data () + off, &v, 4); };
+    auto put16 = [&] (size_t off, uint16_t v) { std::memcpy (b.data () + off, &v, 2); };
+    put32 (2, static_cast<uint32_t> (b.size ()));
+    put32 (10, 54);
+    put32 (14, 40);
+    put32 (18, static_cast<uint32_t> (W));
+    put32 (22, static_cast<uint32_t> (H));
+    put16 (26, 1);
+    put16 (28, 32);
+    put32 (34, dataBytes);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+        {
+            unsigned r = 255, g = 0, bl = 0;
+            if (x >= 30 && x < 80)
+            { r = 0; g = 220; bl = 0; }
+            else if (x >= 80 && x < 120)
+            { r = 240; g = 220; bl = 0; }
+            else if (x >= 120 && x < 170)
+            { r = 0; g = 120; bl = 255; }
+            else if (x >= 170)
+            { r = 255; g = 0; bl = 255; }
+            unsigned char* p = b.data () + 54 + (static_cast<size_t> (y) * W + x) * 4;
+            p[0] = static_cast<unsigned char> (bl);
+            p[1] = static_cast<unsigned char> (g);
+            p[2] = static_cast<unsigned char> (r);
+            p[3] = 255;
+        }
+    return std::string (reinterpret_cast<const char*> (b.data ()), b.size ());
+}
+
+bool DecodePngBgra (const std::filesystem::path& path, std::vector<uint32_t>& pixels, int& outW, int& outH)
+{
+    pixels.clear ();
+    outW = outH = 0;
+    const HRESULT coHr = CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED);
+    IWICImagingFactory* wic = nullptr;
+    IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    bool ok = false;
+    do
+    {
+        if (FAILED (CoCreateInstance (CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                      __uuidof (IWICImagingFactory), reinterpret_cast<void**> (&wic))) || ! wic)
+            break;
+        const std::wstring p = path.wstring ();
+        if (FAILED (wic->CreateDecoderFromFilename (p.c_str (), nullptr, GENERIC_READ,
+                                                    WICDecodeMetadataCacheOnLoad, &dec)) || ! dec)
+            break;
+        if (FAILED (dec->GetFrame (0, &frame)) || ! frame)
+            break;
+        if (FAILED (wic->CreateFormatConverter (&conv)) || ! conv)
+            break;
+        if (FAILED (conv->Initialize (frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+                                      nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+            break;
+        UINT w = 0, h = 0;
+        if (FAILED (conv->GetSize (&w, &h)) || w == 0 || h == 0)
+            break;
+        pixels.resize (static_cast<size_t> (w) * h);
+        if (FAILED (conv->CopyPixels (nullptr, w * 4, static_cast<UINT> (pixels.size () * 4),
+                                      reinterpret_cast<BYTE*> (pixels.data ()))))
+        {
+            pixels.clear ();
+            break;
+        }
+        outW = static_cast<int> (w);
+        outH = static_cast<int> (h);
+        ok = true;
+    } while (false);
+    if (conv) conv->Release ();
+    if (frame) frame->Release ();
+    if (dec) dec->Release ();
+    if (wic) wic->Release ();
+    if (coHr == S_OK)
+        CoUninitialize ();
+    return ok;
+}
+
+bool RgbNear (unsigned rgb, int r, int g, int b, int tol = 30)
+{
+    const int pr = static_cast<int> ((rgb >> 16) & 0xFF);
+    const int pg = static_cast<int> ((rgb >> 8) & 0xFF);
+    const int pb = static_cast<int> (rgb & 0xFF);
+    return std::abs (pr - r) <= tol && std::abs (pg - g) <= tol && std::abs (pb - b) <= tol;
 }
 
 bool PumpUntil (const std::function<bool ()>& done, int timeoutMs)
@@ -3008,6 +3224,217 @@ int main ()
         PumpFor (150);
     }
 
+    // ---- T12: cover resource-domain isolation, center-crop and native child real pixels ----
+    if (children.host)
+    {
+        auto nativeInkCheck = [&] (HWND ctl, const char* what)
+        {
+            const NativeChildPixelCapture cap = CaptureNativeChildPixels (ctl);
+            std::printf ("[editortest] native-child-pixels %s: source=%s shown=%d client=%dx%d painted=%d mode=%06lX bgPixels=%d nonBgInk=%d\n",
+                         what, cap.usedPrintWindow ? "PrintWindow" : "WM_PRINTCLIENT", OwnWindowShown (ctl) ? 1 : 0,
+                         cap.w, cap.h, cap.painted, static_cast<unsigned long> (cap.modeColor), cap.bg, cap.nonBg);
+            check (ctl && OwnWindowShown (ctl) && cap.ok && cap.bg >= 50 && cap.nonBg >= 20, what);
+        };
+        // Closed quality ComboBox is shown natively inside the open settings drawer.
+        SendMessageW (children.host, kMsgPage, 0, 0);
+        SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+        PumpFor (500);
+        children = CollectChildren (hwnd);
+        HWND qualityCombo = GetDlgItem (children.host, 102);
+        if (qualityCombo && SendMessageW (qualityCombo, CB_GETCURSEL, 0, 0) < 0)
+            SendMessageW (qualityCombo, CB_SETCURSEL, 1, 0);
+        PumpFor (40);
+        check (qualityCombo && OwnWindowShown (qualityCombo) &&
+                   SendMessageW (qualityCombo, CB_GETDROPPEDSTATE, 0, 0) == FALSE,
+               "T12: closed quality ComboBox is shown natively while drawer is open");
+        nativeInkCheck (qualityCombo,
+                        "T12: closed ComboBox native pixels contain non-background text/border ink");
+        // Share-link EDIT is shown natively when the drawer is closed on the parse page.
+        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+        PumpFor (500);
+        HWND linkCtl = GetDlgItem (children.host, 101);
+        check (qualityCombo && ! OwnWindowShown (qualityCombo) && linkCtl && OwnWindowShown (linkCtl),
+               "T12: drawer close hides native quality ComboBox and shows link EDIT (WS_VISIBLE)");
+        wchar_t savedLinkBuf[512] {};
+        if (linkCtl)
+            GetWindowTextW (linkCtl, savedLinkBuf, 512);
+        if (linkCtl)
+            SetWindowTextW (linkCtl, L"https://music.163.com/song?id=1333340512");
+        SetFocus (children.host);
+        PumpFor (60);
+        nativeInkCheck (linkCtl,
+                        "T12: shown share-link EDIT native pixels contain non-background text ink");
+        if (linkCtl)
+            SetWindowTextW (linkCtl, savedLinkBuf);
+
+        // Cover domain isolation and center-crop checks: real cover download+decode worker -> main target
+        // and offscreen PNG snapshot, comparing actual pixels in both outputs.
+        struct CoverPoint { float u, v; int r, g, b; };
+        const CoverPoint expectedPts[6] = {
+            {0.04f, 0.30f, 0, 220, 0}, {0.12f, 0.30f, 0, 220, 0}, {0.50f, 0.30f, 240, 220, 0},
+            {0.88f, 0.30f, 0, 120, 255}, {0.96f, 0.30f, 0, 120, 255}, {0.90f, 0.85f, 0, 120, 255}};
+        auto layoutCover = [&] (double& l, double& t, double& r, double& b, double& wDip, double& hDip)
+        {
+            const size_t p0 = readLog ().size ();
+            SendMessageW (children.host, kMsgLayoutRects, 0, 0);
+            const std::string all = readLog ();
+            const std::string sub = all.size () > p0 ? all.substr (p0) : std::string ();
+            const std::string line = LastLineFor (sub, "event=layout-rects");
+            const std::string cr = FieldOf (line, "cover=");
+            std::sscanf (cr.c_str (), "%lf,%lf,%lf,%lf", &l, &t, &r, &b);
+            wDip = std::strtod (FieldOf (line, "w=").c_str (), nullptr);
+            hDip = std::strtod (FieldOf (line, "h=").c_str (), nullptr);
+        };
+        auto mainCoverPixelsOk = [&] (const std::string& line, bool checkBg)
+        {
+            bool colorsOk = true;
+            for (int i = 0; i < 6; ++i)
+            {
+                const std::string key = "s" + std::to_string (i) + "=";
+                const unsigned rgb = static_cast<unsigned> (std::strtoul (FieldOf (line, key).c_str (), nullptr, 16));
+                if (! RgbNear (rgb, expectedPts[i].r, expectedPts[i].g, expectedPts[i].b))
+                    colorsOk = false;
+            }
+            const long long bgPix = NumberFieldOf (line, "bgPix=");
+            return FieldOf (line, "ok=") == "1" && colorsOk && (! checkBg || bgPix == 0);
+        };
+        auto snapshotCoverOk = [&] (bool& wroteOk, std::string& detail)
+        {
+            const size_t s0 = readLog ().size ();
+            SendMessageW (children.host, kMsgSnapshot, 0, 0);
+            const std::string all = readLog ();
+            const std::string sub = all.size () > s0 ? all.substr (s0) : std::string ();
+            wroteOk = FieldOf (LastLineFor (sub, "event=snapshot"), "ok=") == "1";
+            std::vector<uint32_t> px;
+            int pw = 0, ph = 0;
+            const bool decoded = DecodePngBgra (snapshotPath, px, pw, ph);
+            double l = 0, t = 0, r = 0, b = 0, wDip = 0, hDip = 0;
+            layoutCover (l, t, r, b, wDip, hDip);
+            bool match = decoded && wDip > 0.0 && hDip > 0.0 && r > l && b > t;
+            unsigned got[6] {};
+            if (match)
+            {
+                for (int i = 0; i < 6; ++i)
+                {
+                    const double dx = l + (r - l) * expectedPts[i].u;
+                    const double dy = t + (b - t) * expectedPts[i].v;
+                    const int x = static_cast<int> (std::lround (dx * pw / wDip));
+                    const int y = static_cast<int> (std::lround (dy * ph / hDip));
+                    if (x < 0 || y < 0 || x >= pw || y >= ph)
+                    { match = false; break; }
+                    const uint32_t c = px[static_cast<size_t> (y) * pw + x];
+                    const unsigned rgb = (((c >> 16) & 0xFF) << 16) | (((c >> 8) & 0xFF) << 8) | (c & 0xFF);
+                    got[i] = rgb;
+                    if (! RgbNear (rgb, expectedPts[i].r, expectedPts[i].g, expectedPts[i].b))
+                        match = false;
+                }
+            }
+            char buf[256];
+            std::snprintf (buf, sizeof (buf), "wrote=%d decoded=%d size=%dx%d samples=%06X,%06X,%06X,%06X,%06X,%06X",
+                           wroteOk ? 1 : 0, decoded ? 1 : 0, pw, ph, got[0], got[1], got[2], got[3], got[4], got[5]);
+            detail = buf;
+            return wroteOk && match;
+        };
+
+        TestHttp::Server coverSrv;
+        TestHttp::Response bmpResp;
+        bmpResp.status = 200;
+        bmpResp.contentType = "image/bmp";
+        bmpResp.body = MakeBandedWideBmp ();
+        coverSrv.Route ("/t12/cover-a.bmp", bmpResp);
+        coverSrv.Route ("/t12/cover-b.bmp", bmpResp);
+        const bool coverSrvOk = coverSrv.Start ();
+        check (coverSrvOk, "T12: local cover image HTTP server started");
+
+        SendMessageW (children.host, kMsgPage, 0, 0);
+        SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+        SendMessageW (children.host, kMsgPreviewTrack, 1, 0);
+        PumpFor (80);
+
+        // Sequence A: main window renders cover first, then offscreen snapshot must still write ok=1
+        // and contain center-cropped cover pixels (no cross-resource-domain failure).
+        size_t coverLogFrom = readLog ().size ();
+        const std::wstring urlA = coverSrv.BaseUrl () + L"/t12/cover-a.bmp";
+        SendMessageW (children.host, kMsgCoverTest, 0, reinterpret_cast<LPARAM> (urlA.c_str ()));
+        const bool loadedA = PumpUntil (
+            [&] () {
+                const std::string full = readLog ();
+                const std::string tail = full.size () > coverLogFrom ? full.substr (coverLogFrom) : std::string ();
+                const std::string l = LastLineFor (tail, "event=cover ok=1");
+                return FieldOf (l, "w=") == "200" && FieldOf (l, "h=") == "100";
+            }, 6000);
+        check (loadedA, "T12: wide 2:1 cover A decoded via cover worker");
+        const LRESULT mainFirst = SendMessageW (children.host, kMsgMainFrameTest, 0, 0);
+        check (mainFirst == 1, "T12: main window renders cover into main render target");
+        bool snapWroteA = false;
+        std::string snapDetailA;
+        const bool snapOkA = snapshotCoverOk (snapWroteA, snapDetailA);
+        std::printf ("[editortest] T12 snapshot-after-main: %s\n", snapDetailA.c_str ());
+        check (snapWroteA, "T12: snapshot after main-window cover load writes ok=1 (no cross-domain failure)");
+        check (snapOkA, "T12: offscreen snapshot renders center-cropped cover pixels");
+
+        // Sequence B: new cover generation (cache reset, new token) -> snapshot FIRST (cover data
+        // present), then main window displays cover; main target pixels must show cover, not empty box.
+        coverLogFrom = readLog ().size ();
+        const std::wstring urlB = coverSrv.BaseUrl () + L"/t12/cover-b.bmp";
+        SendMessageW (children.host, kMsgCoverTest, 0, reinterpret_cast<LPARAM> (urlB.c_str ()));
+        const bool loadedB = PumpUntil (
+            [&] () {
+                const std::string full = readLog ();
+                const std::string tail = full.size () > coverLogFrom ? full.substr (coverLogFrom) : std::string ();
+                const std::string l = LastLineFor (tail, "event=cover ok=1");
+                return FieldOf (l, "w=") == "200" && FieldOf (l, "h=") == "100";
+            }, 6000);
+        check (loadedB, "T12: wide 2:1 cover B decoded via cover worker");
+        bool snapWroteB = false;
+        std::string snapDetailB;
+        const bool snapOkB = snapshotCoverOk (snapWroteB, snapDetailB);
+        std::printf ("[editortest] T12 snapshot-before-main: %s\n", snapDetailB.c_str ());
+        check (snapWroteB && snapOkB, "T12: snapshot first with cover data renders cover and writes ok=1");
+
+        const size_t mainLogFrom = readLog ().size ();
+        const LRESULT sampleRet = SendMessageW (children.host, kMsgMainCoverSampleTest, 0, 0);
+        const std::string mainFull = readLog ();
+        const std::string mainTail = mainFull.size () > mainLogFrom ? mainFull.substr (mainLogFrom) : std::string ();
+        const std::string mpLine = LastLineFor (mainTail, "event=main-cover-pixels");
+        std::printf ("[editortest] T12 main-target pixels: %s\n", mpLine.c_str ());
+        check (sampleRet == 1 && mainCoverPixelsOk (mpLine, true),
+               "T12: main window cover pixels match center-cropped cover (not placeholder box or stretch)");
+        check (mainTail.find ("event=render-failed") == std::string::npos,
+               "T12: main window cover draw has no EndDraw failure");
+
+        // Non-recreate EndDraw failure must be logged and safely recover (release target + cover cache),
+        // and a subsequent main frame rebuilds both and still renders the cover.
+        const size_t failLogFrom = readLog ().size ();
+        const LRESULT failRec = SendMessageW (children.host, kMsgRenderFailTest, 2, 0);
+        const std::string failAll = readLog ();
+        const std::string failTail = failAll.size () > failLogFrom ? failAll.substr (failLogFrom) : std::string ();
+        check (failRec == 1 && failTail.find ("event=render-failed hr=0x80004005") != std::string::npos &&
+                   failTail.find ("event=render-fail-test kind=2 targetReleased=1 cacheReleased=1") != std::string::npos,
+               "T12: non-recreate EndDraw failure is logged and releases render target and cover cache");
+        check (SendMessageW (children.host, kMsgMainFrameTest, 0, 0) == 1,
+               "T12: main window render target rebuilds cleanly after non-recreate failure");
+        const size_t afterFailFrom = readLog ().size ();
+        SendMessageW (children.host, kMsgMainCoverSampleTest, 0, 0);
+        const std::string afAll = readLog ();
+        const std::string afLine = LastLineFor (afAll.size () > afterFailFrom ? afAll.substr (afterFailFrom) : std::string (),
+                                               "event=main-cover-pixels");
+        check (mainCoverPixelsOk (afLine, true),
+               "T12: cover displays normally on rebuilt target after non-recreate EndDraw failure");
+
+        const LRESULT failRecreate = SendMessageW (children.host, kMsgRenderFailTest, 1, 0);
+        check (failRecreate == 1 && SendMessageW (children.host, kMsgMainFrameTest, 0, 0) == 1,
+               "T12: D2DERR_RECREATE_TARGET recovery path also rebuilds and redraws");
+
+        // Join cover worker before stopping the local HTTP server; restore neutral parse-page state.
+        SendMessageW (children.host, kMsgCoverTest, 0, reinterpret_cast<LPARAM> (L""));
+        SendMessageW (children.host, kMsgPreviewTrack, 0, 0);
+        coverSrv.Stop ();
+        if (linkCtl)
+            SetWindowTextW (linkCtl, savedLinkBuf);
+        PumpFor (60);
+    }
+
     // OLE drag data object: CF_HDROP must expose the cached audio absolute path.
     const std::filesystem::path cacheRoot = sandbox.cacheDir;
     const std::filesystem::path dragDir = cacheRoot / L"_editortest";
@@ -4541,6 +4968,11 @@ int main ()
                 SendMessageW (prodChildren.host, kMsgLayoutRects, 0, 0);
                 SendMessageW (prodChildren.host, kMsgDropAnimStats, 0, 0);
                 SendMessageW (prodChildren.host, kMsgLinkPlaceholderTest, 0, 0);
+                const LRESULT prodT12a = SendMessageW (prodChildren.host, kMsgMainFrameTest, 0, 0);
+                const LRESULT prodT12b = SendMessageW (prodChildren.host, kMsgMainCoverSampleTest, 0, 0);
+                const LRESULT prodT12c = SendMessageW (prodChildren.host, kMsgRenderFailTest, 2, 0);
+                check (prodT12a == 0 && prodT12b == 0 && prodT12c == 0,
+                       "production-gate: T12 main-frame/pixel/fail hooks are ignored outside test mode");
                 {
                     HWND prodLink = GetDlgItem (prodChildren.host, 101);
                     if (prodLink)
@@ -4597,6 +5029,10 @@ int main ()
                        "production-gate: layout rectangles hook is ignored");
                 check (prodTail.find ("event=link-placeholder") == std::string::npos,
                        "production-gate: link placeholder hook is ignored");
+                check (prodTail.find ("event=main-cover-pixels") == std::string::npos &&
+                           prodTail.find ("event=render-fail-test") == std::string::npos &&
+                           prodTail.find ("event=main-frame") == std::string::npos,
+                       "production-gate: T12 hooks produce no side-effect logs outside test mode");
                 check (prodTail.find ("event=font-test") == std::string::npos,
                        "production-gate: font test hook is ignored");
                 check (SendMessageW (prodChildren.host, kMsgMsgStats, 0, 0) == 0,

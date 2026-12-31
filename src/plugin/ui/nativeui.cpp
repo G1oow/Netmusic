@@ -71,6 +71,9 @@ constexpr UINT kMsgLayoutRects = WM_APP + 0x75;    // test hook: log layout rect
 constexpr UINT kMsgDropAnimStats = WM_APP + 0x76;  // test hook: drop-stripe timer tick counter (T10)
 constexpr UINT kMsgLinkPlaceholderTest = WM_APP + 0x77; // test hook: render link placeholder to memory DC (T11)
 constexpr UINT kMsgHookKeyTest = WM_APP + 0x78;     // test hook: invoke thread WH_KEYBOARD decision (T11)
+constexpr UINT kMsgMainFrameTest = WM_APP + 0x79;     // test hook: render one main-window target frame (T12)
+constexpr UINT kMsgMainCoverSampleTest = WM_APP + 0x7A; // test hook: main-target cover pixel readback (T12)
+constexpr UINT kMsgRenderFailTest = WM_APP + 0x7B;     // test hook: simulate non-recreate/recreate EndDraw failure (T12)
 constexpr float kComboClosedHeightDip = 34.f;
 constexpr float kComboItemHeightDip = 26.f;
 constexpr float kComboDropExtraHeightDip = 280.f;
@@ -1005,7 +1008,7 @@ public:
             props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
             props.dpiX = dpi;
             props.dpiY = dpi;
-            props.usage = D2D1_RENDER_TARGET_USAGE_NONE;
+            props.usage = D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE; // enables GDI interop pixel readback on main target
             props.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
             D2D1_HWND_RENDER_TARGET_PROPERTIES hp {};
             hp.hwnd = hwnd;
@@ -1560,6 +1563,7 @@ struct NativeUi::Impl
     bool coverFailed = false;
     Com<ID2D1Bitmap> coverBitmap;
     uint64_t bitmapToken = 0;
+    int drawFailStreak = 0; // consecutive non-recreate EndDraw failures (bounds auto-retry invalidations)
 
     int hover = WNone;
     int active = WNone;
@@ -3363,6 +3367,10 @@ struct NativeUi::Impl
     bool OnMeasureItem (MEASUREITEMSTRUCT* mis);
     void OnTimer (UINT_PTR id);
     void OnPaint ();
+    HRESULT RenderMainFrame ();
+    bool FinishMainDraw (HRESULT hr);
+    void ReleaseMainRenderResources ();
+    LRESULT SampleMainCoverPixelsForTest ();
     void OnSize (int w, int h);
     void OnDpiChanged (UINT newDpi);
 
@@ -4130,6 +4138,10 @@ void NativeUi::Impl::OnWorker (WorkerMsg* msg)
                 coverW = msg->coverW;
                 coverH = msg->coverH;
                 coverFailed = false;
+                coverBitmap.Reset ();
+                bitmapToken = 0;
+                Log (L"event=cover ok=1 w=" + std::to_wstring (coverW) + L" h=" + std::to_wstring (coverH) +
+                     L" token=" + std::to_wstring (static_cast<unsigned long long> (msg->token)));
             }
             else
             {
@@ -5101,6 +5113,8 @@ void NativeUi::Impl::LogLayoutRects ()
     add (L"cookieEdit=", rCookieEdit);
     add (L"qualityCombo=", rQualityCombo);
     add (L"fontCombo=", rFontCombo);
+    add (L"linkEdit=", rLinkEdit);
+    add (L"cover=", rCover);
     line += L" drawerAnim=" + std::to_wstring (drawerAnim);
     line += L" drawerScroll=" + std::to_wstring (drawerScroll);
     line += L" drawerScrollMax=" + std::to_wstring (drawerScrollMax);
@@ -5733,43 +5747,159 @@ void NativeUi::Impl::OnPaint ()
 {
     PAINTSTRUCT ps {};
     HDC hdc = BeginPaint (hwnd, &ps);
-    if (initialized && gfx.EnsureHwndTarget (hwnd, static_cast<UINT> (pxW), static_cast<UINT> (pxH), EffDpi ()))
+    if (hdc)
     {
-        ID2D1RenderTarget* rt = gfx.Target ();
-        if (rt)
+        const HRESULT hr = RenderMainFrame ();
+        if (FinishMainDraw (hr))
         {
-            EnsureLayout ();
-            rt->BeginDraw ();
+            if (! ready)
+                ready = true;
+            if (! readyLogged)
             {
-                ScopedSolidBrush brushScope (rt, gfx.SolidBrush ());
-                Render (rt);
+                readyLogged = true;
+                Log (L"event=native-ready");
             }
-            const HRESULT hr = rt->EndDraw ();
-            if (hr == D2DERR_RECREATE_TARGET)
+            if (! snapshotDone && ! snapshotPath.empty ())
             {
-                gfx.ReleaseTarget ();
-                coverBitmap.Reset ();
-                bitmapToken = 0;
-                InvalidateRect (hwnd, nullptr, FALSE);
-            }
-            else if (SUCCEEDED (hr))
-            {
-                if (! ready)
-                    ready = true;
-                if (! readyLogged)
-                {
-                    readyLogged = true;
-                    Log (L"event=native-ready");
-                }
-                if (! snapshotDone && ! snapshotPath.empty ())
-                {
-                    snapshotDone = true;
-                    WriteSnapshot ();
-                }
+                snapshotDone = true;
+                WriteSnapshot ();
             }
         }
     }
     EndPaint (hwnd, &ps);
+}
+
+void NativeUi::Impl::ReleaseMainRenderResources ()
+{
+    // Cover bitmaps cached for the main target belong to that target's resource domain: always
+    // release them together with the target so a rebuilt target never reuses stale resources.
+    coverBitmap.Reset ();
+    bitmapToken = 0;
+    gfx.ReleaseTarget ();
+}
+
+HRESULT NativeUi::Impl::RenderMainFrame ()
+{
+    if (! initialized || ! hwnd)
+        return E_NOTIMPL;
+    if (! gfx.EnsureHwndTarget (hwnd, static_cast<UINT> (pxW), static_cast<UINT> (pxH), EffDpi ()))
+        return E_FAIL;
+    ID2D1RenderTarget* rt = gfx.Target ();
+    if (! rt)
+        return E_POINTER;
+    EnsureLayout ();
+    rt->BeginDraw ();
+    {
+        ScopedSolidBrush brushScope (rt, gfx.SolidBrush ());
+        Render (rt);
+    }
+    return rt->EndDraw ();
+}
+
+bool NativeUi::Impl::FinishMainDraw (HRESULT hr)
+{
+    if (hr == D2DERR_RECREATE_TARGET)
+    {
+        Log (L"event=render-recover kind=recreate-target");
+        ReleaseMainRenderResources ();
+        if (hwnd)
+            InvalidateRect (hwnd, nullptr, FALSE);
+        return false;
+    }
+    if (FAILED (hr))
+    {
+        wchar_t msg[128] {};
+        std::swprintf (msg, 128, L"event=render-failed hr=0x%08X action=release-target",
+                       static_cast<unsigned> (hr));
+        Log (msg);
+        ReleaseMainRenderResources ();
+        ++drawFailStreak;
+        // Retry a few times immediately, then wait for normal user/state invalidation instead of
+        // spinning a tight WM_PAINT loop if the failure persists.
+        if (hwnd && drawFailStreak <= 3)
+            InvalidateRect (hwnd, nullptr, FALSE);
+        return false;
+    }
+    drawFailStreak = 0;
+    return true;
+}
+
+LRESULT NativeUi::Impl::SampleMainCoverPixelsForTest ()
+{
+    if (! Runtime::TestMode () || ! initialized || ! hwnd)
+        return 0;
+    if (! gfx.EnsureHwndTarget (hwnd, static_cast<UINT> (pxW), static_cast<UINT> (pxH), EffDpi ()))
+        return 0;
+    ID2D1RenderTarget* rt = gfx.Target ();
+    if (! rt)
+        return 0;
+    EnsureLayout ();
+    if (rCover.right - rCover.left < 8.f || rCover.bottom - rCover.top < 8.f)
+    {
+        Log (L"event=main-cover-pixels ok=0 reason=layout");
+        return 0;
+    }
+    rt->BeginDraw ();
+    {
+        ScopedSolidBrush brushScope (rt, gfx.SolidBrush ());
+        Render (rt); // renders on the main window render target (rt == gfx.Target())
+    }
+    // GDI interop GetDC is valid inside BeginDraw/EndDraw and copies current target pixels.
+    Com<ID2D1GdiInteropRenderTarget> gi;
+    const HRESULT qiHr = rt->QueryInterface (__uuidof (ID2D1GdiInteropRenderTarget), reinterpret_cast<void**> (gi.Put ()));
+    HRESULT giHr = E_FAIL;
+    HDC dc = nullptr;
+    COLORREF samples[6] {};
+    int bgPix = 0;
+    int scanCount = 0;
+    const D2D1_SIZE_U pxSize = rt->GetPixelSize ();
+    const float pxPerDipX = (W > 0.f) ? static_cast<float> (pxSize.width) / W : 1.f;
+    const float pxPerDipY = (H > 0.f) ? static_cast<float> (pxSize.height) / H : pxPerDipX;
+    if (SUCCEEDED (qiHr) && gi && SUCCEEDED (gi->GetDC (D2D1_DC_INITIALIZE_MODE_COPY, &dc)) && dc)
+    {
+        giHr = S_OK;
+        const float us[6] = {0.04f, 0.12f, 0.50f, 0.88f, 0.96f, 0.90f};
+        const float vs[6] = {0.30f, 0.30f, 0.30f, 0.30f, 0.30f, 0.85f};
+        for (int i = 0; i < 6; ++i)
+        {
+            const float dipX = rCover.left + (rCover.right - rCover.left) * us[i];
+            const float dipY = rCover.top + (rCover.bottom - rCover.top) * vs[i];
+            samples[i] = GetPixel (dc, static_cast<int> (std::lround (dipX * pxPerDipX)),
+                                   static_cast<int> (std::lround (dipY * pxPerDipY)));
+        }
+        for (int row = 0; row < 5; ++row)
+        {
+            const float v = 0.08f + row * 0.10f;
+            for (int col = 0; col < 12; ++col)
+            {
+                const float u = 0.06f + col * 0.08f;
+                const float dipX = rCover.left + (rCover.right - rCover.left) * u;
+                const float dipY = rCover.top + (rCover.bottom - rCover.top) * v;
+                const COLORREF c = GetPixel (dc, static_cast<int> (std::lround (dipX * pxPerDipX)),
+                                             static_cast<int> (std::lround (dipY * pxPerDipY)));
+                ++scanCount;
+                if (c == RGB (0x09, 0x09, 0x0A))
+                    ++bgPix;
+            }
+        }
+        gi->ReleaseDC (nullptr);
+    }
+    const HRESULT endHr = rt->EndDraw ();
+    const bool drawOk = FinishMainDraw (endHr);
+    const bool ok = giHr == S_OK && drawOk;
+    auto hexStr = [] (unsigned v, int digits) {
+        wchar_t b[16];
+        std::swprintf (b, 16, digits == 6 ? L"%06X" : L"%08X", v);
+        return std::wstring (b);
+    };
+    std::wstring line = std::wstring (L"event=main-cover-pixels ok=") + (ok ? L"1" : L"0") +
+                        L" giHr=0x" + hexStr (static_cast<unsigned> (giHr), 8) +
+                        L" bgPix=" + std::to_wstring (bgPix) + L" scan=" + std::to_wstring (scanCount);
+    for (int i = 0; i < 6; ++i)
+        line += L" s" + std::to_wstring (i) + L"=" + hexStr (static_cast<unsigned> (
+            (GetRValue (samples[i]) << 16) | (GetGValue (samples[i]) << 8) | GetBValue (samples[i])), 6);
+    Log (line);
+    return ok ? 1 : 0;
 }
 
 void NativeUi::Impl::OnSize (int w, int h)
@@ -6335,6 +6465,32 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
                    std::to_wstring (ToColorRef (Pal::TextTertiary)));
         return static_cast<LRESULT> (pixels);
     }
+    case kMsgMainFrameTest: // test hook: render one main-window render-target frame (T12)
+    {
+        if (! Runtime::TestMode ())
+            return 0;
+        const HRESULT hr = self->RenderMainFrame ();
+        const bool ok = self->FinishMainDraw (hr);
+        self->Log (std::wstring (L"event=main-frame ok=") + (ok ? L"1" : L"0"));
+        return ok ? 1 : 0;
+    }
+    case kMsgMainCoverSampleTest: // test hook: main-target cover pixels (distinct from offscreen PNG snapshot, T12)
+        if (! Runtime::TestMode ())
+            return 0;
+        return self->SampleMainCoverPixelsForTest ();
+    case kMsgRenderFailTest: // test hook: run EndDraw failure recovery path (wp=1 recreate, other non-recreate, T12)
+    {
+        if (! Runtime::TestMode ())
+            return 0;
+        const HRESULT hr = (wp == 1) ? static_cast<HRESULT> (D2DERR_RECREATE_TARGET) : static_cast<HRESULT> (E_FAIL);
+        self->FinishMainDraw (hr);
+        const bool targetReleased = self->gfx.Target () == nullptr;
+        const bool cacheReleased = ! self->coverBitmap;
+        self->Log (std::wstring (L"event=render-fail-test kind=") + std::to_wstring (wp) +
+                   L" targetReleased=" + (targetReleased ? L"1" : L"0") +
+                   L" cacheReleased=" + (cacheReleased ? L"1" : L"0"));
+        return (targetReleased && cacheReleased) ? 1 : 0;
+    }
     default:
         break;
     }
@@ -6668,31 +6824,49 @@ void NativeUi::Impl::RenderCard (ID2D1RenderTarget* rt)
 
     FillRect (rt, rCover, Pal::InputWell);
     ID2D1Bitmap* bmp = nullptr;
+    Com<ID2D1Bitmap> frameCover; // frame-local bitmap for non-main targets (never stored in coverBitmap)
     if (! coverPixels.empty () && coverW > 0 && coverH > 0)
     {
-        if (! coverBitmap || bitmapToken != coverToken)
+        if (rt == gfx.Target ()) // main window render target: only domain allowed to touch member cache
         {
-            coverBitmap.Reset ();
-            coverBitmap.Reset (CreateBitmapFromPixels (rt, coverPixels, coverW, coverH));
-            bitmapToken = coverToken;
+            if (! coverBitmap || bitmapToken != coverToken)
+            {
+                coverBitmap.Reset ();
+                coverBitmap.Reset (CreateBitmapFromPixels (rt, coverPixels, coverW, coverH));
+                bitmapToken = coverBitmap ? coverToken : 0;
+            }
+            bmp = coverBitmap.Get ();
         }
-        bmp = coverBitmap.Get ();
+        else
+        {
+            frameCover.Reset (CreateBitmapFromPixels (rt, coverPixels, coverW, coverH));
+            bmp = frameCover.Get ();
+        }
     }
     rt->PushAxisAlignedClip (&rCover, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     if (bmp)
     {
         const D2D1_RECT_F dst = rCover;
-        rt->DrawBitmap (bmp, &dst, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+        const D2D1_SIZE_F sz = bmp->GetSize ();
+        D2D1_RECT_F src {0.f, 0.f, sz.width, sz.height};
+        const float side = std::min (sz.width, sz.height);
+        if (side > 0.f)
+        {
+            const float x0 = (sz.width - side) * 0.5f;
+            const float y0 = (sz.height - side) * 0.5f;
+            src = {x0, y0, x0 + side, y0 + side};
+        }
+        rt->DrawBitmap (bmp, &dst, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
     }
     else
     {
-        Com<ID2D1SolidColorBrush> crossBrush;
-        if (SUCCEEDED (rt->CreateSolidColorBrush (Hex (0x202024), crossBrush.Put ())) && crossBrush)
+        Com<ID2D1SolidColorBrush> crossFallback;
+        if (ID2D1SolidColorBrush* cross = AcquireBrush (rt, Hex (0x202024), crossFallback))
         {
             rt->DrawLine (D2D1_POINT_2F {rCover.left, rCover.top}, D2D1_POINT_2F {rCover.right, rCover.bottom},
-                          crossBrush.Get (), 1.f);
+                          cross, 1.f);
             rt->DrawLine (D2D1_POINT_2F {rCover.right, rCover.top}, D2D1_POINT_2F {rCover.left, rCover.bottom},
-                          crossBrush.Get (), 1.f);
+                          cross, 1.f);
         }
         DrawUiText (gfx, rt, L"COVER", rCover, gfx.Format (10.f, 700, 4 | 8 | 32), Pal::TextTertiary);
     }
