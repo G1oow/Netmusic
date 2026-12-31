@@ -167,10 +167,19 @@ SongIdLookup ExtractSongId (const Http::UrlParts& url, int64_t& out)
         fragmentQuery = fragmentPath.substr (fq + 1);
         fragmentPath.resize (fq);
     }
-    if (! ContainsSongSegment (url.path) && ! ContainsSongSegment (fragmentPath))
+    const bool songInPath = ContainsSongSegment (url.path);
+    const bool songInFragment = ContainsSongSegment (fragmentPath);
+    if (! songInPath && ! songInFragment)
         return SongIdLookup::NotFound;
+    // Take the id from the query part that belongs to the song route side (never mix the
+    // plain query of one route with the hash route of another).
     std::wstring value;
-    if (! FindIdParam (url.query, value) && ! FindIdParam (fragmentQuery, value))
+    bool found = false;
+    if (songInPath)
+        found = FindIdParam (url.query, value);
+    if (! found && songInFragment)
+        found = FindIdParam (fragmentQuery, value);
+    if (! found)
         return SongIdLookup::NotFound;
     if (! ParsePositiveId (value, out))
         return SongIdLookup::InvalidId;
@@ -216,6 +225,7 @@ bool IsTokenBoundary (const std::wstring& text, size_t pos)
     case L'\'':
     case L',':
     case L';':
+    case L':':
         return true;
     default:
         return false;
@@ -398,6 +408,29 @@ std::wstring RiskControlText (int code, const std::wstring& serverMessage)
 
 } // namespace
 
+bool ParseSongUrl (const std::wstring& url, int64_t& songId)
+{
+    Http::UrlParts parsed;
+    if (! Http::ParseUrl (url, parsed) || ! IsSongHost (parsed.host))
+        return false;
+    int64_t id = 0;
+    if (ExtractSongId (parsed, id) != SongIdLookup::Ok)
+        return false;
+    songId = id;
+    return true;
+}
+
+std::wstring ShortLinkRequestUrl (const std::wstring& url)
+{
+    const std::wstring trimmed = Text::Trim (url);
+    Http::UrlParts parsed;
+    if (! Http::ParseUrl (trimmed, parsed) || ! IsShortLinkHost (parsed.host))
+        return {};
+    const size_t schemeEnd = trimmed.find (L"://");
+    if (schemeEnd == std::wstring::npos)
+        return {};
+    return L"https://" + trimmed.substr (schemeEnd + 3);
+}
 std::wstring Track::ArtistsText () const
 {
     std::wstring s;
@@ -444,11 +477,12 @@ ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* c
         }
         if (IsShortLinkHost (parsed.host))
         {
-            if (parsed.scheme != L"https")
-            {
-                res.error = L"短链必须使用 HTTPS：" + url;
-                return res;
-            }
+            // Short links are always fetched over https: an http:// input for a whitelisted
+            // short-link host is upgraded (never send plaintext), and every redirect hop must
+            // stay on https (ResolveFinalUrl uses HttpsOnlyRedirectPolicy).
+            const std::wstring shortUrl = ShortLinkRequestUrl (url);
+            if (shortUrl.empty ())
+                continue;
             if (cancel && cancel->Cancelled ())
             {
                 res.error = L"已取消";
@@ -456,16 +490,14 @@ ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* c
             }
             const std::wstring headers = L"User-Agent: " + Http::UserAgent () + L"\r\nAccept: */*\r\n";
             std::wstring err;
-            const std::wstring finalUrl = Http::ResolveFinalUrl (url, headers, &err, cancel);
+            const std::wstring finalUrl = Http::ResolveFinalUrl (shortUrl, headers, &err, cancel);
             if (finalUrl.empty ())
             {
-                res.error = L"短链解析失败：" + (err.empty () ? url : err);
+                res.error = L"短链解析失败：" + (err.empty () ? shortUrl : err);
                 return res;
             }
-            Http::UrlParts target;
             int64_t id2 = 0;
-            if (Http::ParseUrl (finalUrl, target) && IsSongHost (target.host) &&
-                ExtractSongId (target, id2) == SongIdLookup::Ok)
+            if (ParseSongUrl (finalUrl, id2))
             {
                 res.ok = true;
                 res.songId = id2;

@@ -339,6 +339,44 @@ std::wstring StripSensitiveHeaders (const std::wstring& headers)
     return out;
 }
 
+// RFC 3986 dot-segment removal for an absolute path (never escapes above the root).
+std::wstring RemoveDotSegments (const std::wstring& path)
+{
+    const bool leadingSlash = ! path.empty () && path[0] == L'/';
+    std::vector<std::wstring> segments;
+    bool trailingSlash = false;
+    size_t i = 0;
+    while (i < path.size ())
+    {
+        const size_t slash = path.find (L'/', i);
+        const size_t end = slash == std::wstring::npos ? path.size () : slash;
+        const std::wstring seg = path.substr (i, end - i);
+        trailingSlash = slash != std::wstring::npos;
+        if (seg == L"..")
+        {
+            if (! segments.empty ())
+                segments.pop_back ();
+        }
+        else if (! seg.empty () && seg != L".")
+        {
+            segments.push_back (seg);
+        }
+        if (slash == std::wstring::npos)
+            break;
+        i = slash + 1;
+    }
+    std::wstring out = leadingSlash ? std::wstring (L"/") : std::wstring ();
+    for (size_t k = 0; k < segments.size (); ++k)
+    {
+        if (k > 0)
+            out += L'/';
+        out += segments[k];
+    }
+    if (trailingSlash && ! segments.empty ())
+        out += L'/';
+    return out;
+}
+
 // Resolves a Location header value (absolute, scheme-relative, absolute-path or relative)
 // against the current URL. Returns an empty string when the value cannot be resolved.
 std::wstring ResolveLocation (const std::wstring& baseUrl, const std::wstring& location)
@@ -374,19 +412,29 @@ std::wstring ResolveLocation (const std::wstring& baseUrl, const std::wstring& l
                 return loc; // explicit scheme: ParseUrl decides whether it is acceptable
         }
     }
+    const size_t q = loc.find_first_of (L"?#");
+    const std::wstring locPath = loc.substr (0, q);
+    const std::wstring locSuffix = q == std::wstring::npos ? std::wstring () : loc.substr (q);
     if (loc[0] == L'/')
-        return scheme + L"://" + authority + loc;
+        return scheme + L"://" + authority + RemoveDotSegments (locPath) + locSuffix;
+    if (loc[0] == L'#')
+    {
+        // Fragment-only Location: the same document, requested again without the fragment.
+        std::wstring same = baseUrl;
+        const size_t hash = same.find (L'#');
+        if (hash != std::wstring::npos)
+            same.resize (hash);
+        return same;
+    }
     size_t pathEnd = baseUrl.find_first_of (L"?#", authEnd);
     if (pathEnd == std::wstring::npos)
         pathEnd = baseUrl.size ();
     const std::wstring basePath = baseUrl.substr (authEnd, pathEnd - authEnd);
     if (loc[0] == L'?')
         return scheme + L"://" + authority + basePath + loc;
-    if (loc[0] == L'#')
-        return {};
     const size_t slash = basePath.rfind (L'/');
     const std::wstring dir = slash == std::wstring::npos ? std::wstring (L"/") : basePath.substr (0, slash + 1);
-    return scheme + L"://" + authority + dir + loc;
+    return scheme + L"://" + authority + RemoveDotSegments (dir + locPath) + locSuffix;
 }
 
 // Opens session/connection/request, sends the request and waits for the response headers.
@@ -428,7 +476,7 @@ bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::
     const int recvMs = receiveTimeoutMs > 0 ? receiveTimeoutMs : kReceiveTimeoutMs;
     WinHttpSetTimeouts (r.session.h, kResolveTimeoutMs, kConnectTimeoutMs, kSendTimeoutMs, recvMs);
 
-    std::wstring currentUrl = url;
+    std::wstring currentUrl = Text::Trim (url);
     std::wstring currentHeaders = headers;
     const wchar_t* currentVerb = verb;
     const void* currentBody = body;

@@ -528,6 +528,7 @@ int CmdParseTest ()
         {L"http://music.163.com/song?id=42", 42},
         {L"https://music.163.com:443/song?userid=1&id=77", 77},
         {L"https://music.163.com/song?id=9223372036854775807", 9223372036854775807ll},
+        {L"HTTPS://MUSIC.163.COM/song?id=5", 5},
     };
     size_t idx = 0;
     for (const auto& c : valid)
@@ -559,7 +560,6 @@ int CmdParseTest ()
         L"https://163cn.tv.evil.com/abc",
         L"https://evil.com/?u=163cn.tv/abc",
         L"https://evil.com/url.163.com/abc",
-        L"http://163cn.tv/abc",
         L"example.com/163cn.tv/abc",
         L"example.com/?u=https://163cn.tv/abc",
     };
@@ -748,6 +748,46 @@ int CmdRedirectTest ()
             chk.action == Http::RedirectAction::Follow && chk.target == L"https://music.163.com/song?id=1");
     chk = Http::CheckRedirect (L"https://163cn.tv/abc", L"javascript:alert(1)", httpsPolicy);
     TCheck (ok, L"t06-redirect-bad-scheme-refused", chk.action == Http::RedirectAction::Refuse);
+    chk = Http::CheckRedirect (L"https://music.163.com/a/b/start", L"../c", apiPolicy);
+    TCheck (ok, L"t06-redirect-relative-dot-segments",
+            chk.action == Http::RedirectAction::Follow && ! chk.crossOrigin &&
+                chk.target == L"https://music.163.com/a/c");
+    chk = Http::CheckRedirect (L"https://music.163.com/a?x=1#frag", L"#section", apiPolicy);
+    TCheck (ok, L"t06-redirect-fragment-only",
+            chk.action == Http::RedirectAction::Follow && ! chk.crossOrigin &&
+                chk.target == L"https://music.163.com/a?x=1");
+    chk = Http::CheckRedirect (L"https://music.163.com/a", L"/\\evil.com/x", apiPolicy);
+    TCheck (ok, L"t06-redirect-backslash-location-stays-same-origin",
+            chk.action == Http::RedirectAction::Follow && ! chk.crossOrigin &&
+                chk.target == L"https://music.163.com/\\evil.com/x");
+    chk = Http::CheckRedirect (L"http://music.163.com/a", L"https://music.163.com/a", apiPolicy);
+    TCheck (ok, L"t06-redirect-scheme-change-is-cross-origin",
+            chk.action == Http::RedirectAction::Follow && chk.crossOrigin);
+    chk = Http::CheckRedirect (L"https://MUSIC.163.COM/a", L"/b", apiPolicy);
+    TCheck (ok, L"t06-redirect-uppercase-host-same-origin",
+            chk.action == Http::RedirectAction::Follow && ! chk.crossOrigin &&
+                chk.target == L"https://MUSIC.163.COM/b");
+    TCheck (ok, L"t06-url-reject-trailing-dot", ! Http::ParseUrl (L"https://music.163.com./song?id=1", u));
+    TCheck (ok, L"t06-url-reject-bad-port",
+            ! Http::ParseUrl (L"http://127.0.0.1:0/x", u) && ! Http::ParseUrl (L"http://127.0.0.1:65536/x", u));
+
+    // T06: short-link URL normalisation and final song-URL validation (pure helpers).
+    TCheck (ok, L"t06-shortlink-upgrade-http",
+            Netease::ShortLinkRequestUrl (L"http://163cn.tv/abc") == L"https://163cn.tv/abc");
+    TCheck (ok, L"t06-shortlink-https-subdomain",
+            Netease::ShortLinkRequestUrl (L"https://sub.url.163.com/x?y=1") == L"https://sub.url.163.com/x?y=1");
+    TCheck (ok, L"t06-shortlink-reject-lookalike",
+            Netease::ShortLinkRequestUrl (L"http://163cn.tv.evil.com/abc").empty () &&
+                Netease::ShortLinkRequestUrl (L"http://example.com/163cn.tv/abc").empty () &&
+                Netease::ShortLinkRequestUrl (L"https://music.163.com/song?id=1").empty ());
+    int64_t helperId = 0;
+    TCheck (ok, L"t06-song-url-valid",
+            Netease::ParseSongUrl (L"https://music.163.com/song?id=9", helperId) && helperId == 9);
+    TCheck (ok, L"t06-song-url-reject-targets",
+            ! Netease::ParseSongUrl (L"https://music.163.com/#/playlist?id=9", helperId) &&
+                ! Netease::ParseSongUrl (L"https://example.com/song?id=9", helperId) &&
+                ! Netease::ParseSongUrl (L"https://music.163.com/song?id=12abc", helperId) &&
+                ! Netease::ParseSongUrl (L"https://music.163.com/song#/playlist?id=123", helperId));
 
     // --- T06: manual redirects over two loopback origins --------------------------
     TestHttp::Server a;
@@ -846,7 +886,78 @@ int CmdRedirectTest ()
                     apiReqA[0].Header ("cookie").find ("t06-api-secret") != std::string::npos);
         TCheck (ok, L"t06-api-redirect-target-reached", apiReqB.size () == 1);
         TCheck (ok, L"t06-api-redirect-no-music-u", ! apiReqB.empty () && apiReqB[0].Header ("cookie").empty ());
+        TCheck (ok, L"t06-api-redirect-post-becomes-get",
+                ! apiReqB.empty () && apiReqB[0].method == "GET" && apiReqB[0].body.empty ());
     }
+
+    // --- T06: A -> B -> A must not restore the stripped Cookie --------------------
+    TestHttp::Response back1;
+    back1.status = 302;
+    back1.location = Text::ToUtf8 (b.BaseUrl ()) + "/back2";
+    a.Route ("/back1", back1);
+    TestHttp::Response back2;
+    back2.status = 302;
+    back2.location = Text::ToUtf8 (a.BaseUrl ()) + "/back3";
+    b.Route ("/back2", back2);
+    TestHttp::Response back3;
+    back3.body = "back-ok";
+    a.Route ("/back3", back3);
+    a.ClearRequests ();
+    b.ClearRequests ();
+    const Http::Result backRes = Http::Get (a.BaseUrl () + L"/back1", probeHeaders, 4096, true);
+    bool back3HasCookie = false;
+    for (const auto& rq : a.Requests ())
+        if (rq.target == "/back3")
+            back3HasCookie = ! rq.Header ("cookie").empty ();
+    TCheck (ok, L"t06-redirect-back-to-origin-ok", backRes.ok && backRes.body == "back-ok");
+    TCheck (ok, L"t06-redirect-back-to-origin-no-cookie", ! back3HasCookie);
+
+    // --- T06: 307 keeps the POST method and body, still strips Cookie cross-origin -
+    TestHttp::Response keepMethod;
+    keepMethod.status = 307;
+    keepMethod.location = Text::ToUtf8 (b.BaseUrl ()) + "/echo307";
+    a.Route ("/post307", keepMethod);
+    TestHttp::Response echo;
+    echo.body = "echo-ok";
+    b.Route ("/echo307", echo);
+    b.ClearRequests ();
+    const Http::Result post307 =
+        Http::PostForm (a.BaseUrl () + L"/post307",
+                        L"Content-Type: application/x-www-form-urlencoded\r\nCookie: sid=t06-post-cookie\r\n",
+                        "payload=keep-me", 4096);
+    const std::vector<TestHttp::Request> echoReqs = b.Requests ();
+    bool echoHasCookie = false;
+    for (const auto& rq : echoReqs)
+        if (rq.target == "/echo307")
+            echoHasCookie = ! rq.Header ("cookie").empty ();
+    TCheck (ok, L"t06-307-post-redirect-ok", post307.ok && post307.body == "echo-ok");
+    TCheck (ok, L"t06-307-keeps-method-and-body",
+            echoReqs.size () == 1 && echoReqs[0].method == "POST" && echoReqs[0].body == "payload=keep-me");
+    TCheck (ok, L"t06-307-strips-cookie", ! echoHasCookie);
+
+    // --- T06: https-only policy refuses an http URL before any request is sent ----
+    a.ClearRequests ();
+    const Http::Result httpsOnly =
+        Http::GetWithPolicy (a.BaseUrl () + L"/cross", L"", 4096, Http::HttpsOnlyRedirectPolicy ());
+    TCheck (ok, L"t06-https-only-policy-refuses-http-url",
+            ! httpsOnly.ok && httpsOnly.error.find (L"必须使用 HTTPS") != std::wstring::npos &&
+                a.Requests ().empty ());
+
+    // --- T06: API GET with a session cookie redirected cross-origin ---------------
+    a.ClearRequests ();
+    b.ClearRequests ();
+    TestHttp::Response apiGetJump;
+    apiGetJump.status = 302;
+    apiGetJump.location = Text::ToUtf8 (b.BaseUrl ()) + "/api/song/detail/";
+    a.Route ("/api/song/detail/", apiGetJump);
+    TestHttp::Response apiGetOk;
+    apiGetOk.body = "{\"songs\":[]}";
+    b.Route ("/api/song/detail/", apiGetOk);
+    const Http::Result apiGet = Http::GetWithPolicy (a.BaseUrl () + L"/api/song/detail/?id=1", probeHeaders, 4096,
+                                                     Http::ApiRedirectPolicy ());
+    const std::vector<TestHttp::Request> apiGetB = b.Requests ();
+    TCheck (ok, L"t06-api-get-redirect-ok", apiGet.ok && apiGetB.size () == 1);
+    TCheck (ok, L"t06-api-get-redirect-no-cookie", ! apiGetB.empty () && apiGetB[0].Header ("cookie").empty ());
 
     Print (L"redirecttest", ok ? L"ok" : L"FAIL");
     return ok ? 0 : 1;

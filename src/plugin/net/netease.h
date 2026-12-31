@@ -44,6 +44,16 @@ struct ParseResult
 // Extracts a single-song id from a share text / URL / short link (follows 163cn.tv redirects).
 ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* cancel = nullptr);
 
+// Parses a single-song URL: whitelisted song host (music.163.com and dot-boundary subdomains),
+// /song, /m/song or #/song route and a whole positive int64 id. Used for direct links and for
+// re-validating the final target of a short link.
+bool ParseSongUrl (const std::wstring& url, int64_t& songId);
+
+// Returns the https request URL for a whitelisted short link (163cn.tv / url.163.com and their
+// dot-boundary subdomains); empty when the URL is not a short link. An http:// short link is
+// upgraded to https:// so the request never travels in plaintext.
+std::wstring ShortLinkRequestUrl (const std::wstring& url);
+
 std::wstring ApiHeaders (const Config& config);
 
 // Effective API base. DEFAULT is https://music.163.com. The NETMUSIC_API_BASE override is

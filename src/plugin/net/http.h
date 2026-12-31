@@ -105,6 +105,9 @@ RedirectCheck CheckRedirect (const std::wstring& currentUrl, const std::wstring&
                              const RedirectPolicy& policy);
 
 // Buffered GET. When followRedirects is false the redirect itself is returned (status 3xx).
+// followRedirects=true uses SafeRedirectPolicy() (cross-origin strips Cookie, https -> http is
+// NOT refused), which is fine for cookie-less fetches such as cover downloads. Callers that
+// attach a session Cookie header must use GetWithPolicy(..., ApiRedirectPolicy()).
 // receiveTimeoutMs <= 0 uses the default receive timeout (15 s).
 Result Get (const std::wstring& url, const std::wstring& headers, size_t maxBytes, bool followRedirects = true,
             const CancelToken* cancel = nullptr, int receiveTimeoutMs = 0);
