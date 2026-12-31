@@ -64,6 +64,8 @@ constexpr UINT kMsgCancelTest = WM_APP + 0x71;
 constexpr UINT kMsgZoomPersist = WM_APP + 0x72; // test hook: persisted zoom step through the UI path (T04)
 constexpr UINT kMsgLayoutMetrics = WM_APP + 0x73; // test hook: log measured layout metrics (T05)
 constexpr UINT kMsgFontTest = WM_APP + 0x74;      // test hook: switch the UI font family (T05)
+constexpr UINT kMsgLayoutRects = WM_APP + 0x75;   // test hook: log layout rectangles + beat hint (T10)
+constexpr UINT kMsgDropAnimStats = WM_APP + 0x76; // test hook: drop-stripe timer frame counter (T10)
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -1439,6 +1441,434 @@ int main ()
         SendMessageW (children.host, kMsgBeatTest, 0, 0);
         PumpFor (40);
         std::filesystem::remove_all (t08Dir, ec);
+    }
+
+    // ---- T10: narrow-window / high-zoom layout, topbar hit testing, drop-stripe timer, hint ----
+    if (children.host)
+    {
+        struct T10Rect
+        {
+            double l = 0, t = 0, r = 0, b = 0;
+            bool valid = false;
+            bool empty () const { return r <= l + 0.001 || b <= t + 0.001; }
+        };
+        auto parseRect = [&] (const std::string& line, const char* key) -> T10Rect {
+            T10Rect out;
+            const std::string s = FieldOf (line, std::string (key) + "=");
+            if (std::sscanf (s.c_str (), "%lf,%lf,%lf,%lf", &out.l, &out.t, &out.r, &out.b) == 4)
+                out.valid = true;
+            return out;
+        };
+        auto intersects = [] (const T10Rect& a, const T10Rect& b) {
+            return ! (a.r <= b.l + 0.001 || b.r <= a.l + 0.001 || a.b <= b.t + 0.001 || b.b <= a.t + 0.001);
+        };
+        auto rectOk = [] (const T10Rect& a) { return a.valid && ! a.empty (); };
+        auto layoutRectsNow = [&] () -> std::string {
+            const size_t before = readLog ().size ();
+            SendMessageW (children.host, kMsgLayoutRects, 0, 0);
+            const std::string full = readLog ();
+            const std::string tail = full.size () > before ? full.substr (before) : std::string ();
+            std::string line = LastLineFor (tail, "event=layout-rects");
+            while (! line.empty () && (line.back () == '\r' || line.back () == '\n'))
+                line.pop_back ();
+            return line;
+        };
+        RECT t10Wr {}, t10Cr {};
+        GetWindowRect (hwnd, &t10Wr);
+        GetClientRect (hwnd, &t10Cr);
+        const int t10NonClientW = static_cast<int> ((t10Wr.right - t10Wr.left) - (t10Cr.right - t10Cr.left));
+        const int t10NonClientH = static_cast<int> ((t10Wr.bottom - t10Wr.top) - (t10Cr.bottom - t10Cr.top));
+        const int t10OrigClientW = static_cast<int> (t10Cr.right - t10Cr.left);
+        const int t10OrigClientH = static_cast<int> (t10Cr.bottom - t10Cr.top);
+        auto t10Resize = [&] (int clientW, int clientH) {
+            SetWindowPos (hwnd, nullptr, 0, 0, clientW + t10NonClientW, clientH + t10NonClientH,
+                          SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            const std::string want = "px=" + std::to_string (clientW) + "x" + std::to_string (clientH);
+            return PumpUntil (
+                [&] () { return LastLineFor (readLog (), "event=layout width=").find (want) != std::string::npos; },
+                2500);
+        };
+        auto t10ZoomNow = [&] () {
+            const std::string l = layoutRectsNow ();
+            return static_cast<int> (std::strtol (FieldOf (l, "zoom=").c_str (), nullptr, 10));
+        };
+        auto t10ZoomTo = [&] (int target) {
+            for (int guard = 0; guard < 24; ++guard)
+            {
+                const int cur = t10ZoomNow ();
+                if (cur == target || cur <= 0)
+                    return cur;
+                const int step = target > cur ? 1 : -1;
+                SendMessageW (children.host, kMsgZoom, static_cast<WPARAM> (static_cast<INT_PTR> (step)), 0);
+            }
+            return t10ZoomNow ();
+        };
+        auto t10ScaleFor = [] (const std::string& line, double zoomPct) {
+            const double dpi = std::strtod (FieldOf (line, "dpi=").c_str (), nullptr);
+            return (dpi > 0 ? dpi / 96.0 : 1.0) * (zoomPct / 100.0);
+        };
+
+        const int t10Widths[] = {560, 620, 680, 700, 760};
+        const int t10Zooms[] = {80, 90, 100, 110, 120, 130, 140, 150};
+        const std::string hintNeedle = WideToUtf8 (L"1 位小数");
+        const std::string hintBanned = WideToUtf8 (L"取整 BPM");
+        int t10Cases = 0;
+        int t10TopFailures = 0;
+        int t10BeatFailures = 0;
+        int t10HintChecked = 0;
+        int t10HintFailures = 0;
+        bool t10ResizeOk = true;
+        std::string t10NarrowLine;
+        std::vector<std::string> t10Violations;
+        auto t10Record = [&] (const std::string& what, int width, int zoom, int page) {
+            if (t10Violations.size () < 6)
+                t10Violations.push_back (what + " w=" + std::to_string (width) + " zoom=" + std::to_string (zoom) +
+                                         " page=" + std::to_string (page));
+        };
+        for (int width : t10Widths)
+        {
+            if (! t10Resize (width, t10OrigClientH))
+            {
+                t10ResizeOk = false;
+                t10Record ("host resize timed out", width, 0, 0);
+                continue;
+            }
+            const int aligned = t10ZoomTo (80);
+            if (aligned != 80)
+                t10Record ("zoom could not reach 80", width, aligned, 0);
+            for (int zi = 0; zi < static_cast<int> (sizeof t10Zooms / sizeof t10Zooms[0]); ++zi)
+            {
+                const int zoom = t10Zooms[zi];
+                if (zi > 0)
+                    SendMessageW (children.host, kMsgZoom, static_cast<WPARAM> (static_cast<INT_PTR> (1)), 0);
+                for (int page = 0; page <= 1; ++page)
+                {
+                    SendMessageW (children.host, kMsgPage, static_cast<WPARAM> (page), 0);
+                    const std::string line = layoutRectsNow ();
+                    ++t10Cases;
+                    const int loggedPage = static_cast<int> (std::strtol (FieldOf (line, "page=").c_str (), nullptr, 10));
+                    const int loggedZoom = static_cast<int> (std::strtol (FieldOf (line, "zoom=").c_str (), nullptr, 10));
+                    if (line.empty () || loggedPage != page || loggedZoom != zoom)
+                        t10Record ("layout-rects page/zoom mismatch", width, zoom, page);
+
+                    T10Rect tabParse = parseRect (line, "tabParse");
+                    T10Rect tabBeat = parseRect (line, "tabBeat");
+                    T10Rect zoomOut = parseRect (line, "zoomOut");
+                    T10Rect zoomValue = parseRect (line, "zoomValue");
+                    T10Rect zoomIn = parseRect (line, "zoomIn");
+                    T10Rect settings = parseRect (line, "settings");
+                    T10Rect auth = parseRect (line, "auth");
+                    T10Rect version = parseRect (line, "version");
+                    const int authMode = static_cast<int> (std::strtol (FieldOf (line, "topbarAuth=").c_str (), nullptr, 10));
+                    const int versionMode =
+                        static_cast<int> (std::strtol (FieldOf (line, "versionMode=").c_str (), nullptr, 10));
+                    std::vector<T10Rect> topRects;
+                    bool topOk = rectOk (tabParse) && rectOk (tabBeat) && rectOk (zoomOut) && rectOk (zoomValue) &&
+                                 rectOk (zoomIn) && rectOk (settings);
+                    if (topOk)
+                    {
+                        topRects = {tabParse, tabBeat, zoomOut, zoomValue, zoomIn, settings};
+                        if (authMode != 3)
+                        {
+                            topOk = rectOk (auth);
+                            if (topOk)
+                                topRects.push_back (auth);
+                        }
+                        if (versionMode > 0)
+                        {
+                            topOk = rectOk (version);
+                            if (topOk)
+                                topRects.push_back (version);
+                        }
+                    }
+                    if (topOk)
+                    {
+                        for (size_t i = 0; i < topRects.size () && topOk; ++i)
+                            for (size_t j = i + 1; j < topRects.size (); ++j)
+                                if (intersects (topRects[i], topRects[j]))
+                                {
+                                    topOk = false;
+                                    break;
+                                }
+                    }
+                    if (! topOk)
+                    {
+                        ++t10TopFailures;
+                        t10Record ("topbar rects overlap/empty: " + line.substr (0, 160), width, zoom, page);
+                    }
+                    if (width == 560 && zoom == 150 && page == 0)
+                        t10NarrowLine = line;
+
+                    if (page == 1)
+                    {
+                        T10Rect bpm = parseRect (line, "bpm");
+                        T10Rect bpmUnit = parseRect (line, "bpmUnit");
+                        T10Rect keyLabel = parseRect (line, "keyLabel");
+                        T10Rect keyValue = parseRect (line, "keyValue");
+                        T10Rect status = parseRect (line, "beatStatus");
+                        T10Rect hint = parseRect (line, "beatHint");
+                        T10Rect copyBtn = parseRect (line, "beatCopy");
+                        T10Rect retryBtn = parseRect (line, "beatRetry");
+                        std::vector<T10Rect> beatRects = {bpm, bpmUnit, keyLabel, keyValue, status, hint, copyBtn, retryBtn};
+                        bool beatOk = true;
+                        for (const T10Rect& r : beatRects)
+                            if (! rectOk (r))
+                                beatOk = false;
+                        if (beatOk)
+                        {
+                            for (size_t i = 0; i < beatRects.size () && beatOk; ++i)
+                                for (size_t j = i + 1; j < beatRects.size (); ++j)
+                                    if (intersects (beatRects[i], beatRects[j]))
+                                    {
+                                        beatOk = false;
+                                        break;
+                                    }
+                        }
+                        if (! beatOk)
+                        {
+                            ++t10BeatFailures;
+                            t10Record ("beat rects overlap/empty", width, zoom, page);
+                        }
+                        const size_t hintPos = line.find (" hint=");
+                        const std::string hintText =
+                            hintPos == std::string::npos ? std::string () : line.substr (hintPos + 6);
+                        ++t10HintChecked;
+                        if (hintText.find (hintNeedle) == std::string::npos ||
+                            hintText.find (hintBanned) != std::string::npos)
+                            ++t10HintFailures;
+                    }
+                }
+            }
+        }
+        std::printf ("[editortest] T10 layout traversal: cases=%d topFail=%d beatFail=%d hintChecked=%d hintFail=%d\n",
+                     t10Cases, t10TopFailures, t10BeatFailures, t10HintChecked, t10HintFailures);
+        for (const std::string& v : t10Violations)
+            std::printf ("[editortest] T10 violation: %s\n", v.c_str ());
+
+        check (t10ResizeOk, "T10: host window resized across 560/620/680/700/760 px");
+        check (t10Cases == 5 * 8 * 2, "T10: traversal covered 5 widths x 8 zooms x 2 pages (80 cases)");
+        check (t10TopFailures == 0,
+               "T10: tabs, zoom stepper, settings, auth pill and version rects are pairwise disjoint everywhere");
+        check (t10BeatFailures == 0,
+               "T10: BPM/unit/key/status/hint/buttons rects are pairwise disjoint at every width and zoom");
+        check (t10HintChecked == 5 * 8 && t10HintFailures == 0,
+               "T10: rendered beat hint contains \"1 位小数\" and never contains \"取整 BPM\"");
+        {
+            const int narrowBrand = static_cast<int> (std::strtol (FieldOf (t10NarrowLine, "topbarBrand=").c_str (), nullptr, 10));
+            const int narrowAuth = static_cast<int> (std::strtol (FieldOf (t10NarrowLine, "topbarAuth=").c_str (), nullptr, 10));
+            check (! t10NarrowLine.empty () && (narrowBrand == 0 || narrowAuth >= 2),
+                   "T10: 560px / 150% shrinks decorative topbar items (brand hidden or auth compact)");
+        }
+
+        // Clicking the visible zoom + at the minimum width must hit the + button, not the tab that
+        // used to overlap it: 140% -> 150% increases the zoom; at the 150% max boundary + is
+        // disabled and a click on its position must still stay on the parse page.
+        if (t10Resize (560, t10OrigClientH))
+        {
+            t10ZoomTo (140);
+            SendMessageW (children.host, kMsgPage, 0, 0);
+            PumpFor (40);
+            const std::string line = layoutRectsNow ();
+            const T10Rect zIn = parseRect (line, "zoomIn");
+            const double scale = t10ScaleFor (line, 140.0);
+            const int cx = static_cast<int> (std::lround ((zIn.l + zIn.r) * 0.5 * scale));
+            const int cy = static_cast<int> (std::lround ((zIn.t + zIn.b) * 0.5 * scale));
+            check (rectOk (zIn) && cx > 0 && cx < 560 && cy > 0 && cy < t10OrigClientH,
+                   "T10: visible zoom + button lies inside the 560px window at 140%");
+            {
+                const size_t clickStart = readLog ().size ();
+                const LPARAM pt = MAKELPARAM (cx, cy);
+                SendMessageW (children.host, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+                SendMessageW (children.host, WM_LBUTTONUP, 0, pt);
+                PumpFor (80);
+                const std::string full = readLog ();
+                const std::string tail = full.size () > clickStart ? full.substr (clickStart) : std::string ();
+                check (tail.find ("event=zoom value=150") != std::string::npos,
+                       "T10: clicking visible + at 560px/140% increases zoom to 150%");
+                check (tail.find ("event=page value=1") == std::string::npos,
+                       "T10: clicking visible + at 560px/140% does not switch to the beat page");
+            }
+            {
+                t10ZoomTo (150);
+                SendMessageW (children.host, kMsgPage, 0, 0);
+                PumpFor (30);
+                const std::string line150 = layoutRectsNow ();
+                const T10Rect zIn150 = parseRect (line150, "zoomIn");
+                const double scale150 = t10ScaleFor (line150, 150.0);
+                const int cx150 = static_cast<int> (std::lround ((zIn150.l + zIn150.r) * 0.5 * scale150));
+                const int cy150 = static_cast<int> (std::lround ((zIn150.t + zIn150.b) * 0.5 * scale150));
+                const size_t clickStart = readLog ().size ();
+                const LPARAM pt = MAKELPARAM (cx150, cy150);
+                SendMessageW (children.host, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+                SendMessageW (children.host, WM_LBUTTONUP, 0, pt);
+                PumpFor (60);
+                const std::string full = readLog ();
+                const std::string tail = full.size () > clickStart ? full.substr (clickStart) : std::string ();
+                check (rectOk (zIn150) && cx150 > 0 && cx150 < 560 && cy150 > 0 && cy150 < t10OrigClientH &&
+                           tail.find ("event=page value=1") == std::string::npos,
+                       "T10: at 560px/150% clicking the visible + position stays on the parse page");
+            }
+            // Tabs remain clickable at the narrow width (hit test sees the visible tab rectangle).
+            {
+                SendMessageW (children.host, kMsgPage, 0, 0);
+                PumpFor (20);
+                const std::string line150 = layoutRectsNow ();
+                const T10Rect tabBeat = parseRect (line150, "tabBeat");
+                const double scale150 = t10ScaleFor (line150, 150.0);
+                const int tcx = static_cast<int> (std::lround ((tabBeat.l + tabBeat.r) * 0.5 * scale150));
+                const int tcy = static_cast<int> (std::lround ((tabBeat.t + tabBeat.b) * 0.5 * scale150));
+                const size_t clickStart = readLog ().size ();
+                const LPARAM pt = MAKELPARAM (tcx, tcy);
+                SendMessageW (children.host, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+                SendMessageW (children.host, WM_LBUTTONUP, 0, pt);
+                PumpFor (60);
+                const std::string full = readLog ();
+                const std::string tail = full.size () > clickStart ? full.substr (clickStart) : std::string ();
+                check (tail.find ("event=page value=1") != std::string::npos,
+                       "T10: clicking the visible beat tab at 560px/150% switches pages");
+            }
+        }
+        else
+        {
+            check (false, "T10: visible zoom + button lies inside the 560px window at 140%");
+            check (false, "T10: clicking visible + at 560px/140% increases zoom to 150%");
+            check (false, "T10: clicking visible + at 560px/140% does not switch to the beat page");
+            check (false, "T10: at 560px/150% clicking the visible + position stays on the parse page");
+            check (false, "T10: clicking the visible beat tab at 560px/150% switches pages");
+        }
+
+        // Narrower than the minimum window: the beat page falls back to the stacked compact
+        // layout; BPM value / unit / key label / key value must still stay disjoint.
+        if (t10Resize (420, t10OrigClientH))
+        {
+            t10ZoomTo (150);
+            SendMessageW (children.host, kMsgPage, 1, 0);
+            PumpFor (60);
+            const std::string line = layoutRectsNow ();
+            const T10Rect bpm = parseRect (line, "bpm");
+            const T10Rect unit = parseRect (line, "bpmUnit");
+            const T10Rect kl = parseRect (line, "keyLabel");
+            const T10Rect kv = parseRect (line, "keyValue");
+            check (FieldOf (line, "beatStacked=") == "1",
+                   "T10: narrow fallback switches the beat page to stacked layout");
+            {
+                std::vector<T10Rect> top = {parseRect (line, "tabParse"), parseRect (line, "tabBeat"),
+                                            parseRect (line, "zoomOut"),  parseRect (line, "zoomValue"),
+                                            parseRect (line, "zoomIn"),   parseRect (line, "settings")};
+                bool topOk = true;
+                for (const T10Rect& tr : top)
+                    if (! rectOk (tr))
+                        topOk = false;
+                if (topOk)
+                    for (size_t i = 0; i < top.size () && topOk; ++i)
+                        for (size_t j = i + 1; j < top.size (); ++j)
+                            if (intersects (top[i], top[j]))
+                            {
+                                topOk = false;
+                                break;
+                            }
+                check (topOk, "T10: sub-minimum width still keeps the topbar controls disjoint");
+            }
+            check (rectOk (bpm) && rectOk (unit) && rectOk (kl) && rectOk (kv) && ! intersects (bpm, unit) &&
+                       ! intersects (bpm, kl) && ! intersects (bpm, kv) && ! intersects (unit, kl) &&
+                       ! intersects (unit, kv) && ! intersects (kl, kv),
+                   "T10: stacked beat layout keeps BPM/unit/key rectangles disjoint");
+        }
+        else
+        {
+            check (false, "T10: narrow fallback switches the beat page to stacked layout");
+            check (false, "T10: stacked beat layout keeps BPM/unit/key rectangles disjoint");
+        }
+
+        // Extreme minimum height + 150% zoom: readout, hint and action buttons still never overlap.
+        if (t10Resize (560, 460))
+        {
+            t10ZoomTo (150);
+            SendMessageW (children.host, kMsgPage, 1, 0);
+            PumpFor (60);
+            const std::string line = layoutRectsNow ();
+            std::vector<T10Rect> rects = {parseRect (line, "bpm"),      parseRect (line, "bpmUnit"),
+                                          parseRect (line, "keyLabel"), parseRect (line, "keyValue"),
+                                          parseRect (line, "beatStatus"), parseRect (line, "beatHint"),
+                                          parseRect (line, "beatCopy"), parseRect (line, "beatRetry")};
+            bool ok = true;
+            for (const T10Rect& r : rects)
+                if (! rectOk (r))
+                    ok = false;
+            if (ok)
+                for (size_t i = 0; i < rects.size () && ok; ++i)
+                    for (size_t j = i + 1; j < rects.size (); ++j)
+                        if (intersects (rects[i], rects[j]))
+                        {
+                            ok = false;
+                            break;
+                        }
+            check (ok, "T10: 560x460 at 150% keeps beat readout, hint and buttons pairwise disjoint");
+        }
+        else
+        {
+            check (false, "T10: 560x460 at 150% keeps beat readout, hint and buttons pairwise disjoint");
+        }
+
+        // Drop-stripe timer: runs on the parse page with a track; stops on the beat page and while
+        // the drawer covers the drop zone; resumes when the parse page is visible again.
+        SendMessageW (children.host, kMsgPage, 0, 0);
+        t10ZoomTo (initialZoom);
+        t10Resize (t10OrigClientW, t10OrigClientH);
+        PumpFor (60);
+        SendMessageW (children.host, kMsgPreviewTrack, 1, 0);
+        PumpFor (120);
+        const LRESULT tick0 = SendMessageW (children.host, kMsgDropAnimStats, 0, 0);
+        PumpFor (280);
+        const LRESULT tick1 = SendMessageW (children.host, kMsgDropAnimStats, 0, 0);
+        check (tick1 > tick0 + 3, "T10: drop-stripe timer invalidates frames on the parse page with a track");
+        {
+            const std::string l = LastLineFor (readLog (), "event=drop-anim active=1");
+            check (! l.empty () && l.find ("page=0") != std::string::npos,
+                   "T10: drop-stripe timer logs active=1 on the parse page");
+        }
+        {
+            const size_t switchStart = readLog ().size ();
+            SendMessageW (children.host, kMsgPage, 1, 0);
+            PumpFor (80);
+            const LRESULT tick2 = SendMessageW (children.host, kMsgDropAnimStats, 0, 0);
+            PumpFor (280);
+            const LRESULT tick3 = SendMessageW (children.host, kMsgDropAnimStats, 0, 0);
+            check (tick3 == tick2, "T10: switching to the beat page stops the drop-stripe repaint timer");
+            const std::string l = LastLineFor (readLog ().substr (switchStart), "event=drop-anim active=0");
+            check (l.find ("page=1") != std::string::npos,
+                   "T10: drop-stripe timer logs active=0 when the beat page is shown");
+        }
+        {
+            SendMessageW (children.host, kMsgPage, 0, 0);
+            PumpFor (100);
+            const LRESULT tick4 = SendMessageW (children.host, kMsgDropAnimStats, 0, 0);
+            PumpFor (280);
+            const LRESULT tick5 = SendMessageW (children.host, kMsgDropAnimStats, 0, 0);
+            check (tick5 > tick4 + 3, "T10: switching back to the parse page resumes the drop-stripe timer");
+        }
+        {
+            SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+            PumpFor (500);
+            const LRESULT tick6 = SendMessageW (children.host, kMsgDropAnimStats, 0, 0);
+            PumpFor (260);
+            const LRESULT tick7 = SendMessageW (children.host, kMsgDropAnimStats, 0, 0);
+            check (tick7 == tick6, "T10: open settings drawer pauses the drop-stripe repaint timer");
+            SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+            PumpFor (500);
+            const LRESULT tick8 = SendMessageW (children.host, kMsgDropAnimStats, 0, 0);
+            PumpFor (280);
+            const LRESULT tick9 = SendMessageW (children.host, kMsgDropAnimStats, 0, 0);
+            check (tick9 > tick8 + 3, "T10: closing the settings drawer resumes the drop-stripe timer");
+        }
+        SendMessageW (children.host, kMsgPreviewTrack, 0, 0);
+        PumpFor (60);
+
+        // Restore the original window size, zoom and page for the following tests.
+        SendMessageW (children.host, kMsgPage, 0, 0);
+        t10ZoomTo (initialZoom);
+        t10Resize (t10OrigClientW, t10OrigClientH);
+        PumpFor (120);
     }
 
     // Settings drawer QR login: deterministic states via the test hook (no network) plus the
@@ -3112,6 +3542,8 @@ int main ()
                 SendMessageW (prodChildren.host, kMsgCoverTest, 0, 0);
                 SendMessageW (prodChildren.host, kMsgZoomPersist, 1, 0);
                 SendMessageW (prodChildren.host, kMsgLayoutMetrics, 0, 0);
+                SendMessageW (prodChildren.host, kMsgLayoutRects, 0, 0);
+                SendMessageW (prodChildren.host, kMsgDropAnimStats, 0, 0);
                 SendMessageW (prodChildren.host, kMsgFontTest, 0,
                               reinterpret_cast<LPARAM> (L"Microsoft YaHei"));
                 PumpFor (200);
@@ -3142,10 +3574,16 @@ int main ()
                        "production-gate: cover hook is ignored");
                 check (prodTail.find ("event=layout-metrics") == std::string::npos,
                        "production-gate: layout metrics hook is ignored");
+                check (prodTail.find ("event=layout-rects") == std::string::npos,
+                       "production-gate: layout rectangles hook is ignored");
+                check (prodTail.find ("event=drop-anim") == std::string::npos,
+                       "production-gate: drop animation hook is ignored");
                 check (prodTail.find ("event=font-test") == std::string::npos,
                        "production-gate: font test hook is ignored");
                 check (SendMessageW (prodChildren.host, kMsgMsgStats, 0, 0) == 0,
                        "production-gate: stats hook reports zero outside test mode");
+                check (SendMessageW (prodChildren.host, kMsgDropAnimStats, 0, 0) == 0,
+                       "production-gate: drop animation stats hook reports zero outside test mode");
                 ChildInfo prodChildrenAfter = CollectChildren (prodHost);
                 check (prodChildrenAfter.visibleCookieEdits == 0,
                        "production-gate: settings drawer did not open");
