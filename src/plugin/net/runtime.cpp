@@ -17,6 +17,15 @@ namespace {
 
 void ModuleMarker () {}
 
+std::wstring ReadEnv (const wchar_t* name)
+{
+    wchar_t buf[4096];
+    const DWORD n = GetEnvironmentVariableW (name, buf, static_cast<DWORD> (sizeof buf / sizeof buf[0]));
+    if (n == 0 || n >= sizeof buf / sizeof buf[0])
+        return {};
+    return std::wstring (buf, n);
+}
+
 Path LocalAppDataDir ()
 {
     PWSTR p = nullptr;
@@ -99,6 +108,10 @@ bool IsFallback ()
 
 Path DataDir ()
 {
+    // Test seam (T01): NETMUSIC_DATA_DIR redirects runtime data to an isolated directory.
+    const std::wstring overrideDir = ReadEnv (L"NETMUSIC_DATA_DIR");
+    if (! overrideDir.empty ())
+        return Path (overrideDir);
     const Path root = RepoRoot ();
     if (! root.empty ())
         return root / L".runtime";
@@ -113,6 +126,16 @@ Path CacheDir ()
 Path ConfigPath ()
 {
     return DataDir () / L"config.json";
+}
+
+std::wstring EnvString (const wchar_t* name)
+{
+    return ReadEnv (name);
+}
+
+bool TestMode ()
+{
+    return ReadEnv (L"NETMUSIC_EDITOR_TEST") == L"1";
 }
 
 int ClearCache ()

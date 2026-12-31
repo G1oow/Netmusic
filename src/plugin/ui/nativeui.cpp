@@ -2927,6 +2927,12 @@ void NativeUi::Impl::OnWorker (WorkerMsg* msg)
 {
     if (! msg)
         return;
+    const int kind = static_cast<int> (msg->kind);
+    if (kind < static_cast<int> (WKind::Stage) || kind > static_cast<int> (WKind::Analysis))
+    {
+        delete msg;
+        return;
+    }
     switch (msg->kind)
     {
     case WKind::Stage:
@@ -3296,6 +3302,11 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
 {
     if (! msg)
         return;
+    if (msg->kind != QrMsgKind::Key && msg->kind != QrMsgKind::Status)
+    {
+        delete msg;
+        return;
+    }
     const uint64_t token = msg->token;
     if (token == qrToken)
     {
@@ -4568,18 +4579,33 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         self->OnTimer (static_cast<UINT_PTR> (wp));
         return 0;
     case kMsgWorker:
+        if (! lp)
+            return 0;
         self->OnWorker (reinterpret_cast<WorkerMsg*> (lp));
         return 0;
+    case kMsgQr:
+        if (! lp)
+            return 0;
+        self->OnQrMessage (reinterpret_cast<QrMsg*> (lp));
+        return 0;
+    case kMsgLinkEnter:
+        self->StartResolve ();
+        return 0;
     case kMsgOpenSettings:
+        if (! Runtime::TestMode ())
+            return 0;
         if (wp)
             self->OpenSettings ();
         else
             self->CloseSettings ();
         return 0;
     case kMsgSnapshot:
-        self->WriteSnapshot ();
+        if (Runtime::TestMode ())
+            self->WriteSnapshot ();
         return 0;
     case kMsgPreviewTrack:
+        if (! Runtime::TestMode ())
+            return 0;
         if (! self->snapshotPath.empty ())
         {
             if (wp)
@@ -4611,16 +4637,17 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             self->InvalidateUi ();
         }
         return 0;
-    case kMsgLinkEnter:
-        self->StartResolve ();
-        return 0;
     case kMsgZoom: // test hook: delta zoom steps without persisting to config.json
-        self->ApplyZoom (static_cast<int> (wp) * kZoomStep, false);
+        if (Runtime::TestMode ())
+            self->ApplyZoom (static_cast<int> (wp) * kZoomStep, false);
         return 0;
     case kMsgPage: // test hook: switch page without a click
-        self->SwitchPage (static_cast<int> (wp));
+        if (Runtime::TestMode ())
+            self->SwitchPage (static_cast<int> (wp));
         return 0;
     case kMsgBeatTest: // test hook: wp=1 sets a track from lp (audio path) and analyzes it
+        if (! Runtime::TestMode ())
+            return 0;
         if (wp)
         {
             self->hasTrack = true;
@@ -4661,11 +4688,9 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             self->StartAnalysis (false);
         self->InvalidateUi ();
         return 0;
-    case kMsgQr:
-        self->OnQrMessage (reinterpret_cast<QrMsg*> (lp));
-        return 0;
     case kMsgQrTest:
-        self->ApplyQrTestHook (static_cast<int> (wp), lp ? reinterpret_cast<const wchar_t*> (lp) : nullptr);
+        if (Runtime::TestMode ())
+            self->ApplyQrTestHook (static_cast<int> (wp), lp ? reinterpret_cast<const wchar_t*> (lp) : nullptr);
         return 0;
     default:
         break;

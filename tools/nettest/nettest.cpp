@@ -10,6 +10,7 @@
 #include "runtime.h"
 #include "text.h"
 #include "weapi.h"
+#include "../testhttp/testhttp.h"
 #include "../testwav/testwav.h"
 
 #ifndef NOMINMAX
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <string>
+#include <vector>
 
 using namespace Netmusic;
 
@@ -421,6 +423,185 @@ int CmdSetCookie ()
     return ok ? 0 : 1;
 }
 
+void TCheck (bool& ok, const std::wstring& name, bool pass)
+{
+    Print (name, pass ? L"ok" : L"bad");
+    if (! pass)
+        ok = false;
+}
+
+int CmdCryptoTest ()
+{
+    bool ok = true;
+    struct AesCase
+    {
+        const char* plain;
+        const char* key;
+        const char* expected;
+    };
+    const AesCase aesCases[] = {
+        {"", "0CoJUm6Qyw8W8jud", "1xTJV2ZGPuPADQZntVnwzA=="},
+        {"{\"ids\":[1333340512],\"br\":999000}", "0123456789abcdef",
+         "9quzuZ7QPBPr0H4rMtzwhIGxc7I8vORVu38uHNm6GdXrkAFtmAF/SYxCO0bUZmoC"},
+        {"hello netease weapi", "abcdefghijklmnop", "sbvL+YNAuz0gqMjZS23+lxrN/+rsTSYThtJgQbSCQyg="},
+    };
+    for (size_t i = 0; i < sizeof (aesCases) / sizeof (aesCases[0]); ++i)
+    {
+        const std::string got = Weapi::AesCbcBase64 (aesCases[i].plain, aesCases[i].key);
+        TCheck (ok, L"aes" + std::to_wstring (i), got == aesCases[i].expected);
+        if (got != aesCases[i].expected)
+            Print (L"aesGot" + std::to_wstring (i), Text::ToWide (got));
+    }
+    const char* rsaExpected0 =
+        "35701388baf89fed412e11269b9c76625d095ecaf17f03fa018abe19ea2d38b949debf242ee39a71ca1f6cda71b1b86a45aa909ee27f7e78e267d34e732f0de948206c3340a788d0003372183e2f753c1f78b66ac23d134ac1fc9b993156520ea826b8aa89a962d4491b4b8d7e08738e1da9b07aa39bf4a7ef0b1c210728cd52";
+    const char* rsaExpected1 =
+        "bf50d0bcf56833b06d8d1219496a452a1d860fd58a14c0aafba3e770104ca77dc6856cb310ed3309039e6865081be4ddc2df52663373b20b70ac25b4d0c6ca466daef6b50174e93536e2d580c49e70649ad1936584899e85722eb83ceddfb4f56c1172fca5e60592d0e6ee3e8e02be1fe6e53f285b0389162d8e6ddc553857cd";
+    TCheck (ok, L"rsa0", Weapi::RsaEncryptSecret ("0123456789abcdef") == rsaExpected0);
+    TCheck (ok, L"rsa1", Weapi::RsaEncryptSecret ("0CoJUm6Qyw8W8jud") == rsaExpected1);
+    TCheck (ok, L"uri", Weapi::EncodeURIComponent ("a b/c") == "a%20b%2Fc");
+    Print (L"cryptotest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
+int CmdParseTest ()
+{
+    bool ok = true;
+    struct ParseCase
+    {
+        const wchar_t* text;
+        int64_t expected;
+    };
+    const ParseCase valid[] = {
+        {L"https://music.163.com/song?id=1333340512", 1333340512},
+        {L"https://y.music.163.com/m/song?id=186016&uct=abc", 186016},
+        {L"https://music.163.com/#/song?id=1234567", 1234567},
+        {L"分享周杰伦的单曲《晴天》 https://music.163.com/song?id=186016 (来自@网易云音乐)", 186016},
+        {L"186016", 186016},
+    };
+    size_t idx = 0;
+    for (const auto& c : valid)
+    {
+        const Netease::ParseResult r = Netease::ParseShareText (c.text);
+        TCheck (ok, L"parse-valid-" + std::to_wstring (idx++), r.ok && r.songId == c.expected);
+    }
+    const wchar_t* invalid[] = {L"https://example.com/test", L"not-a-link", L""};
+    for (const wchar_t* t : invalid)
+    {
+        const Netease::ParseResult r = Netease::ParseShareText (t);
+        TCheck (ok, L"parse-invalid-" + std::to_wstring (idx++), ! r.ok);
+    }
+    Print (L"parsetest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
+int CmdHttpTest ()
+{
+    bool ok = true;
+    TestHttp::Server a;
+    TestHttp::Server b;
+    TCheck (ok, L"http-listen-a", a.Start ());
+    TCheck (ok, L"http-listen-b", b.Start ());
+    if (! ok)
+        return 1;
+    TCheck (ok, L"http-distinct-ports", a.Port () != b.Port () && a.Port () > 0 && b.Port () > 0);
+
+    TestHttp::Response jump;
+    jump.status = 302;
+    jump.location = Text::ToUtf8 (b.BaseUrl ()) + "/landing";
+    a.Route ("/start", jump);
+    TestHttp::Response landing;
+    landing.body = "{\"code\":200,\"unikey\":\"local-unikey\"}";
+    landing.setCookies = {"NMTID=nm-first; Path=/", "MUSIC_U=local-music-u; Path=/", "__csrf=local-csrf; Path=/"};
+    b.Route ("/landing", landing);
+
+    const std::wstring headers =
+        L"User-Agent: " + Http::UserAgent () + L"\r\nX-Probe: alpha\r\nAccept: */*\r\n";
+    const Http::Result r = Http::Get (a.BaseUrl () + L"/start", headers, 65536, true);
+    TCheck (ok, L"http-redirect-ok", r.ok && r.status == 200);
+    TCheck (ok, L"http-redirect-body", r.body.find ("local-unikey") != std::string::npos);
+    TCheck (ok, L"http-redirect-final-port", r.finalUrl.find (std::to_wstring (b.Port ())) != std::wstring::npos);
+    TCheck (ok, L"http-setcookie-music-u", Http::SetCookieValue (r, L"MUSIC_U") == L"local-music-u");
+    TCheck (ok, L"http-setcookie-csrf", Http::SetCookieValue (r, L"__csrf") == L"local-csrf");
+    TCheck (ok, L"http-setcookie-first", Http::SetCookieValue (r, L"NMTID") == L"nm-first");
+
+    const std::vector<TestHttp::Request> reqA = a.Requests ();
+    const std::vector<TestHttp::Request> reqB = b.Requests ();
+    TCheck (ok, L"http-a-request-count", reqA.size () == 1 && reqA[0].target == "/start");
+    TCheck (ok, L"http-a-header-xprobe", ! reqA.empty () && reqA[0].Header ("x-probe") == "alpha");
+    TCheck (ok, L"http-b-request-count", reqB.size () == 1 && reqB[0].target == "/landing");
+    TCheck (ok, L"http-b-header-host", ! reqB.empty () &&
+                                          reqB[0].Header ("host") == "127.0.0.1:" + std::to_string (b.Port ()));
+
+    TestHttp::Response waitResp;
+    waitResp.body = "{\"code\":801}";
+    TestHttp::Response scanResp;
+    scanResp.body = "{\"code\":802}";
+    TestHttp::Response confirmResp;
+    confirmResp.body = "{\"code\":803}";
+    confirmResp.setCookies = {"MUSIC_U=local-music-u; Path=/"};
+    b.RouteSequence ("/api/login/qrcode/client/login", {waitResp, scanResp, confirmResp});
+    const Http::Result poll1 = Http::Get (b.BaseUrl () + L"/api/login/qrcode/client/login?key=t", L"", 4096, true);
+    const Http::Result poll2 = Http::Get (b.BaseUrl () + L"/api/login/qrcode/client/login?key=t", L"", 4096, true);
+    const Http::Result poll3 = Http::Get (b.BaseUrl () + L"/api/login/qrcode/client/login?key=t", L"", 4096, true);
+    TCheck (ok, L"http-sequence",
+            poll1.body.find ("801") != std::string::npos && poll2.body.find ("802") != std::string::npos &&
+                poll3.body.find ("803") != std::string::npos);
+    TCheck (ok, L"http-sequence-cookie", Http::SetCookieValue (poll3, L"MUSIC_U") == L"local-music-u");
+
+    const std::string binary = std::string (1, '\0') + "\x01\xFF\x7F" + "binary-audio-payload";
+    TestHttp::Response audio;
+    audio.contentType = "audio/mpeg";
+    audio.body = binary;
+    b.Route ("/audio", audio);
+    const Http::Result bin = Http::Get (b.BaseUrl () + L"/audio", L"", 65536, true);
+    TCheck (ok, L"http-binary-body", bin.ok && bin.body == binary);
+
+    Print (L"httptest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
+int CmdEnvTest ()
+{
+    bool ok = true;
+    wchar_t tmp[1024] = {};
+    const DWORD n = GetTempPathW (1024, tmp);
+    const std::wstring tempDir = std::wstring (tmp, n) + L"netmusic-nettest-data";
+    SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", tempDir.c_str ());
+    const bool dataRedirect = Runtime::DataDir ().wstring () == tempDir;
+    SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", nullptr);
+    TCheck (ok, L"env-data-dir", dataRedirect && Runtime::DataDir ().wstring () != tempDir);
+
+    SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", nullptr);
+    TCheck (ok, L"env-testmode-off", ! Runtime::TestMode ());
+    SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", L"1");
+    TCheck (ok, L"env-testmode-on", Runtime::TestMode ());
+
+    SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", nullptr);
+    SetEnvironmentVariableW (L"NETMUSIC_API_BASE", L"http://127.0.0.1:9");
+    TCheck (ok, L"env-api-base-nontest-ignored", Netease::ApiBaseUrl () == L"https://music.163.com");
+    SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", L"1");
+    TCheck (ok, L"env-api-base-test-loopback", Netease::ApiBaseUrl () == L"http://127.0.0.1:9");
+    SetEnvironmentVariableW (L"NETMUSIC_API_BASE", L"https://music.163.com.evil.example");
+    TCheck (ok, L"env-api-base-test-remote-ignored", Netease::ApiBaseUrl () == L"https://music.163.com");
+    SetEnvironmentVariableW (L"NETMUSIC_API_BASE", L"http://music.163.com.evil.example");
+    TCheck (ok, L"env-api-base-test-fake-loopback-ignored", Netease::ApiBaseUrl () == L"https://music.163.com");
+    SetEnvironmentVariableW (L"NETMUSIC_API_BASE", nullptr);
+    SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", nullptr);
+    Print (L"envtest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
+int CmdSelfTest ()
+{
+    const int crypto = CmdCryptoTest ();
+    const int parse = CmdParseTest ();
+    const int http = CmdHttpTest ();
+    const int env = CmdEnvTest ();
+    const bool ok = crypto == 0 && parse == 0 && http == 0 && env == 0;
+    Print (L"selftest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main ()
@@ -430,7 +611,7 @@ int main ()
     wchar_t** argv = CommandLineToArgvW (GetCommandLineW (), &argc);
     if (! argv || argc < 2)
     {
-        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache|rsa|aes|analyze|beatgen|qr|qrkey|qrcheck ...");
+        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache|rsa|aes|analyze|beatgen|qr|qrkey|qrcheck|selftest ...");
         if (argv)
             LocalFree (argv);
         return 2;
@@ -469,6 +650,16 @@ int main ()
         rc = CmdQrCheck (argc, argv);
     else if (cmd == L"setcookie")
         rc = CmdSetCookie ();
+    else if (cmd == L"cryptotest")
+        rc = CmdCryptoTest ();
+    else if (cmd == L"parsetest")
+        rc = CmdParseTest ();
+    else if (cmd == L"httptest")
+        rc = CmdHttpTest ();
+    else if (cmd == L"envtest")
+        rc = CmdEnvTest ();
+    else if (cmd == L"selftest")
+        rc = CmdSelfTest ();
     else
     {
         Print (L"error", L"unknown command: " + cmd);

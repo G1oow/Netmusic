@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Repo-local build for the Netmusic VST3 plugin.
 // Toolchain lives in /.toolchain (gitignored) — see docs/adr/0002-repo-local-toolchain.md.
-// Usage: node scripts/build.mjs [--force]
+// Usage: node scripts/build.mjs [--force] [--test]
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -61,7 +61,7 @@ const projectIncludeFlags = [
   `/I${path.join(tc, 'onnxruntime', 'include')}`,
 ];
 const compileFlags = [
-  '/nologo', '/c', '/std:c++20', '/EHsc', '/MT', '/O2', '/utf-8',
+  '/nologo', '/c', '/std:c++20', '/EHsc', '/MT', '/O2', '/utf-8', '/Z7',
   '/DWIN32', '/D_WINDOWS', '/DUNICODE', '/D_UNICODE', '/D_CRT_SECURE_NO_WARNINGS', '/DNOMINMAX',
   '/DRELEASE=1', '/DNDEBUG',
   '/clang:-Wno-pragma-pack', '/clang:-Wno-unused-command-line-argument',
@@ -71,6 +71,7 @@ const systemLibs = [
   'shell32.lib', 'shlwapi.lib', 'winhttp.lib', 'crypt32.lib', 'bcrypt.lib', 'version.lib',
   'd2d1.lib', 'dwrite.lib', 'windowscodecs.lib', 'winmm.lib',
   'mfplat.lib', 'mfreadwrite.lib', 'mfuuid.lib', 'propsys.lib',
+  'ws2_32.lib',
 ];
 
 //--- sources ---------------------------------------------------------------
@@ -249,7 +250,7 @@ const probeObjs = await Promise.all(
 await run(
   lldLink,
   [
-    '/nologo', '/MACHINE:X64', '/SUBSYSTEM:CONSOLE', `/OUT:${probeOut}`,
+    '/nologo', '/MACHINE:X64', '/SUBSYSTEM:CONSOLE', '/DEBUG', `/PDB:${probeOut}.pdb`, `/OUT:${probeOut}`,
     `/LIBPATH:${msvcLib}`, `/LIBPATH:${ucrtLib}`, `/LIBPATH:${umLib}`,
     ...probeObjs, ...systemLibs,
   ],
@@ -264,7 +265,7 @@ const nettestObjs = await Promise.all([nettestSrc, ...netSources].map((src) => c
 await run(
   lldLink,
   [
-    '/nologo', '/MACHINE:X64', '/SUBSYSTEM:CONSOLE', `/OUT:${nettestOut}`,
+    '/nologo', '/MACHINE:X64', '/SUBSYSTEM:CONSOLE', '/DEBUG', `/PDB:${nettestOut}.pdb`, `/OUT:${nettestOut}`,
     `/LIBPATH:${msvcLib}`, `/LIBPATH:${ucrtLib}`, `/LIBPATH:${umLib}`,
     ...nettestObjs, ...systemLibs,
   ],
@@ -288,7 +289,7 @@ const editortestObjs = await Promise.all(
 await run(
   lldLink,
   [
-    '/nologo', '/MACHINE:X64', '/SUBSYSTEM:CONSOLE', `/OUT:${editortestOut}`,
+    '/nologo', '/MACHINE:X64', '/SUBSYSTEM:CONSOLE', '/DEBUG', `/PDB:${editortestOut}.pdb`, `/OUT:${editortestOut}`,
     `/LIBPATH:${msvcLib}`, `/LIBPATH:${ucrtLib}`, `/LIBPATH:${umLib}`,
     ...editortestObjs, ...systemLibs,
   ],
@@ -298,3 +299,31 @@ console.log(`[build] ok  ${rel(editortestOut)}`);
 
 const sizeKb = (fs.statSync(pluginOut).size / 1024).toFixed(0);
 console.log(`[build] ok  ${rel(pluginOut)}  (${sizeKb} KB)  in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+
+//--- tests (--test runs the windowless and windowed host tests) -------------
+function runInherit(exe, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(exe, args, { cwd: repo, stdio: 'inherit' });
+    child.on('error', reject);
+    child.on('close', (code) => resolve(code ?? 1));
+  });
+}
+
+if (process.argv.includes('--test')) {
+  const tests = [
+    ['probe', probeOut, []],
+    ['nettest selftest', nettestOut, ['selftest']],
+    ['editortest', editortestOut, []],
+  ];
+  const failures = [];
+  for (const [label, exe, args] of tests) {
+    console.log(`\n[test] ${label}`);
+    const code = await runInherit(exe, args);
+    if (code !== 0) failures.push(`${label} (exit ${code})`);
+  }
+  if (failures.length) {
+    console.error(`\n[test] FAILED: ${failures.join(', ')}`);
+    process.exit(1);
+  }
+  console.log('\n[test] all passed');
+}

@@ -10,7 +10,38 @@ namespace Netmusic::Netease {
 
 namespace {
 
-constexpr const wchar_t* kBase = L"https://music.163.com";
+constexpr const wchar_t* kPublicBase = L"https://music.163.com";
+
+bool IsLoopbackBase (const std::wstring& url)
+{
+    const std::wstring low = Text::ToLower (Text::Trim (url));
+    if (low.compare (0, 7, L"http://") != 0)
+        return false;
+    const size_t hostStart = 7;
+    size_t hostEnd = low.find_first_of (L":/", hostStart);
+    if (hostEnd == std::wstring::npos)
+        hostEnd = low.size ();
+    const std::wstring host = low.substr (hostStart, hostEnd - hostStart);
+    return host == L"127.0.0.1" || host == L"localhost" || host == L"::1" || host == L"[::1]";
+}
+
+// Test seam (T01): the API base may point at a local loopback server only when the test-mode
+// gate is enabled; non-test production builds ignore NETMUSIC_API_BASE.
+std::wstring ApiBase ()
+{
+    if (Runtime::TestMode ())
+    {
+        const std::wstring overrideBase = Text::Trim (Runtime::EnvString (L"NETMUSIC_API_BASE"));
+        if (! overrideBase.empty () && IsLoopbackBase (overrideBase))
+        {
+            std::wstring base = overrideBase;
+            while (! base.empty () && base.back () == L'/')
+                base.pop_back ();
+            return base;
+        }
+    }
+    return kPublicBase;
+}
 
 bool IsDigit (wchar_t c)
 {
@@ -313,6 +344,11 @@ ParseResult ParseShareText (const std::wstring& text)
     return res;
 }
 
+std::wstring ApiBaseUrl ()
+{
+    return ApiBase ();
+}
+
 std::wstring ApiHeaders (const Config& config)
 {
     std::wstring h = L"User-Agent: " + Http::UserAgent () + L"\r\n";
@@ -334,7 +370,7 @@ bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring&
     const std::string payload =
         "{\"ids\":[" + std::to_string (songId) + "],\"c\":" + Json::Quote ("[{\"id\":" + std::to_string (songId) + "}]") + "}";
 
-    Http::Result r = Http::PostForm (std::wstring (kBase) + L"/weapi/v3/song/detail", ApiHeaders (config),
+    Http::Result r = Http::PostForm (ApiBase () + L"/weapi/v3/song/detail", ApiHeaders (config),
                                      Weapi::EncryptRequest (payload), 2u << 20);
     if (r.ok)
     {
@@ -349,7 +385,7 @@ bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring&
     }
 
     // Legacy endpoint fallback.
-    Http::Result r2 = Http::Get (std::wstring (kBase) + L"/api/song/detail/?id=" + idText + L"&ids=%5B" + idText +
+    Http::Result r2 = Http::Get (ApiBase () + L"/api/song/detail/?id=" + idText + L"&ids=%5B" + idText +
                                      L"%5D",
                                  ApiHeaders (config), 2u << 20);
     if (r2.ok)
@@ -375,7 +411,7 @@ bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::
     const std::wstring idText = std::to_wstring (songId);
     const std::string payload = "{\"ids\":[" + std::to_string (songId) + "],\"br\":" + std::to_string (br) + "}";
 
-    Http::Result r = Http::PostForm (std::wstring (kBase) + L"/weapi/song/enhance/player/url", ApiHeaders (config),
+    Http::Result r = Http::PostForm (ApiBase () + L"/weapi/song/enhance/player/url", ApiHeaders (config),
                                      Weapi::EncryptRequest (payload), 1u << 20);
     if (r.ok)
     {
@@ -384,7 +420,7 @@ bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::
             return true;
     }
 
-    Http::Result r2 = Http::Get (std::wstring (kBase) + L"/api/song/enhance/player/url?ids=%5B" + idText + L"%5D&br=" +
+    Http::Result r2 = Http::Get (ApiBase () + L"/api/song/enhance/player/url?ids=%5B" + idText + L"%5D&br=" +
                                      std::to_wstring (br),
                                  ApiHeaders (config), 1u << 20);
     if (r2.ok)
@@ -402,13 +438,14 @@ bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::
 
 std::wstring QrLoginUrl (const std::wstring& unikey)
 {
-    return std::wstring (kBase) + L"/login?codekey=" + Text::Trim (unikey);
+    // The QR payload is always the public login URL, even when API calls go to a test server.
+    return std::wstring (kPublicBase) + L"/login?codekey=" + Text::Trim (unikey);
 }
 
 QrKey FetchQrKey ()
 {
     QrKey out;
-    Http::Result r = Http::PostForm (std::wstring (kBase) + L"/api/login/qrcode/unikey", QrHeaders (), "type=1",
+    Http::Result r = Http::PostForm (ApiBase () + L"/api/login/qrcode/unikey", QrHeaders (), "type=1",
                                      64u << 10);
     if (! r.ok)
     {
@@ -452,7 +489,7 @@ QrCheck CheckQrLogin (const std::wstring& unikey)
         return out;
     }
     const std::string formBody = "key=" + Weapi::EncodeURIComponent (Text::ToUtf8 (unikey)) + "&type=1";
-    Http::Result r = Http::PostForm (std::wstring (kBase) + L"/api/login/qrcode/client/login", QrHeaders (),
+    Http::Result r = Http::PostForm (ApiBase () + L"/api/login/qrcode/client/login", QrHeaders (),
                                      formBody, 64u << 10);
     if (! r.ok)
     {

@@ -16,6 +16,11 @@ bool IsFallback ();
 Path CacheDir ();
 Path ConfigPath ();
 int ClearCache (); // removes cache/, returns number of files removed
+
+// Win32 environment variable value (empty when unset).
+std::wstring EnvString (const wchar_t* name);
+// NETMUSIC_EDITOR_TEST=1: enables test-only window messages and test seams (API base override).
+bool TestMode ();
 } // namespace Runtime
 
 struct Config

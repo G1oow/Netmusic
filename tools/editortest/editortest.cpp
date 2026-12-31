@@ -13,6 +13,7 @@
 
 #include "drag.h"
 #include "fonts.h"
+#include "../testhttp/testhttp.h"
 #include "../testwav/testwav.h"
 
 #ifndef NOMINMAX
@@ -23,6 +24,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
@@ -40,12 +43,14 @@ using namespace Steinberg::Vst;
 namespace {
 
 int gFailures = 0;
+constexpr UINT kMsgWorker = WM_APP + 0x40;
 constexpr UINT kMsgOpenSettings = WM_APP + 0x60;
 constexpr UINT kMsgSnapshot = WM_APP + 0x62;
 constexpr UINT kMsgPreviewTrack = WM_APP + 0x63;
 constexpr UINT kMsgZoom = WM_APP + 0x64;
 constexpr UINT kMsgPage = WM_APP + 0x66;
 constexpr UINT kMsgBeatTest = WM_APP + 0x67;
+constexpr UINT kMsgQr = WM_APP + 0x68;
 constexpr UINT kMsgQrTest = WM_APP + 0x69;
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
@@ -244,6 +249,192 @@ ChildInfo CollectChildren (HWND root)
     return info;
 }
 
+int ReadConfigZoom (const std::filesystem::path& configPath)
+{
+    const std::string raw = ReadFileBytes (configPath);
+    const size_t pos = raw.find ("\"zoom\"");
+    if (pos == std::string::npos)
+        return 100;
+    const size_t colon = raw.find (':', pos);
+    if (colon == std::string::npos)
+        return 100;
+    const int value = std::atoi (raw.c_str () + colon + 1);
+    return value >= 80 && value <= 150 ? value : 100;
+}
+
+// Cheap fingerprint of the real .runtime/cache tree (relative path + size + mtime) used to prove
+// the isolated editor test never touches the user's real cache.
+std::string CacheFingerprint (const std::filesystem::path& cacheDir)
+{
+    std::error_code ec;
+    if (! std::filesystem::exists (cacheDir, ec))
+        return {};
+    std::vector<std::string> entries;
+    for (std::filesystem::recursive_directory_iterator it (cacheDir, ec), end; ! ec && it != end; it.increment (ec))
+    {
+        const std::string relPath = std::filesystem::relative (it->path (), cacheDir, ec).generic_string ();
+        if (it->is_regular_file (ec))
+        {
+            const auto sz = std::filesystem::file_size (it->path (), ec);
+            const auto mt = std::filesystem::last_write_time (it->path (), ec).time_since_epoch ().count ();
+            entries.push_back (relPath + "|" + std::to_string (sz) + "|" + std::to_string (mt));
+        }
+        else
+        {
+            entries.push_back (relPath + "|dir");
+        }
+    }
+    std::sort (entries.begin (), entries.end ());
+    std::string out;
+    for (const auto& e : entries)
+        out += e + "\n";
+    return out;
+}
+
+// Test sandbox (T01): redirects runtime data to a unique temp directory, enables the test-mode
+// gate, and restores the user's clipboard, foreground window and original environment on exit.
+struct TestSandbox
+{
+    std::filesystem::path repoRoot;
+    std::filesystem::path dataDir;
+    std::filesystem::path cacheDir;
+    std::string realConfigBefore;
+    std::string realCacheBefore;
+    bool hadTestMode = false;
+    std::wstring prevTestMode;
+    bool hadDataDir = false;
+    std::wstring prevDataDir;
+    HWND prevForeground = nullptr;
+    struct ClipItem
+    {
+        UINT format = 0;
+        std::string bytes;
+    };
+    std::vector<ClipItem> clipboard;
+    bool clipboardSaved = false;
+
+    explicit TestSandbox (const std::filesystem::path& root) : repoRoot (root)
+    {
+        wchar_t tmp[MAX_PATH + 1] = {};
+        const DWORD n = GetTempPathW (MAX_PATH, tmp);
+        std::wstring tempRoot (tmp, n);
+        if (tempRoot.empty ())
+            tempRoot = (repoRoot / L"build" / L"tmp").wstring () + L"\\";
+        dataDir = std::filesystem::path (tempRoot) /
+                  (L"netmusic-editortest-" + std::to_wstring (GetCurrentProcessId ()) + L"-" +
+                   std::to_wstring (GetTickCount64 ()));
+        cacheDir = dataDir / L"cache";
+        std::error_code ec;
+        std::filesystem::create_directories (dataDir, ec);
+
+        realConfigBefore = ReadFileBytes (repoRoot / L".runtime" / L"config.json");
+        realCacheBefore = CacheFingerprint (repoRoot / L".runtime" / L"cache");
+
+        prevForeground = GetForegroundWindow ();
+        SaveClipboard ();
+
+        prevTestMode = EnvValueWide (L"NETMUSIC_EDITOR_TEST");
+        hadTestMode = ! prevTestMode.empty ();
+        prevDataDir = EnvValueWide (L"NETMUSIC_DATA_DIR");
+        hadDataDir = ! prevDataDir.empty ();
+
+        SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", L"1");
+        SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", dataDir.wstring ().c_str ());
+    }
+
+    ~TestSandbox ()
+    {
+        if (hadTestMode)
+            SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", prevTestMode.c_str ());
+        else
+            SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", nullptr);
+        if (hadDataDir)
+            SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", prevDataDir.c_str ());
+        else
+            SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", nullptr);
+        RestoreClipboard ();
+        if (prevForeground && IsWindow (prevForeground))
+        {
+            const DWORD fgThread = GetWindowThreadProcessId (prevForeground, nullptr);
+            const DWORD myThread = GetCurrentThreadId ();
+            const bool attach = fgThread != 0 && fgThread != myThread;
+            if (attach)
+                AttachThreadInput (myThread, fgThread, TRUE);
+            SetForegroundWindow (prevForeground);
+            if (attach)
+                AttachThreadInput (myThread, fgThread, FALSE);
+        }
+        std::error_code ec;
+        std::filesystem::remove_all (dataDir, ec);
+    }
+
+    static std::wstring EnvValueWide (const wchar_t* name)
+    {
+        wchar_t buf[4096] = {};
+        const DWORD n = GetEnvironmentVariableW (name, buf, 4096);
+        if (n == 0 || n >= 4096)
+            return {};
+        return std::wstring (buf, n);
+    }
+
+    void SaveClipboard ()
+    {
+        if (! OpenClipboard (nullptr))
+            return;
+        clipboard.clear ();
+        UINT fmt = 0;
+        while ((fmt = EnumClipboardFormats (fmt)) != 0)
+        {
+            // Only the formats this test overwrites (clipboard text and CF_HDROP) are snapshotted.
+            if (fmt != CF_UNICODETEXT && fmt != CF_TEXT && fmt != CF_HDROP)
+                continue;
+            HANDLE h = GetClipboardData (fmt);
+            if (! h)
+                continue;
+            const SIZE_T size = GlobalSize (h);
+            if (size == 0)
+                continue;
+            const void* ptr = GlobalLock (h);
+            if (! ptr)
+                continue;
+            ClipItem item;
+            item.format = fmt;
+            item.bytes.assign (static_cast<const char*> (ptr), size);
+            GlobalUnlock (h);
+            clipboard.push_back (std::move (item));
+        }
+        clipboardSaved = true;
+        CloseClipboard ();
+    }
+
+    void RestoreClipboard ()
+    {
+        if (! clipboardSaved)
+            return;
+        if (! OpenClipboard (nullptr))
+            return;
+        EmptyClipboard ();
+        for (const auto& item : clipboard)
+        {
+            HGLOBAL h = GlobalAlloc (GMEM_MOVEABLE | GMEM_ZEROINIT, item.bytes.size ());
+            if (! h)
+                continue;
+            if (void* dst = GlobalLock (h))
+            {
+                std::memcpy (dst, item.bytes.data (), item.bytes.size ());
+                GlobalUnlock (h);
+                if (! SetClipboardData (item.format, h))
+                    GlobalFree (h);
+            }
+            else
+            {
+                GlobalFree (h);
+            }
+        }
+        CloseClipboard ();
+    }
+};
+
 } // namespace
 
 int main ()
@@ -263,6 +454,10 @@ int main ()
         LocalFree (argv);
     pluginPath = std::filesystem::absolute (pluginPath);
     std::printf ("[editortest] plugin: %s\n", WideToUtf8 (pluginPath.wstring ()).c_str ());
+
+    // Isolated runtime data dir + test-mode gate (T01): the real .runtime/config.json and cache
+    // tree are never read or written by the test; clipboard and foreground are restored on exit.
+    TestSandbox sandbox (repoRoot);
 
     const std::filesystem::path logPath = repoRoot / L"build" / L"editortest-bridge.log";
     std::error_code ec;
@@ -759,7 +954,7 @@ int main ()
     // starting an OLE drag; a press-and-move past SM_CXDRAG/SM_CYDRAG still enters drag mode.
     if (children.host)
     {
-        const std::filesystem::path previewDir = repoRoot / L".runtime" / L"cache" / L"186016";
+        const std::filesystem::path previewDir = sandbox.cacheDir / L"186016";
         const std::filesystem::path previewFile = previewDir / L"周杰伦 - 晴天.flac";
         const bool previewExisted = std::filesystem::exists (previewFile, ec);
         if (! previewExisted)
@@ -802,26 +997,44 @@ int main ()
         }
     }
 
-    // UI zoom stepper: +10% rescales layout and native controls; restored without persisting.
-    if (children.host && children.linkEdit)
+    // UI zoom stepper: a step rescales layout and native controls, restored without persisting.
+    // Expectations are derived from the initial layout line and the initial configured zoom so the
+    // test stays valid when the real user config is not at 100%.
+    if (children.host && children.linkEdit && layoutWidth > 0 && layoutHeight > 0)
     {
-        SendMessageW (children.host, kMsgZoom, 1, 0);
+        const int initialZoom = ReadConfigZoom (sandbox.dataDir / L"config.json");
+        const int deltaSteps = initialZoom + 10 <= 150 ? 1 : -1;
+        const int zoomed = initialZoom + deltaSteps * 10;
+        const auto expectedLayout = [&] (int zoom) {
+            const long long w = static_cast<long long> (std::llround (static_cast<double> (layoutWidth) *
+                                                                      static_cast<double> (initialZoom) /
+                                                                      static_cast<double> (zoom)));
+            const long long h = static_cast<long long> (std::llround (static_cast<double> (layoutHeight) *
+                                                                      static_cast<double> (initialZoom) /
+                                                                      static_cast<double> (zoom)));
+            return std::to_string (w) + "x" + std::to_string (h);
+        };
+        SendMessageW (children.host, kMsgZoom, deltaSteps, 0);
         PumpFor (80);
-        const std::string zoomLine = LastLineFor (readLog (), "event=zoom value=110");
-        check (! zoomLine.empty (), "zoom +10% logs event=zoom value=110");
+        const std::string zoomLine = LastLineFor (readLog (), "event=zoom value=" + std::to_string (zoomed));
+        check (! zoomLine.empty (), "zoom step logs event=zoom with the new zoom value");
         RECT linkRc {};
         GetWindowRect (children.linkEdit, &linkRc);
         const int zoomedH = static_cast<int> (linkRc.bottom - linkRc.top);
-        check (zoomedH >= 32, "zoom 110% scales native controls (URL EDIT taller)");
-        check (zoomLine.find ("layout=713x510") != std::string::npos, "zoom 110% rescales layout (713x510 DIP)");
-        std::printf ("[editortest] zoom 110%%: %s\n", zoomLine.c_str ());
-        SendMessageW (children.host, kMsgZoom, -1, 0);
+        check (deltaSteps > 0 ? zoomedH >= 32 : zoomedH > 0, "zoom step scales native controls");
+        const std::string expectedZoomed = "layout=" + expectedLayout (zoomed);
+        check (zoomLine.find (expectedZoomed) != std::string::npos,
+               "zoom step rescales the layout to the expected DIP size");
+        std::printf ("[editortest] zoom %d%%: %s (expected %s)\n", zoomed, zoomLine.c_str (),
+                     expectedZoomed.c_str ());
+        SendMessageW (children.host, kMsgZoom, -deltaSteps, 0);
         PumpFor (80);
-        const std::string backLine = LastLineFor (readLog (), "event=zoom value=100");
-        check (backLine.find ("layout=784x561") != std::string::npos,
-               "zoom restored to 100% (layout back to 784x561 DIP)");
-        const std::string cfgBytes = ReadFileBytes (repoRoot / L".runtime" / L"config.json");
-        check (cfgBytes.find ("\"zoom\": 110") == std::string::npos,
+        const std::string backLine = LastLineFor (readLog (), "event=zoom value=" + std::to_string (initialZoom));
+        const std::string expectedBack = "layout=" + expectedLayout (initialZoom);
+        check (backLine.find (expectedBack) != std::string::npos,
+               "zoom restored to the initial value and layout");
+        const std::string cfgBytes = ReadFileBytes (sandbox.dataDir / L"config.json");
+        check (cfgBytes.find ("\"zoom\": " + std::to_string (zoomed)) == std::string::npos,
                "zoom test hook does not persist into config.json");
     }
 
@@ -829,7 +1042,7 @@ int main ()
     // button (clipboard text + log). The synthetic track is 120 BPM in C major.
     if (children.host)
     {
-        const std::filesystem::path beatDir = repoRoot / L".runtime" / L"cache" / L"_editortest_beat";
+        const std::filesystem::path beatDir = sandbox.cacheDir / L"_editortest_beat";
         const std::filesystem::path beatWav = beatDir / L"beat-120-c-major.wav";
         std::filesystem::remove_all (beatDir, ec);
         check (TestWav::Write (beatWav, 120.0, 0, false, 16.0), "synthetic 120 BPM C major WAV generated");
@@ -910,7 +1123,7 @@ int main ()
     // confirmed-cookie persistence path (config.json is restored afterwards).
     if (children.host)
     {
-        const std::filesystem::path cfgPath = repoRoot / L".runtime" / L"config.json";
+        const std::filesystem::path cfgPath = sandbox.dataDir / L"config.json";
         std::error_code cfgEc;
         const bool hadConfig = std::filesystem::exists (cfgPath, cfgEc);
         const std::string cfgBefore = ReadFileBytes (cfgPath);
@@ -1048,7 +1261,7 @@ int main ()
     }
 
     // OLE drag data object: CF_HDROP must expose the cached audio absolute path.
-    const std::filesystem::path cacheRoot = repoRoot / L".runtime" / L"cache";
+    const std::filesystem::path cacheRoot = sandbox.cacheDir;
     const std::filesystem::path dragDir = cacheRoot / L"_editortest";
     const std::filesystem::path dragFile = dragDir / L"editortest - drag.mp3";
     std::filesystem::remove_all (dragDir, ec);
@@ -1116,6 +1329,105 @@ int main ()
     ctrl->release ();
     comp->terminate ();
     comp->release ();
+
+    // Production-mode gate: without NETMUSIC_EDITOR_TEST the test-only window messages must be
+    // ignored (config untouched, no UI state change, malformed payloads rejected safely).
+    {
+        SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", nullptr);
+        const std::filesystem::path prodCfgPath = sandbox.dataDir / L"config.json";
+        const std::string prodConfig =
+            "{\n  \"cookie\": \"MUSIC_U=music-u-editor-real; __csrf=real-csrf\",\n  \"quality\": \"lossless\",\n"
+            "  \"font\": \"\",\n  \"zoom\": 100\n}\n";
+        WriteTextFile (prodCfgPath, prodConfig);
+        const std::string snapBeforeProd = ReadFileBytes (snapshotPath);
+        const size_t logBeforeProd = readLog ().size ();
+
+        HWND prodHost = CreateWindowExW (0, L"NetmusicEditorTestHost", L"Netmusic prod gate", WS_OVERLAPPEDWINDOW,
+                                         CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr,
+                                         GetModuleHandleW (nullptr), nullptr);
+        IComponent* prodComp = nullptr;
+        if (prodHost)
+            factory->createInstance (audioUid, IComponent::iid, reinterpret_cast<void**> (&prodComp));
+        IEditController* prodCtrl = nullptr;
+        IPlugView* prodView = nullptr;
+        if (prodComp)
+        {
+            prodComp->initialize (nullptr);
+            prodComp->queryInterface (IEditController::iid, reinterpret_cast<void**> (&prodCtrl));
+            if (prodCtrl)
+                prodView = prodCtrl->createView ("editor");
+        }
+        const bool prodAttached =
+            prodHost && prodView && prodView->attached (prodHost, kPlatformTypeHWND) == kResultOk;
+        check (prodAttached, "production-gate: editor view attaches without test mode");
+        if (prodAttached)
+        {
+            PumpFor (400);
+            ChildInfo prodChildren = CollectChildren (prodHost);
+            check (prodChildren.host != nullptr, "production-gate: native UI host window created");
+            if (prodChildren.host)
+            {
+                SendMessageW (prodChildren.host, kMsgQrTest, 4, 0); // old fake-cookie hook
+                SendMessageW (prodChildren.host, kMsgQrTest, 1,
+                              reinterpret_cast<LPARAM> (L"4aa71c2e-506e-45d6-8251-a93bbaf70277"));
+                SendMessageW (prodChildren.host, kMsgZoom, 1, 0);
+                SendMessageW (prodChildren.host, kMsgPage, 1, 0);
+                SendMessageW (prodChildren.host, kMsgPreviewTrack, 1, 0);
+                SendMessageW (prodChildren.host, kMsgBeatTest, 1, 0);
+                SendMessageW (prodChildren.host, kMsgOpenSettings, 1, 0);
+                SendMessageW (prodChildren.host, kMsgSnapshot, 0, 0);
+                SendMessageW (prodChildren.host, kMsgWorker, 0, 0); // malformed: null payload
+                SendMessageW (prodChildren.host, kMsgQr, 0, 0);     // malformed: null payload
+                PumpFor (200);
+                const std::string prodCfgAfter = ReadFileBytes (prodCfgPath);
+                check (prodCfgAfter == prodConfig,
+                       "production-gate: test hooks leave config.json untouched (no fake cookie)");
+                check (ReadFileBytes (snapshotPath) == snapBeforeProd,
+                       "production-gate: snapshot message ignored (no side effects)");
+                std::string prodTail;
+                {
+                    const std::string fullLog = readLog ();
+                    if (fullLog.size () > logBeforeProd)
+                        prodTail = fullLog.substr (logBeforeProd);
+                }
+                check (prodTail.find ("event=qr-login") == std::string::npos,
+                       "production-gate: QR test hook does not log a login");
+                check (prodTail.find ("event=page value=1") == std::string::npos,
+                       "production-gate: page hook does not switch pages");
+                check (prodTail.find ("event=zoom") == std::string::npos,
+                       "production-gate: zoom hook does not change zoom");
+                check (prodTail.find ("event=snapshot") == std::string::npos,
+                       "production-gate: snapshot hook does not write a snapshot");
+                ChildInfo prodChildrenAfter = CollectChildren (prodHost);
+                check (prodChildrenAfter.visibleCookieEdits == 0,
+                       "production-gate: settings drawer did not open");
+            }
+        }
+        if (prodView)
+        {
+            prodView->removed ();
+            prodView->release ();
+        }
+        if (prodCtrl)
+            prodCtrl->release ();
+        if (prodComp)
+        {
+            prodComp->terminate ();
+            prodComp->release ();
+        }
+        if (prodHost)
+            DestroyWindow (prodHost);
+        std::error_code prodEc;
+        std::filesystem::remove (prodCfgPath, prodEc);
+        SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", L"1");
+    }
+
+    // The real user data (config.json + cache tree) must be byte-identical after the isolated run.
+    check (ReadFileBytes (repoRoot / L".runtime" / L"config.json") == sandbox.realConfigBefore,
+           "real .runtime/config.json is unchanged by the isolated test run");
+    check (CacheFingerprint (repoRoot / L".runtime" / L"cache") == sandbox.realCacheBefore,
+           "real .runtime/cache is unchanged by the isolated test run");
+
     factory->release ();
     exitDll ();
     DestroyWindow (hwnd);

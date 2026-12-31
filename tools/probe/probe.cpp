@@ -89,6 +89,9 @@ int main (int argc, char** argv)
     std::printf ("[probe] classes=%d\n", numClasses);
     TUID audioClassUid {};
     bool foundAudioClass = false;
+    char audioClassName[128] = {};
+    char audioSubCategories[128] = {};
+    char audioVersion[128] = {};
     for (int32 i = 0; i < numClasses; ++i)
     {
         PClassInfo ci {};
@@ -108,11 +111,26 @@ int main (int argc, char** argv)
         {
             std::memcpy (audioClassUid, ci.cid, sizeof (TUID));
             foundAudioClass = true;
+            std::strncpy (audioClassName, ci.name, sizeof audioClassName - 1);
+            std::strncpy (audioSubCategories, ci2.subCategories, sizeof audioSubCategories - 1);
+            std::strncpy (audioVersion, ci2.version, sizeof audioVersion - 1);
         }
     }
     check (foundAudioClass, "found an audio effect class");
     if (!foundAudioClass)
         return 4;
+
+    // Fixed identity (AGENTS.md "身份信息（勿改）"): hosts cache plugins by UID and name.
+    // FUID(0x9C4F1A27, 0x7B3E4D52, 0x8A61C0D9, 0xE243B7F1) as stored by FUID::from4Int on Windows
+    // (COM_COMPATIBLE=1), i.e. the TUID bytes hosts compare against.
+    static const unsigned char kExpectedUid[16] = {0x27, 0x1A, 0x4F, 0x9C, 0x3E, 0x7B, 0x52, 0x4D,
+                                                  0x8A, 0x61, 0xC0, 0xD9, 0xE2, 0x43, 0xB7, 0xF1};
+    check (std::strcmp (fi.vendor, "G1oow") == 0, "factory vendor is G1oow");
+    check (std::strcmp (audioClassName, "Netmusic") == 0, "audio effect class name is Netmusic");
+    check (std::memcmp (audioClassUid, kExpectedUid, sizeof (TUID)) == 0,
+           "audio effect UID is 9C4F1A27-7B3E4D52-8A61-C0D9E243B7F1");
+    check (std::strcmp (audioSubCategories, "Fx") == 0, "audio effect subCategories is Fx");
+    check (std::strcmp (audioVersion, "0.1.0") == 0, "audio effect version is 0.1.0");
 
     IComponent* comp = nullptr;
     tresult r = factory->createInstance (audioClassUid, IComponent::iid,

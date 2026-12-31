@@ -45,6 +45,11 @@ ParseResult ParseShareText (const std::wstring& text);
 
 std::wstring ApiHeaders (const Config& config);
 
+// Effective API base. DEFAULT is https://music.163.com. The NETMUSIC_API_BASE override is
+// honored only while the test-mode gate NETMUSIC_EDITOR_TEST=1 is set and it points to a
+// local loopback http:// host; production always ignores the variable.
+std::wstring ApiBaseUrl ();
+
 bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring& error);
 bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::wstring& error);
 
