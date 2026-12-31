@@ -2748,12 +2748,99 @@ int main ()
             }
             return ok;
         };
+        // Candidate-window open flag must protect Backspace even when GCS_COMPSTR is empty.
+        SetWindowTextW (children.linkEdit, L"cand");
+        SendMessageW (children.linkEdit, EM_SETSEL, 4, 4);
+        SetActiveWindow (hwnd);
+        SetFocus (children.linkEdit);
+        SendMessageW (children.linkEdit, WM_IME_NOTIFY, IMN_CHANGECANDIDATE, 0);
+        const LRESULT candHookBack = SendMessageW (children.host, kMsgHookKeyTest, VK_BACK, 1);
+        SendMessageW (children.linkEdit, WM_KEYDOWN, VK_BACK, 1); // consumes pass-through token, no text edit
+        const std::wstring candDuringText = getTextW (children.linkEdit);
+        SendMessageW (children.linkEdit, WM_IME_NOTIFY, IMN_CLOSECANDIDATE, 0);
+        const LRESULT candClosedHookBack = SendMessageW (children.host, kMsgHookKeyTest, VK_BACK, 1);
+        check (candHookBack == 0 && candDuringText == L"cand" && candClosedHookBack == 1 &&
+                   getTextW (children.linkEdit) == L"can",
+               "T11: open IME candidate window (empty compstr) passes Backspace through until closed");
+
+        auto pumpClean = [&] () // pump without host TranslateAccelerator to observe WM_CHAR effects
+        {
+            MSG pm {};
+            while (PeekMessageW (&pm, nullptr, 0, 0, PM_REMOVE))
+            {
+                TranslateMessage (&pm);
+                DispatchMessageW (&pm);
+            }
+        };
+        auto subclassKeyLoop = [&] (HWND target, WPARAM vk)
+        {
+            MSG m {};
+            m.hwnd = target;
+            m.message = WM_KEYDOWN;
+            m.wParam = vk;
+            m.lParam = 1;
+            m.time = GetTickCount ();
+            GetCursorPos (&m.pt);
+            TranslateMessage (&m);
+            DispatchMessageW (&m);
+            pumpClean ();
+        };
         SetActiveWindow (hwnd);
         SetWindowTextW (children.linkEdit, L"compose");
         SendMessageW (children.linkEdit, EM_SETSEL, 7, 7);
         SetFocus (children.linkEdit);
         check (runImeCase (children.linkEdit, deliverKey),
                "T11: IME composing Backspace/Enter on URL EDIT are not swallowed/replayed by hook");
+
+        // Real-loop order: hook runs pre-TranslateMessage while composing; the IME consumes the key
+        // during TranslateMessage (composition ends before DispatchMessage); SubclassProc must still
+        // honor the hook's pass-through decision instead of re-checking IsImeComposing and replaying.
+        auto runImeCommitThenDispatch = [&] (HWND target, WPARAM vk) -> bool {
+            HIMC himc = ImmCreateContext ();
+            HIMC emptyImc = ImmCreateContext ();
+            if (! himc || ! emptyImc)
+            {
+                if (himc) ImmDestroyContext (himc);
+                if (emptyImc) ImmDestroyContext (emptyImc);
+                return false;
+            }
+            HIMC oldImc = ImmAssociateContext (target, himc);
+            ImmSetOpenStatus (himc, TRUE);
+            wchar_t comp[] = L"ni";
+            ImmSetCompositionStringW (himc, SCS_SETSTR, comp, 4, nullptr, 0);
+            SendMessageW (target, WM_IME_STARTCOMPOSITION, 0, 0);
+            SendMessageW (target, WM_IME_COMPOSITION, GCS_COMPSTR, 0);
+            SetWindowTextW (target, L"keep");
+            SendMessageW (target, EM_SETSEL, 4, 4);
+            SetActiveWindow (hwnd);
+            SetFocus (target);
+            const bool focusedOk = GetFocus () == target;
+            const LONG compBeforeHook = ImmGetCompositionStringW (himc, GCS_COMPSTR, nullptr, 0);
+            gAccelHits = 0;
+            const size_t logBefore = readLog ().size ();
+            const LRESULT hookRet = SendMessageW (children.host, kMsgHookKeyTest, vk, 1);
+            ImmAssociateContext (target, emptyImc);
+            ImmDestroyContext (himc);
+            SendMessageW (target, WM_IME_ENDCOMPOSITION, 0, 0);
+            MSG km {};
+            km.hwnd = target;
+            km.message = WM_KEYDOWN;
+            km.wParam = vk;
+            km.lParam = 1;
+            DispatchMessageW (&km);
+            pumpClean ();
+            const std::wstring afterText = getTextW (target);
+            const bool noResolve = readLog ().substr (logBefore).find ("event=resolve-start") == std::string::npos;
+            const bool noNewline = target != cookieCtl || SendMessageW (target, EM_GETLINECOUNT, 0, 0) == 1;
+            ImmAssociateContext (target, oldImc);
+            ImmDestroyContext (emptyImc);
+            return focusedOk && compBeforeHook > 0 && hookRet == 0 && afterText == L"keep" && noResolve &&
+                   noNewline && gAccelHits == 0;
+        };
+        check (runImeCommitThenDispatch (children.linkEdit, VK_BACK) &&
+                   runImeCommitThenDispatch (children.linkEdit, VK_RETURN),
+               "T11: after IME consumes Backspace/Enter during TranslateMessage, URL EDIT does not replay");
+
         SetWindowTextW (children.linkEdit, L"abcd");
         SendMessageW (children.linkEdit, EM_SETSEL, 4, 4);
         SetActiveWindow (hwnd);
@@ -2763,6 +2850,26 @@ int main ()
         deliverKey (children.linkEdit, VK_BACK, 1);
         check (refocusedLink && getTextW (children.linkEdit) == L"abc" && gAccelHits == 0,
                "T11: after IME composition ends, non-composing Backspace protection works again");
+
+        SetWindowTextW (children.linkEdit, L"abcd");
+        SendMessageW (children.linkEdit, EM_SETSEL, 4, 4);
+        SetFocus (children.linkEdit);
+        subclassKeyLoop (children.linkEdit, VK_BACK);
+        check (getTextW (children.linkEdit) == L"abc",
+               "T11: subclass-loop non-composing Backspace deletes once (no duplicate WM_CHAR)");
+
+        SetWindowTextW (children.linkEdit, L"abc");
+        SendMessageW (children.linkEdit, EM_SETSEL, 3, 3);
+        SetFocus (children.linkEdit);
+        const size_t subEnterLogBefore = readLog ().size ();
+        subclassKeyLoop (children.linkEdit, VK_RETURN);
+        PumpFor (300);
+        const std::string subEnterLog = readLog ().substr (subEnterLogBefore);
+        const size_t firstResolve = subEnterLog.find ("event=resolve-start");
+        check (firstResolve != std::string::npos &&
+                   subEnterLog.find ("event=resolve-start", firstResolve + 1) == std::string::npos &&
+                   getTextW (children.linkEdit) == L"abc",
+               "T11: subclass-loop non-composing URL Enter triggers resolve once and inserts no newline");
 
         SendMessageW (children.host, kMsgOpenSettings, 1, 0);
         PumpFor (500);
@@ -2774,11 +2881,19 @@ int main ()
             SetFocus (cookieCtl);
             check (runImeCase (cookieCtl, deliverKey),
                    "T11: IME composing Backspace/Enter on Cookie EDIT do not insert newline or delete char");
+            check (runImeCommitThenDispatch (cookieCtl, VK_BACK) &&
+                       runImeCommitThenDispatch (cookieCtl, VK_RETURN),
+                   "T11: after IME consumes Backspace/Enter during TranslateMessage, Cookie EDIT does not replay");
             SetWindowTextW (cookieCtl, L"ab");
             SendMessageW (cookieCtl, EM_SETSEL, 2, 2);
-            SendMessageW (cookieCtl, WM_KEYDOWN, VK_RETURN, 0);
-            check (SendMessageW (cookieCtl, EM_GETLINECOUNT, 0, 0) == 2,
-                   "T11: non-composing Cookie Enter inserts newline through shared action");
+            SetActiveWindow (hwnd);
+            SetFocus (cookieCtl);
+            subclassKeyLoop (cookieCtl, VK_RETURN);
+            const bool cookieEnterOnce = SendMessageW (cookieCtl, EM_GETLINECOUNT, 0, 0) == 2 &&
+                                         GetWindowTextLengthW (cookieCtl) == 4;
+            subclassKeyLoop (cookieCtl, VK_BACK);
+            check (cookieEnterOnce && getTextW (cookieCtl) == L"ab",
+                   "T11: non-composing Cookie Enter/Backspace through subclass loop act exactly once");
             SetWindowTextW (cookieCtl, origCookieText.c_str ());
         }
         SendMessageW (children.host, kMsgOpenSettings, 0, 0);
@@ -2841,10 +2956,8 @@ int main ()
             if (bmp)
             {
                 HGDIOBJ oldB = SelectObject (mem, bmp);
-                HBRUSH white = CreateSolidBrush (RGB (255, 255, 255));
                 RECT rc {0, 0, 32, 32};
-                FillRect (mem, &rc, white);
-                DeleteObject (white);
+                FillRect (mem, &rc, static_cast<HBRUSH> (GetStockObject (WHITE_BRUSH)));
                 DRAWITEMSTRUCT disOwn {};
                 disOwn.CtlType = ODT_COMBOBOX;
                 disOwn.CtlID = 103;
@@ -2854,8 +2967,7 @@ int main ()
                 disOwn.rcItem = {0, 0, 32, 32};
                 const LRESULT ownDrawR = SendMessageW (children.host, WM_DRAWITEM, 0, reinterpret_cast<LPARAM> (&disOwn));
 
-                FillRect (mem, &rc, white);
-                DeleteObject (white);
+                FillRect (mem, &rc, static_cast<HBRUSH> (GetStockObject (WHITE_BRUSH)));
                 DRAWITEMSTRUCT disForeign = disOwn;
                 disForeign.hwndItem = children.host;
                 disForeign.CtlID = 9999;

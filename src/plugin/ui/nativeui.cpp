@@ -1448,6 +1448,10 @@ struct NativeUi::Impl
     bool comboExpandedFont = false;
     bool pendingLinkFocus = false; // scrim click on the URL box focuses the EDIT once the drawer is gone
     float pendingLinkX = 0.f;
+    HWND imePassThroughHwnd = nullptr;
+    WPARAM imePassThroughVk = 0;
+    bool imeCandOpenLink = false;
+    bool imeCandOpenCookie = false;
     float pendingLinkY = 0.f;
     HFONT fontUi = nullptr;
     HFONT fontMono = nullptr;
@@ -1992,18 +1996,26 @@ struct NativeUi::Impl
         }
     }
 
-    static bool IsImeComposing (HWND edit)
+    bool IsImeComposing (HWND edit) const
     {
         if (! edit)
             return false;
-        HIMC himc = ImmGetContext (edit);
-        if (! himc)
-            return false;
-        const LONG compLen = ImmGetCompositionStringW (himc, GCS_COMPSTR, nullptr, 0);
-        const LONG attrLen = ImmGetCompositionStringW (himc, GCS_COMPATTR, nullptr, 0);
-        const DWORD candBytes = ImmGetCandidateListW (himc, 0, nullptr, 0);
-        ImmReleaseContext (edit, himc);
-        return compLen > 0 || attrLen > 0 || candBytes > 0;
+        bool active = (edit == editLink && imeCandOpenLink) || (edit == editCookie && imeCandOpenCookie);
+        if (HIMC himc = ImmGetContext (edit))
+        {
+            const LONG compLen = ImmGetCompositionStringW (himc, GCS_COMPSTR, nullptr, 0);
+            const LONG attrLen = ImmGetCompositionStringW (himc, GCS_COMPATTR, nullptr, 0);
+            const DWORD candBytes = ImmGetCandidateListW (himc, 0, nullptr, 0);
+            ImmReleaseContext (edit, himc);
+            active = active || compLen > 0 || attrLen > 0 || candBytes > 0;
+        }
+        return active;
+    }
+
+    void ClearImePassThrough ()
+    {
+        imePassThroughHwnd = nullptr;
+        imePassThroughVk = 0;
     }
 
     bool ExecuteEditShortcut (HWND target, EditShortcut action, WPARAM vk, LPARAM lp, bool fromHook)
@@ -2029,7 +2041,9 @@ struct NativeUi::Impl
             SendMessageW (target, WM_UNDO, 0, 0);
             return true;
         case EditShortcut::Backspace:
-            if (IsImeComposing (target))
+            // Only the hook (pre-TranslateMessage, having swallowed the key-down) may synthesize
+            // WM_CHAR; on the subclass path TranslateMessage has already queued it once.
+            if (! fromHook || IsImeComposing (target))
                 return false;
             SendMessageW (target, WM_CHAR, L'\b', 1);
             return true;
@@ -2046,10 +2060,18 @@ struct NativeUi::Impl
             if (IsImeComposing (target))
                 return false;
             if (target == editCookie)
+            {
+                if (! fromHook)
+                    return false; // native EDIT handles TranslateMessage's WM_CHAR '\r' once
                 SendMessageW (target, WM_CHAR, L'\r', 1);
-            else if (target == editLink && hwnd)
+                return true;
+            }
+            if (target == editLink && hwnd)
+            {
                 PostMessageW (hwnd, kMsgLinkEnter, 0, 0);
-            return true;
+                return true;
+            }
+            return false;
         default:
             return false;
         }
@@ -3384,6 +3406,9 @@ LRESULT CALLBACK NativeUi::Impl::KeyboardHookProc (int code, WPARAM wp, LPARAM l
 {
     if (code == HC_ACTION && (lp & 0x80000000LL) == 0)
     {
+        for (Impl* candidate : HookOwners ())
+            if (candidate)
+                candidate->ClearImePassThrough ();
         const HWND focus = GetFocus ();
         Impl* owner = nullptr;
         if (focus)
@@ -3399,8 +3424,20 @@ LRESULT CALLBACK NativeUi::Impl::KeyboardHookProc (int code, WPARAM wp, LPARAM l
         }
         // Shared shortcut decision/execution with SubclassProc; modifier state comes only from
         // the synchronous thread key state (GetKeyState), never from manually tracked booleans.
-        if (owner && owner->HandleEditShortcutForFocus (focus, wp, lp, true))
-            return 1; // swallow so the host's accelerator/hotkey pass never receives the key-down
+        if (owner)
+        {
+            if ((wp == VK_BACK || wp == VK_RETURN) && (GetKeyState (VK_CONTROL) & 0x8000) == 0 &&
+                (GetKeyState (VK_MENU) & 0x8000) == 0 && owner->IsImeComposing (focus))
+            {
+                // TranslateMessage lets the IME consume the key and end composition before
+                // DispatchMessage runs SubclassProc; remember the pass-through decision once.
+                owner->imePassThroughHwnd = focus;
+                owner->imePassThroughVk = wp;
+                return CallNextHookEx (HookHandle (), code, wp, lp);
+            }
+            if (owner->HandleEditShortcutForFocus (focus, wp, lp, true))
+                return 1; // swallow so the host's accelerator/hotkey pass never receives the key-down
+        }
     }
     return CallNextHookEx (HookHandle (), code, wp, lp);
 }
@@ -5832,6 +5869,13 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
 
     if ((isLink || isCookie) && msg == WM_KEYDOWN)
     {
+        if (self->imePassThroughHwnd == hwnd && self->imePassThroughVk == wp)
+        {
+            self->ClearImePassThrough ();
+            return 0; // IME already consumed this key before TranslateMessage; never replay it.
+        }
+        if (self->imePassThroughHwnd)
+            self->ClearImePassThrough (); // never carry an unmatched token across another key
         if (wp == VK_ESCAPE)
         {
             self->HandleEscape ();
@@ -5867,8 +5911,8 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
                 CallWindowProcW (old, hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM> (dc),
                                  PRF_CLIENT | PRF_ERASEBKGND);
             self->PaintLinkPlaceholder (dc);
-            EndPaint (hwnd, &ps);
         }
+        EndPaint (hwnd, &ps);
         return 0;
     }
     if (isLink && msg == WM_PASTE)
@@ -5897,8 +5941,29 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
     {
         self->ExpandCombo (hwnd);
     }
+    if ((isLink || isCookie) && msg == WM_IME_NOTIFY)
+    {
+        if (wp == IMN_CHANGECANDIDATE)
+        {
+            if (isLink) { self->imeCandOpenLink = true; } else { self->imeCandOpenCookie = true; }
+        }
+        else if (wp == IMN_CLOSECANDIDATE)
+        {
+            if (isLink) { self->imeCandOpenLink = false; } else { self->imeCandOpenCookie = false; }
+        }
+    }
+    if ((isLink || isCookie) && msg == WM_IME_ENDCOMPOSITION)
+    {
+        if (isLink) { self->imeCandOpenLink = false; } else { self->imeCandOpenCookie = false; }
+    }
     if ((isLink || isCookie || isComboQ || isComboF) && (msg == WM_SETFOCUS || msg == WM_KILLFOCUS))
     {
+        if (msg == WM_KILLFOCUS)
+        {
+            self->ClearImePassThrough ();
+            if (isLink) { self->imeCandOpenLink = false; }
+            if (isCookie) { self->imeCandOpenCookie = false; }
+        }
         const LRESULT r = old ? CallWindowProcW (old, hwnd, msg, wp, lp) : DefWindowProcW (hwnd, msg, wp, lp);
         if (self->hwnd)
             InvalidateRect (self->hwnd, nullptr, FALSE);
