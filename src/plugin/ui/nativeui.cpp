@@ -2818,6 +2818,7 @@ struct NativeUi::Impl
     void OnLButtonDown (float x, float y);
     void OnLButtonUp (float x, float y);
     void SwitchPage (int newPage);
+    void CancelAnalysisAndReset ();
     void StartAnalysis (bool force);
     void CopyBpmAction ();
     std::wstring BpmText () const;
@@ -3478,18 +3479,7 @@ void NativeUi::Impl::ClearTrack ()
     trCached = false;
     trDowngraded = false;
     // Drop any in-flight analysis/cover work of the cleared track so its late result is ignored.
-    beatCancel = true;
-    JoinThread (beatThread);
-    beatCancel = false;
-    beatToken++;
-    beatTokenLatest = beatToken;
-    beatState = BeatState::None;
-    beatBpm = 0.0;
-    beatBpmInt = 0;
-    beatBpmFromModel = false;
-    beatKeyFromModel = false;
-    beatKey.clear ();
-    beatError.clear ();
+    CancelAnalysisAndReset ();
     StartCover (); // empty cover URL: resets the bitmap, bumps the token and joins the thread
     SyncDropTimer ();
 }
@@ -3729,7 +3719,8 @@ std::wstring NativeUi::Impl::BpmText () const
 {
     // Both the on-screen readout and the clipboard copy go through here: only a finite, positive
     // (and formattable) BPM is ever rendered as a one-decimal number.
-    if (beatState != BeatState::Done || ! std::isfinite (beatBpm) || beatBpm <= 0.0 || beatBpm >= 1000.0)
+    if (beatState != BeatState::Done || ! hasTrack || trFilePath.empty () || ! std::isfinite (beatBpm) ||
+        beatBpm <= 0.0 || beatBpm >= 1000.0)
         return {};
     wchar_t buf[32];
     std::swprintf (buf, 32, L"%.1f", beatBpm);
@@ -3774,34 +3765,37 @@ void NativeUi::Impl::SwitchPage (int newPage)
     }
 }
 
-void NativeUi::Impl::StartAnalysis (bool force)
+void NativeUi::Impl::CancelAnalysisAndReset ()
 {
-    if (! hasTrack || trFilePath.empty ())
-    {
-        beatState = BeatState::None;
-        beatBpm = 0.0;
-        beatBpmInt = 0;
-        beatBpmFromModel = false;
-        beatKeyFromModel = false;
-        beatKey.clear ();
-        beatError.clear ();
-        if (hwnd)
-            InvalidateRect (hwnd, nullptr, FALSE);
-        return;
-    }
+    // Cancel and join any in-flight analysis first, then bump the token so a late posted result
+    // (old token) is ignored by the UI handler, and clear every displayed beat field.
     beatCancel = true;
     JoinThread (beatThread);
     beatCancel = false;
     beatToken++;
-    const uint64_t token = beatToken;
-    beatTokenLatest = token;
-    beatState = BeatState::Running;
+    beatTokenLatest = beatToken;
+    beatState = BeatState::None;
     beatBpm = 0.0;
     beatBpmInt = 0;
     beatBpmFromModel = false;
     beatKeyFromModel = false;
     beatKey.clear ();
     beatError.clear ();
+}
+
+void NativeUi::Impl::StartAnalysis (bool force)
+{
+    if (! hasTrack || trFilePath.empty ())
+    {
+        CancelAnalysisAndReset ();
+        if (hwnd)
+            InvalidateRect (hwnd, nullptr, FALSE);
+        return;
+    }
+    CancelAnalysisAndReset ();
+    const uint64_t token = beatToken;
+    beatTokenLatest = token;
+    beatState = BeatState::Running;
     const std::wstring path = trFilePath;
     const HWND target = hwnd;
     Log (std::wstring (L"event=analysis-start") + (force ? L" force=1" : L""));
@@ -4477,6 +4471,7 @@ void NativeUi::Impl::ClearCacheAction ()
     Log (L"event=clearCache ok=1 removed=" + std::to_wstring (cleared.removedFiles));
     if (hasTrack)
     {
+        CancelAnalysisAndReset ();
         trFilePath.clear ();
         trCached = false;
         trDowngraded = false;
@@ -5680,18 +5675,7 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             self->trFilePath.clear ();
             self->footerStatus = L"就绪";
         }
-        self->beatCancel = true;
-        self->JoinThread (self->beatThread, L"beat");
-        self->beatCancel = false;
-        self->beatToken++;
-        self->beatTokenLatest = self->beatToken;
-        self->beatState = BeatState::None;
-        self->beatBpm = 0.0;
-        self->beatBpmInt = 0;
-        self->beatBpmFromModel = false;
-        self->beatKeyFromModel = false;
-        self->beatKey.clear ();
-        self->beatError.clear ();
+        self->CancelAnalysisAndReset ();
         self->SyncDropTimer ();
         self->SwitchPage (wp ? 1 : 0);
         if (wp && self->beatState == BeatState::None)
@@ -6568,7 +6552,7 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
         statusText = L"等待分析";
     }
     DrawUiText (gfx, rt, statusText, rBeatStatus, gfx.Format (11.5f, 400, 2 | 8), statusColor);
-    DrawUiText (gfx, rt, L"按钮把取整 BPM 写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。", rBeatHint,
+    DrawUiText (gfx, rt, L"按钮把一位小数 BPM 写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。", rBeatHint,
                 gfx.Format (10.5f, 400, 2 | 8), Pal::TextTertiary);
 
     const bool copyEnabled = done;

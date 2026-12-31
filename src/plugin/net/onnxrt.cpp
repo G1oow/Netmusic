@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <system_error>
 #include <thread>
 
 namespace Netmusic::Onnx {
@@ -19,6 +20,7 @@ HMODULE g_ortModule = nullptr;
 const OrtApi* g_api = nullptr;
 bool g_triedLoad = false;
 OrtEnv* g_env = nullptr;
+std::atomic<RunObserver> g_runObserver {nullptr};
 
 std::wstring ModuleDirImpl ()
 {
@@ -111,6 +113,11 @@ const OrtApi* Api ()
         return nullptr;
     g_api = base->GetApi (ORT_API_VERSION);
     return g_api;
+}
+
+void SetRunObserverForTest (RunObserver observer)
+{
+    g_runObserver.store (observer, std::memory_order_release);
 }
 
 std::wstring FindModel (const wchar_t* fileName)
@@ -248,12 +255,37 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
     api->ReleaseMemoryInfo (memInfo);
     if (! Check (api, status, error))
         return false;
+    // RAII holders keep every OrtValue alive / freed correctly even if allocation or thread
+    // creation throws while unwinding.
+    struct InputValueGuard
+    {
+        const OrtApi* api;
+        OrtValue* value;
+        ~InputValueGuard ()
+        {
+            if (value)
+                api->ReleaseValue (value);
+        }
+    } inputGuard {api, inputValue};
 
     const size_t outputCount = outputNames_.size ();
     std::vector<const char*> outputNamePtrs (outputCount);
     for (size_t i = 0; i < outputCount; ++i)
         outputNamePtrs[i] = outputNames_[i].c_str ();
     std::vector<OrtValue*> outputValues (outputCount, nullptr);
+    struct OutputValuesGuard
+    {
+        const OrtApi* api;
+        std::vector<OrtValue*>& values;
+        ~OutputValuesGuard ()
+        {
+            for (OrtValue* v : values)
+            {
+                if (v)
+                    api->ReleaseValue (v);
+            }
+        }
+    } outputGuard {api, outputValues};
     const char* inputNames[1] = {inputName};
     const OrtValue* inputs[1] = {inputValue};
 
@@ -272,30 +304,41 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
     } watcherGuard {runDone, watcher};
     if (cancel)
     {
-        watcher = std::thread ([api, runOptions, cancel, &runDone] () {
-            while (! runDone.load (std::memory_order_acquire))
-            {
-                if (cancel->load (std::memory_order_acquire))
+        try
+        {
+            watcher = std::thread ([api, runOptions, cancel, &runDone] () {
+                while (! runDone.load (std::memory_order_acquire))
                 {
-                    if (OrtStatus* term = api->RunOptionsSetTerminate (runOptions))
-                        api->ReleaseStatus (term);
-                    return;
+                    if (cancel->load (std::memory_order_acquire))
+                    {
+                        if (OrtStatus* term = api->RunOptionsSetTerminate (runOptions))
+                            api->ReleaseStatus (term);
+                        return;
+                    }
+                    Sleep (2);
                 }
-                Sleep (2);
-            }
-        });
+            });
+        }
+        catch (const std::system_error&)
+        {
+            error = L"无法创建推理监视线程";
+            return false;
+        }
     }
 
+    const RunObserver observer = g_runObserver.load (std::memory_order_acquire);
+    if (observer)
+        observer (true);
     status = api->Run (session, runOptions, inputNames, inputs, 1, outputNamePtrs.data (), outputCount,
                        outputValues.data ());
-    api->ReleaseValue (inputValue);
     runDone.store (true, std::memory_order_release);
     if (watcher.joinable ())
         watcher.join ();
+    if (observer)
+        observer (false);
     if (status)
     {
-        const bool cancelled = cancel && cancel->load ();
-        if (cancelled)
+        if (cancel && cancel->load ())
         {
             api->ReleaseStatus (status);
             error = L"已取消";
@@ -303,11 +346,6 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
         else
         {
             Check (api, status, error);
-        }
-        for (OrtValue* v : outputValues)
-        {
-            if (v)
-                api->ReleaseValue (v);
         }
         return false;
     }
@@ -340,11 +378,6 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
             values.assign (data, data + elements);
         outputs.push_back (std::move (values));
         shapes.push_back (std::move (dimsVec));
-    }
-    for (OrtValue* v : outputValues)
-    {
-        if (v)
-            api->ReleaseValue (v);
     }
     return ok;
 }

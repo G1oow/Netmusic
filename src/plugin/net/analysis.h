@@ -11,7 +11,7 @@ struct Result
 {
     bool ok = false;
     double bpm = 0.0;     // raw estimate, 0.01 BPM resolution
-    int bpmInt = 0;       // rounded BPM shown in the UI and copied to the clipboard
+    int bpmInt = 0;       // rounded integer BPM (diagnostics/logs; UI and clipboard show %.1f)
     int tonic = -1;       // 0 = C ... 11 = B
     bool minor = false;
     std::wstring keyName; // e.g. "C 大调" / "A 小调"

@@ -3,6 +3,7 @@
 #include "audio.h"
 #include "beatmodel.h"
 #include "keymodel.h"
+#include "onnxrt.h"
 
 #include "fetch.h"
 #include "http.h"
@@ -1722,6 +1723,23 @@ int CmdConfigTest ()
     return ok ? 0 : 1;
 }
 
+std::atomic<bool> gT08RunEntered {false};
+std::atomic<int> gT08RunEnters {0};
+std::atomic<int> gT08RunExits {0};
+
+void T08RunObserver (bool entered)
+{
+    if (entered)
+    {
+        gT08RunEnters.fetch_add (1);
+        gT08RunEntered.store (true);
+    }
+    else
+    {
+        gT08RunExits.fetch_add (1);
+    }
+}
+
 int CmdAnalyzeTest ()
 {
     bool ok = true;
@@ -1816,6 +1834,19 @@ int CmdAnalyzeTest ()
         {L"version-2", sidecarText ("120.00", "120", "0", "0", "2")},
         {L"size-mismatch", sidecarText ("120.00", "120", "0", "0", "3", "model", sizeText + "0")},
         {L"garbage-bpm", sidecarText ("120abc", "120", "0", "0")},
+        {L"duplicate-bpm",
+         "version=3\nsource=model\nsize=" + sizeText +
+             "\nbpm=nan\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
+        {L"duplicate-source",
+         "version=3\nsource=dsp\nsource=model\nsize=" + sizeText +
+             "\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
+        {L"duplicate-version",
+         "version=2\nversion=3\nsource=model\nsize=" + sizeText +
+             "\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
+        {L"nul-bpm-suffix", sidecarText (std::string ("120.00\0junk", 11), "120", "0", "0")},
+        {L"nul-size-suffix",
+         sidecarText ("120.00", "120", "0", "0", "3", "model", sizeText + std::string ("\0x", 2))},
+        {L"oversized", sidecarText ("120.00", "120", "0", "0") + std::string (5000, 'x')},
     };
     for (const BadCache& bad : badCases)
     {
@@ -1846,6 +1877,30 @@ int CmdAnalyzeTest ()
     TCheck (ok, L"t08-silence-dsp-fails", ! silentDsp.ok && ! silentDsp.cached &&
                                               silentDsp.error.find (L"安静") != std::wstring::npos);
     TCheck (ok, L"t08-silence-dsp-no-cache", ! std::filesystem::exists (silentSidecar, ec));
+
+    // --- near-silence dither (non-zero peak) and DC (non-zero RMS) are rejected too -------
+    const std::filesystem::path dither = dir / L"dither-10s.wav";
+    TCheck (ok, L"t08-dither-generated", TestWav::WriteDither (dither, 10.0));
+    const std::filesystem::path ditherSidecar = std::filesystem::path (dither.wstring () + L".analysis.txt");
+    setModels (realModels);
+    const Analysis::Result ditherModel = Analysis::AnalyzeFile (dither.wstring (), false, nullptr);
+    TCheck (ok, L"t08-dither-model-fails",
+            ! ditherModel.ok && ! ditherModel.cached && ditherModel.error.find (L"安静") != std::wstring::npos);
+    TCheck (ok, L"t08-dither-model-no-cache", ! std::filesystem::exists (ditherSidecar, ec));
+    setModels (emptyModels);
+    const Analysis::Result ditherDsp = Analysis::AnalyzeFile (dither.wstring (), false, nullptr);
+    TCheck (ok, L"t08-dither-dsp-fails",
+            ! ditherDsp.ok && ! ditherDsp.cached && ditherDsp.error.find (L"安静") != std::wstring::npos);
+    TCheck (ok, L"t08-dither-dsp-no-cache", ! std::filesystem::exists (ditherSidecar, ec));
+
+    const std::filesystem::path dc = dir / L"dc-10s.wav";
+    TCheck (ok, L"t08-dc-generated", TestWav::WriteConstant (dc, 10.0, 8000));
+    const std::filesystem::path dcSidecar = std::filesystem::path (dc.wstring () + L".analysis.txt");
+    setModels (emptyModels);
+    const Analysis::Result dcDsp = Analysis::AnalyzeFile (dc.wstring (), false, nullptr);
+    TCheck (ok, L"t08-dc-dsp-fails", ! dcDsp.ok && ! dcDsp.cached &&
+                                          dcDsp.error.find (L"安静") != std::wstring::npos);
+    TCheck (ok, L"t08-dc-dsp-no-cache", ! std::filesystem::exists (dcSidecar, ec));
 
     // --- 2 s short audio: S-KEY skips quietly (no Conv shape error), DSP key fills in -----
     setModels (realModels);
@@ -1886,28 +1941,85 @@ int CmdAnalyzeTest ()
         TCheck (ok, L"t08-bound-keymodel-runs", keyOk && tonic == 0 && ! minor);
     }
 
-    // --- cancellation: long analyses stop promptly with "已取消" --------------------------
+    // --- cancellation: ORT Run is terminated deterministically via OrtRunOptions ------------
+    Onnx::SetRunObserverForTest (T08RunObserver);
     const std::filesystem::path longWav = dir / L"long-100s.wav";
     TCheck (ok, L"t08-long-generated", TestWav::Write (longWav, 90.0, 2, false, 100.0));
     const std::filesystem::path longSidecar = std::filesystem::path (longWav.wstring () + L".analysis.txt");
-    for (int mode = 0; mode < 2; ++mode)
     {
-        setModels (mode == 0 ? realModels : emptyModels);
+        setModels (realModels);
+        gT08RunEntered.store (false);
+        gT08RunEnters.store (0);
+        gT08RunExits.store (0);
         std::atomic<bool> cancel {false};
-        // Model mode waits until Beat This! inference is under way (decode + log-mel take a few
-        // hundred ms for 100 s); the DSP path finishes in ~440 ms, so it is cancelled earlier.
-        const DWORD delayMs = mode == 0 ? 600 : 80;
-        std::thread kick ([&cancel, delayMs] () {
-            Sleep (delayMs);
+        Analysis::Result result;
+        ULONGLONG returnedAt = 0;
+        std::thread worker ([&] () {
+            result = Analysis::AnalyzeFile (longWav.wstring (), false, &cancel);
+            returnedAt = GetTickCount64 ();
+        });
+        const ULONGLONG waitStart = GetTickCount64 ();
+        while (! gT08RunEntered.load () && GetTickCount64 () - waitStart < 15000)
+            Sleep (1);
+        const bool entered = gT08RunEntered.load ();
+        const ULONGLONG cancelAt = GetTickCount64 ();
+        cancel.store (true);
+        worker.join ();
+        TCheck (ok, L"t08-cancel-ort-run-entered", entered && gT08RunEnters.load () >= 1);
+        TCheck (ok, L"t08-cancel-ort-cancelled",
+                ! result.ok && ! result.cached && result.error == L"已取消");
+        TCheck (ok, L"t08-cancel-ort-run-exited", gT08RunExits.load () == gT08RunEnters.load ());
+        TCheck (ok, L"t08-cancel-ort-fast", entered && returnedAt - cancelAt < 2000);
+        TCheck (ok, L"t08-cancel-ort-no-sidecar", ! std::filesystem::exists (longSidecar, ec));
+    }
+    {
+        Audio::Pcm pcm;
+        std::wstring decErr;
+        const bool decoded = Audio::DecodeMono (longWav.wstring (), 22050, pcm, decErr, nullptr);
+        TCheck (ok, L"t08-cancel-key-decoded", decoded);
+        gT08RunEntered.store (false);
+        gT08RunEnters.store (0);
+        gT08RunExits.store (0);
+        std::atomic<bool> cancel {false};
+        int tonic = -1;
+        bool minor = false;
+        std::wstring keyErr;
+        bool keyOk = true;
+        ULONGLONG returnedAt = 0;
+        std::thread worker ([&] () {
+            keyOk = KeyModel::EstimateKey (pcm.mono, pcm.sampleRate, tonic, minor, keyErr, &cancel);
+            returnedAt = GetTickCount64 ();
+        });
+        const ULONGLONG waitStart = GetTickCount64 ();
+        while (! gT08RunEntered.load () && GetTickCount64 () - waitStart < 15000)
+            Sleep (1);
+        const bool entered = gT08RunEntered.load ();
+        const ULONGLONG cancelAt = GetTickCount64 ();
+        cancel.store (true);
+        worker.join ();
+        TCheck (ok, L"t08-cancel-key-entered", entered);
+        TCheck (ok, L"t08-cancel-key-cancelled", ! keyOk && keyErr == L"已取消");
+        TCheck (ok, L"t08-cancel-key-exited", gT08RunExits.load () == gT08RunEnters.load ());
+        TCheck (ok, L"t08-cancel-key-fast", entered && returnedAt - cancelAt < 2000);
+    }
+    Onnx::SetRunObserverForTest (nullptr);
+
+    // --- DSP fallback cancellation loops ---------------------------------------------------
+    {
+        setModels (emptyModels);
+        std::atomic<bool> cancel {false};
+        std::atomic<ULONGLONG> cancelAt {0};
+        std::thread kick ([&] () {
+            Sleep (60);
+            cancelAt.store (GetTickCount64 ());
             cancel.store (true);
         });
-        const ULONGLONG t0 = GetTickCount64 ();
         const Analysis::Result cr = Analysis::AnalyzeFile (longWav.wstring (), false, &cancel);
-        const ULONGLONG elapsed = GetTickCount64 () - t0;
+        const ULONGLONG returnedAt = GetTickCount64 ();
         kick.join ();
-        TCheck (ok, mode == 0 ? L"t08-cancel-model" : L"t08-cancel-dsp",
-                ! cr.ok && ! cr.cached && cr.error == L"已取消");
-        TCheck (ok, mode == 0 ? L"t08-cancel-model-fast" : L"t08-cancel-dsp-fast", elapsed < 2000);
+        const ULONGLONG stopMs = cancelAt.load () > 0 ? returnedAt - cancelAt.load () : 999999;
+        TCheck (ok, L"t08-cancel-dsp", ! cr.ok && ! cr.cached && cr.error == L"已取消");
+        TCheck (ok, L"t08-cancel-dsp-fast", stopMs < 2000);
         std::filesystem::remove (longSidecar, ec);
     }
 

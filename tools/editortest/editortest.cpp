@@ -1380,7 +1380,8 @@ int main ()
             check (TestWav::Write (shortWav, 120.0, 0, false, 16.0), "T08: second WAV generated");
             const std::wstring longPath = longWav.wstring ();
             SendMessageW (children.host, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (longPath.c_str ()));
-            PumpFor (250);
+            // Wait until decode + log-mel front end are past and Beat This! inference is running.
+            PumpFor (700);
             const size_t afterStart = readLog ().size ();
             const std::wstring shortPath = shortWav.wstring ();
             const ULONGLONG t0 = GetTickCount64 ();

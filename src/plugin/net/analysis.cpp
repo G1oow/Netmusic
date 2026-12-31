@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -44,9 +45,12 @@ constexpr double kDspMaxSeconds = 240.0;
 constexpr double kMinPlausibleBpm = 20.0;
 constexpr double kMaxPlausibleBpm = 300.0;
 // Silence guards: a zero / near-zero signal must fail instead of yielding a confident-looking BPM.
+// -60 dBFS RMS (-60 dB) rejects dither / near-silence that still has a non-zero peak; the onset
+// and chroma thresholds are per-frame averages so they stay duration-independent.
 constexpr float kSilencePeak = 1e-5f;
+constexpr double kMinSignalRms = 1e-3;
 constexpr double kMinOnsetEnergyPerFrame = 0.01;
-constexpr double kMinChromaPeak = 0.01;
+constexpr double kMinChromaPeakPerFrame = 0.01;
 constexpr int kCacheVersion = 3;
 
 const wchar_t* const kTonicNames[12] = {L"C",  L"C#", L"D",  L"D#", L"E",  L"F",
@@ -212,6 +216,19 @@ bool EstimateTrack (const std::vector<float>& mono, int rate, Estimate& out, con
     if (frames < 16)
         return false;
 
+    // Loudness guard: RMS below -60 dBFS is silence / dither, not a track the DSP estimator can
+    // estimate a trustworthy tempo or key from.
+    double sumSq = 0.0;
+    for (int i = 0; i < total; ++i)
+    {
+        if (cancel && (i & 0xFFFF) == 0 && cancel->load ())
+            return false;
+        const double v = mono[static_cast<size_t> (i)];
+        sumSq += v * v;
+    }
+    if (std::sqrt (sumSq / static_cast<double> (total)) < kMinSignalRms)
+        return false;
+
     const std::vector<float> window = HannWindow (kFftSize);
     Fft fft (kFftSize);
     std::vector<float> re (kFftSize), im (kFftSize);
@@ -329,7 +346,8 @@ bool EstimateTrack (const std::vector<float>& mono, int rate, Estimate& out, con
         chromaMean += v;
     }
     chromaMean /= 12.0;
-    if (! (chromaPeak > kMinChromaPeak))
+    const int chromaFrames = (total - kChromaSize) / (kHop * 2) + 1;
+    if (chromaFrames <= 0 || ! (chromaPeak > kMinChromaPeakPerFrame * static_cast<double> (chromaFrames)))
         return false;
     double bestCorr = -2.0;
     for (int tonic = 0; tonic < 12; ++tonic)
@@ -366,13 +384,20 @@ bool EstimateTrack (const std::vector<float>& mono, int rate, Estimate& out, con
 
 bool ReadAllText (const std::filesystem::path& p, std::string& out)
 {
+    // A valid sidecar is ~120 bytes: cap the read so a corrupt / runaway file cannot allocate
+    // unbounded memory or block an analysis join on the UI thread.
+    constexpr uint64_t kMaxCacheBytes = 4096;
+    std::error_code ec;
+    const uint64_t size = std::filesystem::file_size (p, ec);
+    if (ec || size == 0 || size > kMaxCacheBytes)
+        return false;
     std::ifstream in (p, std::ios::binary);
     if (! in)
         return false;
     std::ostringstream ss;
     ss << in.rdbuf ();
     out = ss.str ();
-    return ! out.empty ();
+    return ! out.empty () && static_cast<uint64_t> (out.size ()) == size;
 }
 
 bool WriteAllAtomic (const std::filesystem::path& p, const std::string& data)
@@ -404,12 +429,13 @@ std::filesystem::path CachePath (const std::wstring& audioPath)
 // overflowing values and trailing garbage.
 bool ParseDoubleStrict (const std::string& s, double& out)
 {
-    if (s.empty ())
+    if (s.empty () || s.find ('\0') != std::string::npos)
         return false;
     errno = 0;
     char* end = nullptr;
     const double value = std::strtod (s.c_str (), &end);
-    if (end == s.c_str () || *end != '\0')
+    // Compare against the full string length (not *end == 0) so embedded NULs cannot hide junk.
+    if (end != s.c_str () + s.size () || errno == ERANGE)
         return false;
     out = value;
     return true;
@@ -417,12 +443,12 @@ bool ParseDoubleStrict (const std::string& s, double& out)
 
 bool ParseIntStrict (const std::string& s, long long& out)
 {
-    if (s.empty ())
+    if (s.empty () || s.find ('\0') != std::string::npos)
         return false;
     errno = 0;
     char* end = nullptr;
     const long long value = std::strtoll (s.c_str (), &end, 10);
-    if (end == s.c_str () || *end != '\0' || errno == ERANGE)
+    if (end != s.c_str () + s.size () || errno == ERANGE)
         return false;
     out = value;
     return true;
@@ -430,12 +456,12 @@ bool ParseIntStrict (const std::string& s, long long& out)
 
 bool ParseSizeStrict (const std::string& s, uint64_t& out)
 {
-    if (s.empty () || s[0] < '0' || s[0] > '9')
+    if (s.empty () || s.find ('\0') != std::string::npos || s[0] < '0' || s[0] > '9')
         return false;
     errno = 0;
     char* end = nullptr;
     const unsigned long long value = std::strtoull (s.c_str (), &end, 10);
-    if (end == s.c_str () || *end != '\0' || errno == ERANGE)
+    if (end != s.c_str () + s.size () || errno == ERANGE)
         return false;
     out = static_cast<uint64_t> (value);
     return true;
@@ -457,6 +483,7 @@ bool LoadCache (const std::wstring& audioPath, Result& out)
     bool seenBpm = false, seenBpmInt = false, seenTonic = false, seenMinor = false;
     bool validVersion = false, validSource = false, validSize = false;
     bool validBpm = false, validBpmInt = false, validTonic = false, validMinor = false;
+    bool duplicate = false;
     double bpm = 0.0;
     long long bpmInt = 0, tonic = 0, minor = 0;
     std::istringstream in (raw);
@@ -473,22 +500,26 @@ bool LoadCache (const std::wstring& audioPath, Result& out)
         if (key == "version")
         {
             long long v = 0;
+            duplicate = duplicate || seenVersion;
             seenVersion = true;
             validVersion = ParseIntStrict (value, v) && v == kCacheVersion;
         }
         else if (key == "source")
         {
+            duplicate = duplicate || seenSource;
             seenSource = true;
             validSource = value == "model";
         }
         else if (key == "size")
         {
+            duplicate = duplicate || seenSize;
             seenSize = true;
             uint64_t v = 0;
             validSize = ParseSizeStrict (value, v) && v == size;
         }
         else if (key == "bpm")
         {
+            duplicate = duplicate || seenBpm;
             seenBpm = true;
             double v = 0.0;
             validBpm = ParseDoubleStrict (value, v) && std::isfinite (v) && v >= kMinPlausibleBpm &&
@@ -497,6 +528,7 @@ bool LoadCache (const std::wstring& audioPath, Result& out)
         }
         else if (key == "bpmInt")
         {
+            duplicate = duplicate || seenBpmInt;
             seenBpmInt = true;
             long long v = 0;
             validBpmInt = ParseIntStrict (value, v) && v >= static_cast<long long> (kMinPlausibleBpm) &&
@@ -505,6 +537,7 @@ bool LoadCache (const std::wstring& audioPath, Result& out)
         }
         else if (key == "tonic")
         {
+            duplicate = duplicate || seenTonic;
             seenTonic = true;
             long long v = 0;
             validTonic = ParseIntStrict (value, v) && v >= 0 && v <= 11;
@@ -512,14 +545,15 @@ bool LoadCache (const std::wstring& audioPath, Result& out)
         }
         else if (key == "minor")
         {
+            duplicate = duplicate || seenMinor;
             seenMinor = true;
             long long v = 0;
             validMinor = ParseIntStrict (value, v) && (v == 0 || v == 1);
             minor = v;
         }
     }
-    if (! seenVersion || ! seenSource || ! seenSize || ! seenBpm || ! seenBpmInt || ! seenTonic ||
-        ! seenMinor)
+    if (duplicate || ! seenVersion || ! seenSource || ! seenSize || ! seenBpm || ! seenBpmInt ||
+        ! seenTonic || ! seenMinor)
         return false;
     if (! validVersion || ! validSource || ! validSize || ! validBpm || ! validBpmInt || ! validTonic ||
         ! validMinor)
@@ -600,14 +634,21 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
     }
 
     // Silence is a failure on every path: a model can still emit a confident-looking beat grid for
-    // a zero signal, and the DSP estimator has no energy to work with.
+    // a zero signal, and dither just above the peak floor is still inaudible. Both the peak and the
+    // -60 dBFS RMS watermark are checked over the same 240 s window the estimators analyze.
     {
         const size_t n = std::min<size_t> (
             pcm.mono.size (), static_cast<size_t> (static_cast<double> (kSampleRate) * kDspMaxSeconds));
         float peak = 0.f;
+        double sumSq = 0.0;
         for (size_t i = 0; i < n; ++i)
+        {
+            const double v = pcm.mono[i];
             peak = std::max (peak, std::fabs (pcm.mono[i]));
-        if (peak <= kSilencePeak)
+            sumSq += v * v;
+        }
+        const double rms = n > 0 ? std::sqrt (sumSq / static_cast<double> (n)) : 0.0;
+        if (n == 0 || peak <= kSilencePeak || rms < kMinSignalRms)
         {
             result.error = L"音频过短或过于安静，无法估计 BPM 与调性";
             return result;
@@ -620,14 +661,34 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
     int modelTonic = -1;
     bool modelMinor = false;
     std::wstring modelError;
-    const bool haveBpm = BeatModel::EstimateBpm (pcm.mono, pcm.sampleRate, modelBpm, modelError, cancel);
+    bool haveBpm = false;
+    bool haveKey = false;
+    // A model failure (including thread/resource errors) must degrade to the DSP fallback instead
+    // of turning into a UI worker exception.
+    try
+    {
+        haveBpm = BeatModel::EstimateBpm (pcm.mono, pcm.sampleRate, modelBpm, modelError, cancel);
+    }
+    catch (const std::exception&)
+    {
+        modelBpm = 0.0;
+        haveBpm = false;
+    }
     if (cancel && cancel->load ())
     {
         result.error = L"已取消";
         return result;
     }
-    const bool haveKey = KeyModel::EstimateKey (pcm.mono, pcm.sampleRate, modelTonic, modelMinor, modelError,
-                                                cancel);
+    try
+    {
+        haveKey = KeyModel::EstimateKey (pcm.mono, pcm.sampleRate, modelTonic, modelMinor, modelError, cancel);
+    }
+    catch (const std::exception&)
+    {
+        modelTonic = -1;
+        modelMinor = false;
+        haveKey = false;
+    }
     if (cancel && cancel->load ())
     {
         result.error = L"已取消";

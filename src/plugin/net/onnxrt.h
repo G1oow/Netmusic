@@ -23,6 +23,11 @@ const OrtApi* Api ();
 // then <module>\models. Returns an empty string when none of them exist.
 std::wstring FindModel (const wchar_t* fileName);
 
+// Test seam (never set in production): observer invoked with true right before an inference Run
+// enters ONNX Runtime and false after it returns, so tests can cancel deterministically inside Run.
+using RunObserver = void (*) (bool entered);
+void SetRunObserverForTest (RunObserver observer);
+
 class Session
 {
 public:

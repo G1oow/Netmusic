@@ -118,18 +118,52 @@ inline bool Write (const std::filesystem::path& path, double bpm, int tonic, boo
     return WritePcm (path, pcm);
 }
 
-// Pure digital silence with the same WAV layout (silence must be rejected, not estimated).
-inline bool WriteSilence (const std::filesystem::path& path, double seconds = 10.0)
+// Shared frame-count / output-directory setup for the synthetic edge-case WAVs below.
+inline bool PrepareEdgeWav (const std::filesystem::path& path, double seconds, size_t& frames)
 {
     constexpr int kRate = 44100;
-    constexpr int kChannels = 2;
     if (seconds < 1.0 || seconds > 600.0)
         return false;
     std::error_code ec;
     if (path.has_parent_path ())
         std::filesystem::create_directories (path.parent_path (), ec);
-    const size_t frames = static_cast<size_t> (kRate * seconds);
+    frames = static_cast<size_t> (kRate * seconds);
+    return true;
+}
+
+// Pure digital silence with the same WAV layout (silence must be rejected, not estimated).
+inline bool WriteSilence (const std::filesystem::path& path, double seconds = 10.0)
+{
+    constexpr int kChannels = 2;
+    size_t frames = 0;
+    if (! PrepareEdgeWav (path, seconds, frames))
+        return false;
     std::vector<int16_t> pcm (frames * kChannels, 0);
+    return WritePcm (path, pcm);
+}
+
+// Constant DC offset: non-zero RMS but no tonal or transient content in the analysis band.
+inline bool WriteConstant (const std::filesystem::path& path, double seconds, int16_t level)
+{
+    constexpr int kChannels = 2;
+    size_t frames = 0;
+    if (! PrepareEdgeWav (path, seconds, frames))
+        return false;
+    std::vector<int16_t> pcm (frames * kChannels, level);
+    return WritePcm (path, pcm);
+}
+
+// Alternating +/- 1 LSB dither: non-zero peak (~-90 dBFS) but near-silent RMS; the loudness guard
+// must reject it and no model may produce a result for it.
+inline bool WriteDither (const std::filesystem::path& path, double seconds = 10.0)
+{
+    constexpr int kChannels = 2;
+    size_t frames = 0;
+    if (! PrepareEdgeWav (path, seconds, frames))
+        return false;
+    std::vector<int16_t> pcm (frames * kChannels, 0);
+    for (size_t i = 0; i < pcm.size (); ++i)
+        pcm[i] = (i & 1) ? 1 : -1;
     return WritePcm (path, pcm);
 }
 
