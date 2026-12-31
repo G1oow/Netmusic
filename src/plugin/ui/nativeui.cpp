@@ -64,6 +64,8 @@ constexpr UINT kMsgPostFailTest = WM_APP + 0x6F;   // test hook: force a worker/
 constexpr UINT kMsgCoverTest = WM_APP + 0x70;      // test hook: start the cover thread (lp = optional URL)
 constexpr UINT kMsgCancelTest = WM_APP + 0x71;     // test hook: trigger the cancel button action
 constexpr UINT kMsgZoomPersist = WM_APP + 0x72;    // test hook: wp = delta zoom steps, persisted (T04)
+constexpr UINT kMsgLayoutMetrics = WM_APP + 0x73;  // test hook: log measured layout metrics (T05)
+constexpr UINT kMsgFontTest = WM_APP + 0x74;       // test hook: lp = font family to apply (T05)
 constexpr UINT_PTR kTimerDrawer = 1;
 constexpr UINT_PTR kTimerProgress = 2;
 constexpr UINT_PTR kTimerSync = 3;
@@ -389,22 +391,25 @@ thread_local ID2D1SolidColorBrush* gActiveBrush = nullptr;
 // DirectWrite text layouts are immutable and independent of the render target, so cache them
 // per thread across frames. Recreating a layout (shaping + line breaking) for every text run
 // on every animation frame made the drawer slide re-lay-out / re-rasterize all UI text each tick.
-thread_local IDWriteFactory* gDwriteFactory = nullptr;
+//
+// The cache is shared by every plugin instance on the same UI thread, so entries are keyed by the
+// instance-owned IDWriteTextFormat pointer and created with the calling instance's own factory
+// (T05: no shared global factory pointer). Layouts always use the same unbounded height, so
+// Measure and DrawUiText share one entry per (format, width, text); vertical centring and clipping
+// are applied at draw time instead of through the layout box.
+constexpr float kTextLayoutUnboundedHeight = 10000.f;
 
 struct TextLayoutKey
 {
     IDWriteTextFormat* fmt = nullptr;
     std::wstring text;
     int width64 = 0;
-    int height64 = 0;
     bool operator< (const TextLayoutKey& o) const
     {
         if (fmt != o.fmt)
             return fmt < o.fmt;
         if (width64 != o.width64)
             return width64 < o.width64;
-        if (height64 != o.height64)
-            return height64 < o.height64;
         return text < o.text;
     }
 };
@@ -419,15 +424,37 @@ void ClearTextLayoutCache ()
     gTextLayouts.clear ();
 }
 
-IDWriteTextLayout* AcquireTextLayout (IDWriteTextFormat* fmt, const std::wstring& text, float maxWidth,
-                                      float maxHeight)
+// Drops the cached layouts built from one instance's formats. Runs before those formats are
+// released: a later instance can be handed the same address for a new format, and a stale layout
+// under that key would measure/draw with the wrong font.
+void ForgetTextLayouts (const std::vector<IDWriteTextFormat*>& fmts)
 {
-    if (! gDwriteFactory || ! fmt || text.empty () || maxWidth <= 0.f || maxHeight <= 0.f)
+    if (fmts.empty () || gTextLayouts.empty ())
+        return;
+    for (auto it = gTextLayouts.begin (); it != gTextLayouts.end ();)
+    {
+        if (std::find (fmts.begin (), fmts.end (), it->first.fmt) != fmts.end ())
+        {
+            if (it->second)
+                it->second->Release ();
+            it = gTextLayouts.erase (it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+// factory: the calling instance's own IDWriteFactory (never a thread-global, T05).
+IDWriteTextLayout* AcquireTextLayout (IDWriteFactory* factory, IDWriteTextFormat* fmt, const std::wstring& text,
+                                      float maxWidth)
+{
+    if (! factory || ! fmt || text.empty () || maxWidth <= 0.f)
         return nullptr;
     TextLayoutKey key;
     key.fmt = fmt;
     key.width64 = std::max (1, static_cast<int> (std::lround (maxWidth * 64.f)));
-    key.height64 = std::max (1, static_cast<int> (std::lround (maxHeight * 64.f)));
     key.text = text;
     auto it = gTextLayouts.find (key);
     if (it != gTextLayouts.end ())
@@ -435,9 +462,9 @@ IDWriteTextLayout* AcquireTextLayout (IDWriteTextFormat* fmt, const std::wstring
     if (gTextLayouts.size () >= 512)
         ClearTextLayoutCache ();
     IDWriteTextLayout* layout = nullptr;
-    if (FAILED (gDwriteFactory->CreateTextLayout (text.c_str (), static_cast<UINT32> (text.size ()), fmt,
-                                                  static_cast<float> (key.width64) / 64.f,
-                                                  static_cast<float> (key.height64) / 64.f, &layout)) ||
+    if (FAILED (factory->CreateTextLayout (text.c_str (), static_cast<UINT32> (text.size ()), fmt,
+                                           static_cast<float> (key.width64) / 64.f, kTextLayoutUnboundedHeight,
+                                           &layout)) ||
         ! layout)
         return nullptr;
     gTextLayouts.emplace (std::move (key), layout);
@@ -612,8 +639,15 @@ void FillEllipse (ID2D1RenderTarget* rt, float cx, float cy, float rx, float ry,
     rt->FillEllipse (&e, brush);
 }
 
-void DrawUiText (ID2D1RenderTarget* rt, const std::wstring& text, const D2D1_RECT_F& r, IDWriteTextFormat* fmt,
-                 const D2D1_COLOR_F& c)
+class UiGraphics;
+
+// Resolves the calling instance's own DirectWrite factory through gfx (T05); the definition
+// follows the UiGraphics class below.
+IDWriteTextLayout* AcquireUiTextLayout (UiGraphics& gfx, IDWriteTextFormat* fmt, const std::wstring& text,
+                                        float maxWidth);
+
+void DrawUiText (UiGraphics& gfx, ID2D1RenderTarget* rt, const std::wstring& text, const D2D1_RECT_F& r,
+                 IDWriteTextFormat* fmt, const D2D1_COLOR_F& c)
 {
     if (! rt || ! fmt || text.empty () || r.right <= r.left || r.bottom <= r.top)
         return;
@@ -621,9 +655,17 @@ void DrawUiText (ID2D1RenderTarget* rt, const std::wstring& text, const D2D1_REC
     ID2D1SolidColorBrush* brush = AcquireBrush (rt, c, fallback);
     if (! brush)
         return;
-    if (IDWriteTextLayout* layout = AcquireTextLayout (fmt, text, r.right - r.left, r.bottom - r.top))
+    if (IDWriteTextLayout* layout = AcquireUiTextLayout (gfx, fmt, text, r.right - r.left))
     {
-        rt->DrawTextLayout (D2D1_POINT_2F {r.left, r.top}, layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        // The cached layout is unbounded in height (shared with Measure) and DirectWrite centres a
+        // centre-aligned paragraph inside that layout box, so shift the box up to centre it on the
+        // target rect instead; the clip rect replaces the old layout-box clipping.
+        float y = r.top;
+        if (fmt->GetParagraphAlignment () == DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
+            y += (r.bottom - r.top - kTextLayoutUnboundedHeight) * 0.5f;
+        rt->PushAxisAlignedClip (r, D2D1_ANTIALIAS_MODE_ALIASED);
+        rt->DrawTextLayout (D2D1_POINT_2F {r.left, y}, layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        rt->PopAxisAlignedClip ();
         return;
     }
     rt->DrawText (text.c_str (), static_cast<UINT32> (text.size ()), fmt, &r, brush,
@@ -781,7 +823,6 @@ public:
             ! wic_)
             return false;
         dwrite_->GetSystemFontCollection (systemFonts_.Put (), FALSE);
-        gDwriteFactory = dwrite_;
         ResolveFamily ();
         return true;
     }
@@ -791,8 +832,6 @@ public:
         ReleaseTarget ();
         ClearFormats ();
         systemFonts_.Reset ();
-        if (gDwriteFactory == dwrite_)
-            gDwriteFactory = nullptr;
         if (dwrite_)
         {
             dwrite_->Release ();
@@ -826,12 +865,26 @@ public:
 
     void ClearFormats ()
     {
-        ClearTextLayoutCache ();
+        // Drop this instance's cached layouts before releasing the formats they were built from,
+        // so the thread-shared cache never keeps a stale key (T05).
+        std::vector<IDWriteTextFormat*> fmts;
+        fmts.reserve (formats_.size ());
+        for (const auto& kv : formats_)
+            fmts.push_back (kv.second);
+        ForgetTextLayouts (fmts);
         for (auto& kv : formats_)
             if (kv.second)
                 kv.second->Release ();
         formats_.clear ();
     }
+
+    // Text layout and measurement always go through this instance's own IDWriteFactory (T05).
+    IDWriteTextLayout* AcquireLayout (IDWriteTextFormat* fmt, const std::wstring& text, float maxWidth)
+    {
+        return AcquireTextLayout (dwrite_, fmt, text, maxWidth);
+    }
+
+    void SetLogger (std::function<void (const std::wstring&)> logger) { logger_ = std::move (logger); }
 
     // flags: 1 wrap, 2 ellipsis, 4 alignCenter, 8 valignCenter, 16 alignTrailing, 32 mono
     IDWriteTextFormat* Format (float sizeDip, int weight, int flags)
@@ -873,19 +926,51 @@ public:
 
     D2D1_SIZE_F Measure (const std::wstring& text, IDWriteTextFormat* fmt, float maxWidth)
     {
-        if (! dwrite_ || ! fmt || text.empty ())
+        if (text.empty ())
             return D2D1_SIZE_F {0.f, 0.f};
         if (maxWidth < 1.f)
             maxWidth = 1.f;
-        IDWriteTextLayout* layout = AcquireTextLayout (fmt, text, maxWidth, 10000.f);
+        IDWriteTextLayout* layout = AcquireLayout (fmt, text, maxWidth);
         if (! layout)
-            return D2D1_SIZE_F {0.f, 0.f};
+        {
+            // Never collapse to a silent {0,0}: callers derive heights and positions from Measure,
+            // so a zero result stacks the following rows on top of each other (T05). Fall back to
+            // an em-size estimate and log the fallback once per instance.
+            if (! measureFallbackLogged_)
+            {
+                measureFallbackLogged_ = true;
+                if (logger_)
+                    logger_ (L"event=measure-fallback");
+            }
+            return EstimateTextSize (text, fmt, maxWidth);
+        }
         DWRITE_TEXT_METRICS m {};
         layout->GetMetrics (&m);
         D2D1_SIZE_F s {m.widthIncludingTrailingWhitespace, m.height};
         if (s.width <= 0.f)
             s.width = m.width;
+        if (s.height <= 0.f)
+            s.height = (fmt ? fmt->GetFontSize () : 12.f) * 1.35f;
         return s;
+    }
+
+    D2D1_SIZE_F EstimateTextSize (const std::wstring& text, IDWriteTextFormat* fmt, float maxWidth) const
+    {
+        // After Shutdown the factory (and the formats it owned) are gone: never touch fmt then.
+        const bool haveFmt = dwrite_ != nullptr && fmt != nullptr;
+        const float em = haveFmt && fmt->GetFontSize () > 0.f ? fmt->GetFontSize () : 12.f;
+        float lineW = 0.f;
+        for (wchar_t ch : text)
+            lineW += ch >= 0x2E80 ? em : em * 0.55f; // CJK / fullwidth glyphs are ~1 em wide
+        const bool wraps = ! haveFmt || fmt->GetWordWrapping () != DWRITE_WORD_WRAPPING_NO_WRAP;
+        float width = lineW;
+        float lines = 1.f;
+        if (wraps && lineW > maxWidth)
+        {
+            lines = std::ceil (lineW / maxWidth);
+            width = maxWidth;
+        }
+        return D2D1_SIZE_F {width, lines * em * 1.35f};
     }
 
     bool EnsureHwndTarget (HWND hwnd, UINT pxW, UINT pxH, float dpi)
@@ -1087,6 +1172,8 @@ private:
         }
     };
 
+    std::function<void (const std::wstring&)> logger_;
+    bool measureFallbackLogged_ = false;
     ID2D1Factory* d2d_ = nullptr;
     IDWriteFactory* dwrite_ = nullptr;
     IWICImagingFactory* wic_ = nullptr;
@@ -1099,6 +1186,12 @@ private:
     Com<IDWriteFontCollection> systemFonts_;
     std::map<FmtKey, IDWriteTextFormat*> formats_;
 };
+
+IDWriteTextLayout* AcquireUiTextLayout (UiGraphics& gfx, IDWriteTextFormat* fmt, const std::wstring& text,
+                                        float maxWidth)
+{
+    return gfx.AcquireLayout (fmt, text, maxWidth);
+}
 
 enum class WKind
 {
@@ -2730,6 +2823,8 @@ struct NativeUi::Impl
     void OnQrMessage (QrMsg* msg);
     void ApplyQrConfirmed (const std::wstring& rawCookie);
     void ApplyQrTestHook (int scenario, const wchar_t* text);
+    void LogLayoutMetrics ();
+    void ApplyFontTest (const std::wstring& family);
     void OnMouseMove (float x, float y);
     void OnMouseLeave ();
     void OnMouseWheel (int delta);
@@ -2913,6 +3008,7 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
     config = Config::Load ();
     dataDir = Runtime::DataDir ().wstring ();
 
+    gfx.SetLogger ([this] (const std::wstring& line) { Log (line); });
     if (! gfx.Init ())
     {
         Log (L"event=native-error graphics-init-failed");
@@ -4386,6 +4482,39 @@ void NativeUi::Impl::ApplyZoom (int deltaSteps, bool persist)
     InvalidateUi ();
 }
 
+// T05 test hook: logs the measured layout metrics (brand width, tab widths, drawer hint heights
+// and a direct Measure probe) so editortest can prove a surviving instance keeps measuring after
+// another instance on the same UI thread has been shut down.
+void NativeUi::Impl::LogLayoutMetrics ()
+{
+    layoutDirty = true;
+    EnsureLayout ();
+    const D2D1_SIZE_F brand = gfx.Measure (L"NETMUSIC", gfx.Format (14.5f, 800, 8), 200.f);
+    const D2D1_SIZE_F probe = gfx.Measure (L"NETMUSIC 解析 节拍", gfx.Format (11.5f, 600, 4 | 8), 200.f);
+    wchar_t buf[512];
+    std::swprintf (buf, 512,
+                   L"event=layout-metrics brand=%.2f tabParse=%.2f tabBeat=%.2f cookieHint=%.2f "
+                   L"qualityHint=%.2f fontHint=%.2f probeW=%.2f probeH=%.2f",
+                   brand.width, rTabParse.right - rTabParse.left, rTabBeat.right - rTabBeat.left,
+                   rCookieHint.bottom - rCookieHint.top, rQualityHint.bottom - rQualityHint.top,
+                   rFontHint.bottom - rFontHint.top, probe.width, probe.height);
+    Log (buf);
+}
+
+// T05 test hook: switch the UI font family through the same ApplyFonts path a config change uses.
+void NativeUi::Impl::ApplyFontTest (const std::wstring& family)
+{
+    if (config.font == family)
+        return;
+    config.font = family;
+    ApplyFonts ();
+    layoutDirty = true;
+    EnsureLayout ();
+    UpdateChildren ();
+    Log (L"event=font-test family=" + family);
+    InvalidateUi ();
+}
+
 bool NativeUi::Impl::ValidateDropFile (std::wstring& outPath)
 {
     outPath.clear ();
@@ -5545,6 +5674,14 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (Runtime::TestMode ())
             self->ApplyZoom (static_cast<int> (wp) * kZoomStep, true);
         return 0;
+    case kMsgLayoutMetrics: // test hook: log measured layout metrics (T05)
+        if (Runtime::TestMode ())
+            self->LogLayoutMetrics ();
+        return 0;
+    case kMsgFontTest: // test hook: switch the UI font family through ApplyFonts (T05)
+        if (Runtime::TestMode ())
+            self->ApplyFontTest (lp ? reinterpret_cast<const wchar_t*> (lp) : L"");
+        return 0;
     default:
         break;
     }
@@ -5584,7 +5721,7 @@ void NativeUi::Impl::RenderTopbar (ID2D1RenderTarget* rt)
     IDWriteTextFormat* fBrand = gfx.Format (14.5f, 800, 8);
     const std::wstring brandText = L"NETMUSIC";
     const float brandW = gfx.Measure (brandText, fBrand, 200.f).width;
-    DrawUiText (rt, brandText, D2D1_RECT_F {brandX, 0.f, brandX + brandW + 6.f, 48.f}, fBrand, Pal::TextPrimary);
+    DrawUiText (gfx, rt, brandText, D2D1_RECT_F {brandX, 0.f, brandX + brandW + 6.f, 48.f}, fBrand, Pal::TextPrimary);
 
     const float divX = brandX + brandW + 12.f;
     FillRect (rt, D2D1_RECT_F {divX, 18.f, divX + 1.f, 30.f}, Pal::BorderStrong);
@@ -5603,7 +5740,7 @@ void NativeUi::Impl::RenderTopbar (ID2D1RenderTarget* rt)
             FillRound (rt, rect, 2.f, Pal::Elevated);
         }
         const D2D1_COLOR_F fg = activeTab ? Pal::TextPrimary : (hov ? Pal::TextPrimary : Pal::TextSecondary);
-        DrawUiText (rt, label, rect, gfx.Format (11.5f, 600, 4 | 8), fg);
+        DrawUiText (gfx, rt, label, rect, gfx.Format (11.5f, 600, 4 | 8), fg);
     };
     drawTab (rTabParse, L"解析", WTabParse, page == 0);
     drawTab (rTabBeat, L"节拍", WTabBeat, page == 1);
@@ -5613,7 +5750,7 @@ void NativeUi::Impl::RenderTopbar (ID2D1RenderTarget* rt)
     const float verW = gfx.Measure (verText, fVer, 140.f).width;
     const float verX = rTabBeat.right + 12.f;
     if (verX + verW + 4.f <= rZoomOut.left - 8.f)
-        DrawUiText (rt, verText, D2D1_RECT_F {verX, 0.f, verX + verW + 4.f, 48.f}, fVer, Pal::TextTertiary);
+        DrawUiText (gfx, rt, verText, D2D1_RECT_F {verX, 0.f, verX + verW + 4.f, 48.f}, fVer, Pal::TextTertiary);
 
     const bool authed = ! config.cookie.empty ();
     FillRect (rt, rAuthPill, Pal::Surface);
@@ -5622,7 +5759,7 @@ void NativeUi::Impl::RenderTopbar (ID2D1RenderTarget* rt)
     FillRect (rt, D2D1_RECT_F {rAuthPill.left + 9.f, midY - 2.5f, rAuthPill.left + 14.f, midY + 2.5f},
               authed ? Pal::Success : Pal::TextTertiary);
     IDWriteTextFormat* fAuth = gfx.Format (11.f, 400, 8);
-    DrawUiText (rt, authed ? L"已设置登录态" : L"未登录",
+    DrawUiText (gfx, rt, authed ? L"已设置登录态" : L"未登录",
                 D2D1_RECT_F {rAuthPill.left + 21.f, rAuthPill.top, rAuthPill.right - 8.f, rAuthPill.bottom}, fAuth,
                 authed ? Pal::TextPrimary : Pal::TextTertiary);
 
@@ -5641,13 +5778,13 @@ void NativeUi::Impl::RenderTopbar (ID2D1RenderTarget* rt)
         FillRound (rt, br, 2.f, hov ? Pal::Elevated : Pal::Surface);
         StrokeRound (rt, br, 2.f, hov ? Pal::TextPrimary : Pal::BorderStrong, 1.f);
         const D2D1_COLOR_F fg = ! enabled ? Pal::TextTertiary : (hov ? Pal::TextPrimary : Pal::TextSecondary);
-        DrawUiText (rt, glyph, br, gfx.Format (13.f, 600, 4 | 8), fg);
+        DrawUiText (gfx, rt, glyph, br, gfx.Format (13.f, 600, 4 | 8), fg);
     };
     drawZoomBtn (rZoomOut, L"−", WZoomOut, zoomOutEnabled);
     drawZoomBtn (rZoomIn, L"+", WZoomIn, zoomInEnabled);
     FillRound (rt, rZoomValue, 2.f, Pal::InputWell);
     StrokeRound (rt, rZoomValue, 2.f, Pal::Border, 1.f);
-    DrawUiText (rt, std::to_wstring (config.zoom) + L"%", rZoomValue, gfx.Format (10.5f, 600, 4 | 8 | 32),
+    DrawUiText (gfx, rt, std::to_wstring (config.zoom) + L"%", rZoomValue, gfx.Format (10.5f, 600, 4 | 8 | 32),
                 Pal::TextPrimary);
 
     const bool hovered = hover == WSettings;
@@ -5660,7 +5797,7 @@ void NativeUi::Impl::RenderTopbar (ID2D1RenderTarget* rt)
     }
     FillRound (rt, r, 2.f, hovered ? Pal::Elevated : Pal::Surface);
     StrokeRound (rt, r, 2.f, hovered ? Pal::TextPrimary : Pal::BorderStrong, 1.f);
-    DrawUiText (rt, L"设置", r, gfx.Format (11.5f, 600, 4 | 8), hovered ? Pal::TextPrimary : Pal::TextSecondary);
+    DrawUiText (gfx, rt, L"设置", r, gfx.Format (11.5f, 600, 4 | 8), hovered ? Pal::TextPrimary : Pal::TextSecondary);
 }
 
 void NativeUi::Impl::RenderSearch (ID2D1RenderTarget* rt)
@@ -5687,7 +5824,7 @@ void NativeUi::Impl::RenderSearch (ID2D1RenderTarget* rt)
     FillRect (rt, prefixRect, Hex (0x121215));
     FillRect (rt, D2D1_RECT_F {rLinkBox.left + prefixW, rLinkBox.top + 1.f, rLinkBox.left + prefixW + 1.f, rLinkBox.bottom - 1.f},
               linkFocused || linkHovered ? WithAlpha (Pal::Accent, 0.55f) : Pal::Border);
-    DrawUiText (rt, L"URL", prefixRect, gfx.Format (9.5f, 700, 4 | 8 | 32),
+    DrawUiText (gfx, rt, L"URL", prefixRect, gfx.Format (9.5f, 700, 4 | 8 | 32),
                 linkFocused ? Pal::Accent : (linkHovered ? Pal::TextSecondary : Pal::TextTertiary));
     const D2D1_COLOR_F boxBorder = (linkFocused || linkHovered) ? Pal::Accent : Pal::Border;
     StrokeRound (rt, rLinkBox, 2.f, boxBorder, (linkFocused || linkHovered) ? 1.5f : 1.f);
@@ -5700,16 +5837,16 @@ void NativeUi::Impl::RenderSearch (ID2D1RenderTarget* rt)
         const D2D1_RECT_F tr {rLinkEdit.left + 8.f, rLinkEdit.top, rLinkEdit.right, rLinkEdit.bottom};
         IDWriteTextFormat* fLink = gfx.Format (11.5f, 400, 2 | 8);
         if (! linkText.empty ())
-            DrawUiText (rt, linkText, tr, fLink, Pal::TextPrimary);
+            DrawUiText (gfx, rt, linkText, tr, fLink, Pal::TextPrimary);
         else if (! linkFocused)
-            DrawUiText (rt, kLinkPlaceholder, tr, fLink, Pal::TextTertiary);
+            DrawUiText (gfx, rt, kLinkPlaceholder, tr, fLink, Pal::TextTertiary);
     }
     if (LinkHasText ())
     {
         const bool hovered = hover == WClear;
         if (hovered)
             FillRound (rt, rClearBtn, 2.f, Pal::Elevated);
-        DrawUiText (rt, L"×", rClearBtn, gfx.Format (15.f, 400, 4 | 8),
+        DrawUiText (gfx, rt, L"×", rClearBtn, gfx.Format (15.f, 400, 4 | 8),
                     hovered ? Pal::TextPrimary : Pal::TextTertiary);
     }
 
@@ -5723,7 +5860,7 @@ void NativeUi::Impl::RenderSearch (ID2D1RenderTarget* rt)
     }
     FillRound (rt, pr, 2.f, pasteHovered ? Pal::Elevated : Pal::Surface);
     StrokeRound (rt, pr, 2.f, pasteHovered ? Pal::TextPrimary : Pal::BorderStrong, 1.f);
-    DrawUiText (rt, L"粘贴", pr, gfx.Format (11.5f, 600, 4 | 8),
+    DrawUiText (gfx, rt, L"粘贴", pr, gfx.Format (11.5f, 600, 4 | 8),
                 pasteHovered ? Pal::TextPrimary : Pal::TextSecondary);
 
     const bool disabled = busy;
@@ -5740,7 +5877,7 @@ void NativeUi::Impl::RenderSearch (ID2D1RenderTarget* rt)
     FillRound (rt, r, 2.f, bg);
     if (disabled)
         StrokeRound (rt, r, 2.f, Hex (0x4A2826), 1.f);
-    DrawUiText (rt, busy ? L"解析中" : L"解析", r, gfx.Format (12.5f, 700, 4 | 8), fg);
+    DrawUiText (gfx, rt, busy ? L"解析中" : L"解析", r, gfx.Format (12.5f, 700, 4 | 8), fg);
 }
 
 void NativeUi::Impl::RenderStatus (ID2D1RenderTarget* rt)
@@ -5754,7 +5891,7 @@ void NativeUi::Impl::RenderStatus (ID2D1RenderTarget* rt)
     const std::wstring stageText = StageLabel (stage);
     const D2D1_RECT_F stageRect {rStatusStrip.left + 14.f, rStatusStrip.top + 10.f, rStatusStrip.left + 160.f,
                                  rStatusStrip.top + 28.f};
-    DrawUiText (rt, stageText, stageRect, fStage, Pal::TextPrimary);
+    DrawUiText (gfx, rt, stageText, stageRect, fStage, Pal::TextPrimary);
     const float stageW = gfx.Measure (stageText, fStage, 200.f).width;
     std::wstring detail;
     if (stage == L"download" && total > 0)
@@ -5770,7 +5907,7 @@ void NativeUi::Impl::RenderStatus (ID2D1RenderTarget* rt)
     {
         const D2D1_RECT_F detailRect {stageRect.left + stageW + 10.f, rStatusStrip.top + 11.f, rCancelBtn.left - 12.f,
                                       rStatusStrip.top + 28.f};
-        DrawUiText (rt, detail, detailRect, gfx.Format (10.5f, 400, 2 | 32), Pal::TextSecondary);
+        DrawUiText (gfx, rt, detail, detailRect, gfx.Format (10.5f, 400, 2 | 32), Pal::TextSecondary);
     }
     FillRect (rt, rProgressTrack, Hex (0x242428));
     const float trackW = rProgressTrack.right - rProgressTrack.left;
@@ -5807,7 +5944,7 @@ void NativeUi::Impl::RenderStatus (ID2D1RenderTarget* rt)
     StrokeRound (rt, r, 2.f, hovered ? Pal::TextPrimary : Pal::BorderStrong, 1.f);
     const D2D1_COLOR_F fg =
         cancelPending ? WithAlpha (Pal::TextSecondary, 0.5f) : (hovered ? Pal::TextPrimary : Pal::TextSecondary);
-    DrawUiText (rt, cancelPending ? L"取消中…" : L"取消", r, gfx.Format (11.f, 600, 4 | 8), fg);
+    DrawUiText (gfx, rt, cancelPending ? L"取消中…" : L"取消", r, gfx.Format (11.f, 600, 4 | 8), fg);
 }
 
 void NativeUi::Impl::RenderBanner (ID2D1RenderTarget* rt)
@@ -5820,12 +5957,12 @@ void NativeUi::Impl::RenderBanner (ID2D1RenderTarget* rt)
 
     const std::wstring tag = bannerLevel == 0 ? L"ERR" : (bannerLevel == 1 ? L"WARN" : L"INFO");
     const D2D1_RECT_F tagRect {rBanner.left + 12.f, rBanner.top + 9.f, rBanner.left + 50.f, rBanner.top + 26.f};
-    DrawUiText (rt, tag, tagRect, gfx.Format (10.f, 700, 8 | 32), accentC);
-    DrawUiText (rt, bannerText, rBannerText, gfx.Format (12.f, 400, 1), Pal::TextSecondary);
+    DrawUiText (gfx, rt, tag, tagRect, gfx.Format (10.f, 700, 8 | 32), accentC);
+    DrawUiText (gfx, rt, bannerText, rBannerText, gfx.Format (12.f, 400, 1), Pal::TextSecondary);
     const bool hovered = hover == WBannerClose;
     if (hovered)
         FillRound (rt, rBannerClose, 2.f, Pal::Elevated);
-    DrawUiText (rt, L"×", rBannerClose, gfx.Format (15.f, 400, 4 | 8),
+    DrawUiText (gfx, rt, L"×", rBannerClose, gfx.Format (15.f, 400, 4 | 8),
                 hovered ? Pal::TextPrimary : Pal::TextTertiary);
 }
 
@@ -5838,13 +5975,13 @@ void NativeUi::Impl::RenderEmpty (ID2D1RenderTarget* rt)
     const float padX = 20.f;
     const D2D1_RECT_F idxRect {rEmptyPanel.left + padX, rEmptyPanel.top + 12.f, rEmptyPanel.left + 180.f,
                                rEmptyPanel.top + 28.f};
-    DrawUiText (rt, L"01 // STANDBY", idxRect, gfx.Format (10.f, 700, 8 | 32), Pal::Accent);
+    DrawUiText (gfx, rt, L"01 // STANDBY", idxRect, gfx.Format (10.f, 700, 8 | 32), Pal::Accent);
     const D2D1_RECT_F sideRect {rEmptyPanel.right - 220.f, rEmptyPanel.top + 12.f, rEmptyPanel.right - padX,
                                 rEmptyPanel.top + 28.f};
-    DrawUiText (rt, L"NETEASE AUDIO DECK", sideRect, gfx.Format (9.5f, 400, 8 | 16 | 32), Pal::TextTertiary);
+    DrawUiText (gfx, rt, L"NETEASE AUDIO DECK", sideRect, gfx.Format (9.5f, 400, 8 | 16 | 32), Pal::TextTertiary);
 
-    DrawUiText (rt, L"粘贴网易云音乐单曲分享链接", rEmptyTitle, gfx.Format (16.f, 700, 2 | 8), Pal::TextPrimary);
-    DrawUiText (rt, L"按 Enter 解析并下载原格式音频（FLAC / 320K MP3），不转 WAV，完成后从下方拖拽区拖入 FL Studio。",
+    DrawUiText (gfx, rt, L"粘贴网易云音乐单曲分享链接", rEmptyTitle, gfx.Format (16.f, 700, 2 | 8), Pal::TextPrimary);
+    DrawUiText (gfx, rt, L"按 Enter 解析并下载原格式音频（FLAC / 320K MP3），不转 WAV，完成后从下方拖拽区拖入 FL Studio。",
                 rEmptySub, gfx.Format (11.5f, 400, 1), Pal::TextSecondary);
 
     const float specTop = rEmptyPanel.bottom - 28.f;
@@ -5852,7 +5989,7 @@ void NativeUi::Impl::RenderEmpty (ID2D1RenderTarget* rt)
     {
         FillRect (rt, D2D1_RECT_F {rEmptyPanel.left + padX, specTop, rEmptyPanel.right - padX, specTop + 1.f},
                   Hex (0x222226));
-        DrawUiText (rt, L"FORMAT: ORIGINAL   ·   DRAG: CF_HDROP   ·   PASS-THROUGH: 2 IN / 2 OUT",
+        DrawUiText (gfx, rt, L"FORMAT: ORIGINAL   ·   DRAG: CF_HDROP   ·   PASS-THROUGH: 2 IN / 2 OUT",
                     D2D1_RECT_F {rEmptyPanel.left + padX, specTop + 1.f, rEmptyPanel.right - padX, rEmptyPanel.bottom},
                     gfx.Format (9.5f, 400, 2 | 8 | 32), Pal::TextTertiary);
     }
@@ -5893,7 +6030,7 @@ void NativeUi::Impl::RenderCard (ID2D1RenderTarget* rt)
             rt->DrawLine (D2D1_POINT_2F {rCover.right, rCover.top}, D2D1_POINT_2F {rCover.left, rCover.bottom},
                           crossBrush.Get (), 1.f);
         }
-        DrawUiText (rt, L"COVER", rCover, gfx.Format (10.f, 700, 4 | 8 | 32), Pal::TextTertiary);
+        DrawUiText (gfx, rt, L"COVER", rCover, gfx.Format (10.f, 700, 4 | 8 | 32), Pal::TextTertiary);
     }
     rt->PopAxisAlignedClip ();
     StrokeRect (rt, rCover, Pal::BorderStrong, 1.f);
@@ -5907,17 +6044,17 @@ void NativeUi::Impl::RenderCard (ID2D1RenderTarget* rt)
     const float bw = gfx.Measure (badgeText, fBadge, 200.f).width + 12.f;
     const D2D1_RECT_F badge {rCover.left + 4.f, rCover.bottom - 4.f - 17.f, rCover.left + 4.f + bw, rCover.bottom - 4.f};
     FillRect (rt, badge, isFlac ? Pal::Accent : Pal::TextPrimary);
-    DrawUiText (rt, badgeText, badge, fBadge, isFlac ? Pal::OnAccent : Pal::StripeDark);
+    DrawUiText (gfx, rt, badgeText, badge, fBadge, isFlac ? Pal::OnAccent : Pal::StripeDark);
 
     const D2D1_RECT_F trackLabelRect {rTitle.left, rCard.top + 12.f, rTitle.right, rCard.top + 28.f};
-    DrawUiText (rt, trCached ? L"01 // TRACK LOADED · CACHED" : L"01 // TRACK LOADED", trackLabelRect,
+    DrawUiText (gfx, rt, trCached ? L"01 // TRACK LOADED · CACHED" : L"01 // TRACK LOADED", trackLabelRect,
                 gfx.Format (9.5f, 700, 8 | 32), trCached ? Pal::Success : Pal::Accent);
 
-    DrawUiText (rt, trTitle.empty () ? L"未知曲目" : trTitle, rTitle, gfx.Format (18.f, 700, 1 | 2), Pal::TextPrimary);
-    DrawUiText (rt, trArtists.empty () ? L"未知歌手" : trArtists, rArtists, gfx.Format (13.f, 400, 2),
+    DrawUiText (gfx, rt, trTitle.empty () ? L"未知曲目" : trTitle, rTitle, gfx.Format (18.f, 700, 1 | 2), Pal::TextPrimary);
+    DrawUiText (gfx, rt, trArtists.empty () ? L"未知歌手" : trArtists, rArtists, gfx.Format (13.f, 400, 2),
                 Pal::TextSecondary);
     if (! trAlbum.empty ())
-        DrawUiText (rt, L"ALBUM // " + trAlbum, rAlbum, gfx.Format (10.5f, 400, 2 | 32), Pal::TextTertiary);
+        DrawUiText (gfx, rt, L"ALBUM // " + trAlbum, rAlbum, gfx.Format (10.5f, 400, 2 | 32), Pal::TextTertiary);
 
     struct Chip
     {
@@ -5945,11 +6082,11 @@ void NativeUi::Impl::RenderCard (ID2D1RenderTarget* rt)
         const D2D1_RECT_F cr {cx, chipTop, cx + cw, chipTop + chipH};
         FillRect (rt, cr, Pal::InputWell);
         StrokeRect (rt, cr, chip.border, 1.f);
-        DrawUiText (rt, chip.text, cr, fChip, chip.color);
+        DrawUiText (gfx, rt, chip.text, cr, fChip, chip.color);
         cx += cw + 6.f;
     }
     if (! trQualityNote.empty ())
-        DrawUiText (rt, trQualityNote, rNote, gfx.Format (11.f, 400, 1), Pal::TextSecondary);
+        DrawUiText (gfx, rt, trQualityNote, rNote, gfx.Format (11.f, 400, 1), Pal::TextSecondary);
 }
 
 void NativeUi::Impl::RenderDropZone (ID2D1RenderTarget* rt)
@@ -5971,10 +6108,10 @@ void NativeUi::Impl::RenderDropZone (ID2D1RenderTarget* rt)
         const float titleH = 20.f;
         const float subH = 18.f;
         const float top = cy - (titleH + 4.f + subH) * 0.5f;
-        DrawUiText (rt, L"拖拽区  //  STANDBY",
+        DrawUiText (gfx, rt, L"拖拽区  //  STANDBY",
                     D2D1_RECT_F {rDropZone.left + 16.f, top, rDropZone.right - 16.f, top + titleH},
                     gfx.Format (12.f, 700, 4 | 8 | 32), Pal::TextSecondary);
-        DrawUiText (rt, L"解析成功后激活黑白斜纹拖拽区，按住拖入 FL Studio 轨道或单击复制音频文件",
+        DrawUiText (gfx, rt, L"解析成功后激活黑白斜纹拖拽区，按住拖入 FL Studio 轨道或单击复制音频文件",
                     D2D1_RECT_F {rDropZone.left + 16.f, top + titleH + 4.f, rDropZone.right - 16.f, top + titleH + 4.f + subH},
                     gfx.Format (11.f, 400, 2 | 4 | 8), Pal::TextTertiary);
         return;
@@ -6020,15 +6157,15 @@ void NativeUi::Impl::RenderDropZone (ID2D1RenderTarget* rt)
     const float tagW = gfx.Measure (statusTag, fTag, 160.f).width + 14.f;
     const D2D1_RECT_F tagRect {plaque.right - padX - tagW, headerTop + 1.f, plaque.right - padX, headerTop + headerH - 1.f};
     FillRect (rt, tagRect, hot ? Pal::Accent : Pal::TextPrimary);
-    DrawUiText (rt, statusTag, tagRect, fTag, hot ? Pal::OnAccent : Pal::StripeDark);
+    DrawUiText (gfx, rt, statusTag, tagRect, fTag, hot ? Pal::OnAccent : Pal::StripeDark);
 
-    DrawUiText (rt, L"拖拽区",
+    DrawUiText (gfx, rt, L"拖拽区",
                 D2D1_RECT_F {plaque.left + padX, headerTop, tagRect.left - 8.f, headerTop + headerH},
                 gfx.Format (13.5f, 700, 2 | 8), Pal::TextPrimary);
 
     if (! compact)
     {
-        DrawUiText (rt, sub,
+        DrawUiText (gfx, rt, sub,
                     D2D1_RECT_F {plaque.left + padX, headerTop + headerH + 4.f, plaque.right - padX, fileBar.top - 4.f},
                     gfx.Format (11.f, 400, 2 | 8), Pal::TextSecondary);
     }
@@ -6037,8 +6174,8 @@ void NativeUi::Impl::RenderDropZone (ID2D1RenderTarget* rt)
     const float sizeW = gfx.Measure (sizeText, fSize, 120.f).width + 8.f;
     const D2D1_RECT_F sizeRect {fileBar.right - padX - sizeW, fileBar.top + 1.f, fileBar.right - padX, fileBar.bottom};
     const D2D1_RECT_F nameRect {fileBar.left + padX, fileBar.top + 1.f, sizeRect.left - 8.f, fileBar.bottom};
-    DrawUiText (rt, fileName, nameRect, gfx.Format (11.f, 400, 2 | 8), Pal::TextPrimary);
-    DrawUiText (rt, sizeText, sizeRect, fSize, hot ? Pal::Accent : Pal::TextSecondary);
+    DrawUiText (gfx, rt, fileName, nameRect, gfx.Format (11.f, 400, 2 | 8), Pal::TextPrimary);
+    DrawUiText (gfx, rt, sizeText, sizeRect, fSize, hot ? Pal::Accent : Pal::TextSecondary);
 }
 
 void NativeUi::Impl::RenderFooter (ID2D1RenderTarget* rt)
@@ -6051,8 +6188,8 @@ void NativeUi::Impl::RenderFooter (ID2D1RenderTarget* rt)
     FillRect (rt, D2D1_RECT_F {16.f, ledY - 2.5f, 21.f, ledY + 2.5f}, ledC);
     D2D1_RECT_F sr = rFooterStatus;
     sr.right = rFooterDir.left - 12.f;
-    DrawUiText (rt, footerStatus, sr, gfx.Format (10.5f, 400, 2 | 8), Pal::TextSecondary);
-    DrawUiText (rt, dataDir, rFooterDir, gfx.Format (10.f, 400, 2 | 8 | 16 | 32), Pal::TextTertiary);
+    DrawUiText (gfx, rt, footerStatus, sr, gfx.Format (10.5f, 400, 2 | 8), Pal::TextSecondary);
+    DrawUiText (gfx, rt, dataDir, rFooterDir, gfx.Format (10.f, 400, 2 | 8 | 16 | 32), Pal::TextTertiary);
 }
 
 void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
@@ -6095,7 +6232,7 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
     IDWriteTextFormat* fMono = gfx.Format (10.5f, 400, 1 | 32);
 
     const bool controlsLive = DrawerControlsReady ();
-    DrawUiText (rt, L"01  登录态 Cookie", shifted (rCookieLabel), fLabel, Pal::TextPrimary);
+    DrawUiText (gfx, rt, L"01  登录态 Cookie", shifted (rCookieLabel), fLabel, Pal::TextPrimary);
     const D2D1_RECT_F cookieBox = shifted (rCookieBox);
     FillRound (rt, cookieBox, 2.f, Pal::InputWell);
     const bool cookieFocus = controlsLive && editCookie && GetFocus () == editCookie;
@@ -6104,9 +6241,9 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
     {
         const std::wstring preview = GetControlText (editCookie);
         if (! preview.empty ())
-            DrawUiText (rt, preview, shifted (rCookieEdit), gfx.Format (11.5f, 400, 1 | 2), Pal::TextSecondary);
+            DrawUiText (gfx, rt, preview, shifted (rCookieEdit), gfx.Format (11.5f, 400, 1 | 2), Pal::TextSecondary);
     }
-    DrawUiText (rt, cookieHint, shifted (rCookieHint), fHint, Pal::TextTertiary);
+    DrawUiText (gfx, rt, cookieHint, shifted (rCookieHint), fHint, Pal::TextTertiary);
     // QR login: compact button on the section-01 label row, QR image + status under the cookie hint.
     {
         const bool qrLoading = qrState == QrState::Loading;
@@ -6123,7 +6260,7 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
                                          ? std::wstring (L"获取中…")
                                          : (qrState == QrState::Idle ? std::wstring (L"扫码登录")
                                                                      : std::wstring (L"刷新二维码"));
-        DrawUiText (rt, qrLabel, qb, gfx.Format (10.5f, 600, 4 | 8),
+        DrawUiText (gfx, rt, qrLabel, qb, gfx.Format (10.5f, 600, 4 | 8),
                     qrLoading ? Pal::TextTertiary : (qrHover ? Pal::TextPrimary : Pal::TextSecondary));
     }
     if (qrState != QrState::Idle)
@@ -6164,9 +6301,9 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
             const D2D1_RECT_F tr = shifted (rQrText);
             const float tw = std::max (20.f, tr.right - tr.left);
             const float sh = std::max (16.f, gfx.Measure (qrStatus, fQrStatus, tw).height);
-            DrawUiText (rt, qrStatus, D2D1_RECT_F {tr.left, tr.top, tr.right, tr.top + sh}, fQrStatus,
+            DrawUiText (gfx, rt, qrStatus, D2D1_RECT_F {tr.left, tr.top, tr.right, tr.top + sh}, fQrStatus,
                         qrStatusColor);
-            DrawUiText (rt, qrDetail, D2D1_RECT_F {tr.left, tr.top + sh + 4.f, tr.right, tr.bottom}, fQrDetail,
+            DrawUiText (gfx, rt, qrDetail, D2D1_RECT_F {tr.left, tr.top + sh + 4.f, tr.right, tr.bottom}, fQrDetail,
                         Pal::TextSecondary);
         }
         else
@@ -6174,9 +6311,9 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
             const D2D1_RECT_F sr = shifted (rQrStatus);
             const float sw = std::max (20.f, sr.right - sr.left);
             const float sh = std::max (16.f, gfx.Measure (qrStatus, fQrStatus, sw).height);
-            DrawUiText (rt, qrStatus, D2D1_RECT_F {sr.left, sr.top, sr.right, sr.top + sh}, fQrStatus,
+            DrawUiText (gfx, rt, qrStatus, D2D1_RECT_F {sr.left, sr.top, sr.right, sr.top + sh}, fQrStatus,
                         qrStatusColor);
-            DrawUiText (rt, qrDetail, D2D1_RECT_F {sr.left, sr.top + sh + 4.f, sr.right, sr.bottom}, fQrDetail,
+            DrawUiText (gfx, rt, qrDetail, D2D1_RECT_F {sr.left, sr.top + sh + 4.f, sr.right, sr.bottom}, fQrDetail,
                         Pal::TextSecondary);
         }
     }
@@ -6189,21 +6326,21 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
         FillRect (rt, cr, Hex (0x18181B));
         StrokeRect (rt, cr, Pal::Border, 1.f);
         const std::wstring txt = ComboCurrentText (ctl);
-        DrawUiText (rt, txt, D2D1_RECT_F {cr.left + 10.f, cr.top, cr.right - 26.f, cr.bottom},
+        DrawUiText (gfx, rt, txt, D2D1_RECT_F {cr.left + 10.f, cr.top, cr.right - 26.f, cr.bottom},
                     gfx.Format (12.f, 400, 2 | 8), Pal::TextPrimary);
-        DrawUiText (rt, L"▾", D2D1_RECT_F {cr.right - 24.f, cr.top, cr.right - 6.f, cr.bottom},
+        DrawUiText (gfx, rt, L"▾", D2D1_RECT_F {cr.right - 24.f, cr.top, cr.right - 6.f, cr.bottom},
                     gfx.Format (11.f, 400, 4 | 8), Pal::TextSecondary);
     };
 
-    DrawUiText (rt, L"02  音质档位", shifted (rQualityLabel), fLabel, Pal::TextPrimary);
+    DrawUiText (gfx, rt, L"02  音质档位", shifted (rQualityLabel), fLabel, Pal::TextPrimary);
     drawComboPreview (rQualityCombo, comboQuality);
-    DrawUiText (rt, qualityHint, shifted (rQualityHint), fHint, Pal::TextTertiary);
+    DrawUiText (gfx, rt, qualityHint, shifted (rQualityHint), fHint, Pal::TextTertiary);
 
-    DrawUiText (rt, L"03  界面字体", shifted (rFontLabel), fLabel, Pal::TextPrimary);
+    DrawUiText (gfx, rt, L"03  界面字体", shifted (rFontLabel), fLabel, Pal::TextPrimary);
     drawComboPreview (rFontCombo, comboFont);
-    DrawUiText (rt, fontHint, shifted (rFontHint), fHint, Pal::TextTertiary);
+    DrawUiText (gfx, rt, fontHint, shifted (rFontHint), fHint, Pal::TextTertiary);
 
-    DrawUiText (rt, L"04  运行时目录", shifted (rDataLabel), fLabel, Pal::TextPrimary);
+    DrawUiText (gfx, rt, L"04  运行时目录", shifted (rDataLabel), fLabel, Pal::TextPrimary);
     const D2D1_RECT_F dataBox = shifted (rDataBox);
     FillRound (rt, dataBox, 2.f, Pal::InputWell);
     StrokeRound (rt, dataBox, 2.f, Pal::Border, 1.f);
@@ -6212,7 +6349,7 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
     dataTextR.right -= 9.f;
     dataTextR.top += 7.f;
     dataTextR.bottom -= 7.f;
-    DrawUiText (rt, dataDir, dataTextR, fMono, Pal::TextSecondary);
+    DrawUiText (gfx, rt, dataDir, dataTextR, fMono, Pal::TextSecondary);
 
     D2D1_RECT_F sr = shifted (rSaveBtn);
     const bool saveHover = hover == WSave;
@@ -6222,7 +6359,7 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
         sr.bottom += 1.f;
     }
     FillRound (rt, sr, 2.f, saveHover ? Pal::AccentStrong : Pal::Accent);
-    DrawUiText (rt, L"保存设置", sr, gfx.Format (12.f, 700, 4 | 8), Pal::OnAccent);
+    DrawUiText (gfx, rt, L"保存设置", sr, gfx.Format (12.f, 700, 4 | 8), Pal::OnAccent);
 
     D2D1_RECT_F cr = shifted (rClearCacheBtn);
     const bool clearHover = hover == WClearCache;
@@ -6233,7 +6370,7 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
     }
     FillRound (rt, cr, 2.f, clearHover ? Hex (0x2A1416) : Pal::Bg);
     StrokeRound (rt, cr, 2.f, clearHover ? Pal::Danger : Hex (0x4A2628), 1.f);
-    DrawUiText (rt, L"清理缓存", cr, gfx.Format (12.f, 700, 4 | 8), Pal::Danger);
+    DrawUiText (gfx, rt, L"清理缓存", cr, gfx.Format (12.f, 700, 4 | 8), Pal::Danger);
 
     if (! saveStatus.empty ())
     {
@@ -6242,7 +6379,7 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
             sc = Pal::Success;
         else if (saveStatusKind == 2)
             sc = Pal::Danger;
-        DrawUiText (rt, saveStatus, shifted (rSaveStatus), gfx.Format (11.f, 400, 1), sc);
+        DrawUiText (gfx, rt, saveStatus, shifted (rSaveStatus), gfx.Format (11.f, 400, 1), sc);
     }
     rt->PopAxisAlignedClip ();
 
@@ -6261,7 +6398,7 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
     FillRect (rt, D2D1_RECT_F {drawerX, 0.f, drawerX + drawerWidth, 48.f}, Hex (0x101012));
     FillRect (rt, D2D1_RECT_F {drawerX, 0.f, drawerX + 48.f, 2.f}, Pal::Accent);
     FillRect (rt, D2D1_RECT_F {drawerX, 47.f, drawerX + drawerWidth, 48.f}, Pal::Border);
-    DrawUiText (rt, L"设置  //  CONFIG", D2D1_RECT_F {drawerX + 18.f, 0.f, drawerX + drawerWidth - 84.f, 48.f},
+    DrawUiText (gfx, rt, L"设置  //  CONFIG", D2D1_RECT_F {drawerX + 18.f, 0.f, drawerX + drawerWidth - 84.f, 48.f},
                 gfx.Format (13.f, 700, 8 | 32), Pal::TextPrimary);
     D2D1_RECT_F closeR = rDrawerClose;
     closeR.left += deltaX;
@@ -6274,7 +6411,7 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
     }
     FillRound (rt, closeR, 2.f, closeHover ? Pal::Elevated : Pal::Surface);
     StrokeRound (rt, closeR, 2.f, closeHover ? Pal::TextPrimary : Pal::BorderStrong, 1.f);
-    DrawUiText (rt, L"关闭", closeR, gfx.Format (11.f, 600, 4 | 8),
+    DrawUiText (gfx, rt, L"关闭", closeR, gfx.Format (11.f, 600, 4 | 8),
                 closeHover ? Pal::TextPrimary : Pal::TextSecondary);
 }
 
@@ -6286,8 +6423,8 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
     FillRect (rt, D2D1_RECT_F {rBeatPanel.left, rBeatPanel.top, rBeatPanel.left + 2.f, rBeatPanel.bottom},
               Pal::Accent);
 
-    DrawUiText (rt, L"02 // BEAT & KEY", rBeatIndex, gfx.Format (10.f, 700, 8 | 32), Pal::Accent);
-    DrawUiText (rt, L"LOCAL ANALYSIS", rBeatSide, gfx.Format (9.5f, 400, 8 | 16 | 32), Pal::TextTertiary);
+    DrawUiText (gfx, rt, L"02 // BEAT & KEY", rBeatIndex, gfx.Format (10.f, 700, 8 | 32), Pal::Accent);
+    DrawUiText (gfx, rt, L"LOCAL ANALYSIS", rBeatSide, gfx.Format (9.5f, 400, 8 | 16 | 32), Pal::TextTertiary);
 
     std::wstring trackLine = L"尚未解析曲目";
     if (hasTrack)
@@ -6296,7 +6433,7 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
         if (! trArtists.empty ())
             trackLine += L" — " + trArtists;
     }
-    DrawUiText (rt, trackLine, rBeatTrack, gfx.Format (12.f, 400, 2 | 8),
+    DrawUiText (gfx, rt, trackLine, rBeatTrack, gfx.Format (12.f, 400, 2 | 8),
                 hasTrack ? Pal::TextSecondary : Pal::TextTertiary);
     FillRect (rt,
               D2D1_RECT_F {rBeatPanel.left + 20.f, rBeatTrack.bottom + 5.f, rBeatPanel.right - 20.f,
@@ -6306,11 +6443,11 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
     const std::wstring bpmValue = BpmText ();
     const bool done = ! bpmValue.empty ();
     const std::wstring bpmText = done ? bpmValue : std::wstring (L"--");
-    DrawUiText (rt, bpmText, rBeatBpm, gfx.Format (46.f, 800, 8 | 32), done ? Pal::TextPrimary : Pal::TextTertiary);
-    DrawUiText (rt, L"BPM", rBeatBpmUnit, gfx.Format (11.f, 700, 8 | 32), Pal::TextTertiary);
-    DrawUiText (rt, L"KEY // 调性", rBeatKeyLabel, gfx.Format (9.5f, 700, 8 | 32), Pal::TextTertiary);
+    DrawUiText (gfx, rt, bpmText, rBeatBpm, gfx.Format (46.f, 800, 8 | 32), done ? Pal::TextPrimary : Pal::TextTertiary);
+    DrawUiText (gfx, rt, L"BPM", rBeatBpmUnit, gfx.Format (11.f, 700, 8 | 32), Pal::TextTertiary);
+    DrawUiText (gfx, rt, L"KEY // 调性", rBeatKeyLabel, gfx.Format (9.5f, 700, 8 | 32), Pal::TextTertiary);
     const std::wstring keyText = done && ! beatKey.empty () ? beatKey : std::wstring (L"--");
-    DrawUiText (rt, keyText, rBeatKeyValue, gfx.Format (20.f, 700, 8), done ? Pal::TextPrimary : Pal::TextTertiary);
+    DrawUiText (gfx, rt, keyText, rBeatKeyValue, gfx.Format (20.f, 700, 8), done ? Pal::TextPrimary : Pal::TextTertiary);
 
     std::wstring statusText;
     D2D1_COLOR_F statusColor = Pal::TextTertiary;
@@ -6337,8 +6474,8 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
     {
         statusText = L"等待分析";
     }
-    DrawUiText (rt, statusText, rBeatStatus, gfx.Format (11.5f, 400, 2 | 8), statusColor);
-    DrawUiText (rt, L"按钮把取整 BPM 写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。", rBeatHint,
+    DrawUiText (gfx, rt, statusText, rBeatStatus, gfx.Format (11.5f, 400, 2 | 8), statusColor);
+    DrawUiText (gfx, rt, L"按钮把取整 BPM 写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。", rBeatHint,
                 gfx.Format (10.5f, 400, 2 | 8), Pal::TextTertiary);
 
     const bool copyEnabled = done;
@@ -6354,7 +6491,7 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
     FillRound (rt, cr, 2.f, ! copyEnabled ? Hex (0x2D1B1A) : (copyHovered ? Pal::AccentStrong : Pal::Accent));
     if (! copyEnabled)
         StrokeRound (rt, cr, 2.f, Hex (0x4A2826), 1.f);
-    DrawUiText (rt, copied ? L"已复制 BPM" : L"复制 BPM", cr, gfx.Format (12.5f, 700, 4 | 8),
+    DrawUiText (gfx, rt, copied ? L"已复制 BPM" : L"复制 BPM", cr, gfx.Format (12.5f, 700, 4 | 8),
                 ! copyEnabled ? Hex (0x8F6865) : Pal::OnAccent);
 
     const bool retryEnabled = hasTrack && ! trFilePath.empty () && beatState != BeatState::Running;
@@ -6368,7 +6505,7 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
     }
     FillRound (rt, rr, 2.f, retryHovered ? Pal::Elevated : Pal::Bg);
     StrokeRound (rt, rr, 2.f, retryHovered ? Pal::TextPrimary : Pal::BorderStrong, 1.f);
-    DrawUiText (rt, beatState == BeatState::Running ? L"分析中…" : L"重新分析", rr, gfx.Format (11.5f, 600, 4 | 8),
+    DrawUiText (gfx, rt, beatState == BeatState::Running ? L"分析中…" : L"重新分析", rr, gfx.Format (11.5f, 600, 4 | 8),
                 retryEnabled ? (retryHovered ? Pal::TextPrimary : Pal::TextSecondary)
                              : WithAlpha (Pal::TextSecondary, 0.45f));
 }

@@ -62,6 +62,8 @@ constexpr UINT kMsgPostFailTest = WM_APP + 0x6F;
 constexpr UINT kMsgCoverTest = WM_APP + 0x70;
 constexpr UINT kMsgCancelTest = WM_APP + 0x71;
 constexpr UINT kMsgZoomPersist = WM_APP + 0x72; // test hook: persisted zoom step through the UI path (T04)
+constexpr UINT kMsgLayoutMetrics = WM_APP + 0x73; // test hook: log measured layout metrics (T05)
+constexpr UINT kMsgFontTest = WM_APP + 0x74;      // test hook: switch the UI font family (T05)
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -257,6 +259,49 @@ ChildInfo CollectChildren (HWND root)
     ChildInfo info;
     EnumChildWindows (root, EnumChildrenProc, reinterpret_cast<LPARAM> (&info));
     return info;
+}
+
+std::wstring Utf8ToWide (const std::string& s)
+{
+    if (s.empty ())
+        return {};
+    const int n = MultiByteToWideChar (CP_UTF8, 0, s.data (), static_cast<int> (s.size ()), nullptr, 0);
+    if (n <= 0)
+        return {};
+    std::wstring out (static_cast<size_t> (n), L'\0');
+    MultiByteToWideChar (CP_UTF8, 0, s.data (), static_cast<int> (s.size ()), out.data (), n);
+    return out;
+}
+
+// Minimal reader for a flat string field of config.json (used to restore the font after T05).
+std::string ReadConfigJsonString (const std::filesystem::path& configPath, const std::string& key)
+{
+    const std::string raw = ReadFileBytes (configPath);
+    const std::string needle = "\"" + key + "\"";
+    const size_t pos = raw.find (needle);
+    if (pos == std::string::npos)
+        return {};
+    const size_t colon = raw.find (':', pos + needle.size ());
+    if (colon == std::string::npos)
+        return {};
+    const size_t q1 = raw.find ('"', colon);
+    if (q1 == std::string::npos)
+        return {};
+    std::string out;
+    for (size_t i = q1 + 1; i < raw.size (); ++i)
+    {
+        const char ch = raw[i];
+        if (ch == '\\' && i + 1 < raw.size ())
+        {
+            ++i;
+            out.push_back (raw[i]);
+            continue;
+        }
+        if (ch == '"')
+            break;
+        out.push_back (ch);
+    }
+    return out;
 }
 
 int ReadConfigZoom (const std::filesystem::path& configPath)
@@ -2348,6 +2393,167 @@ int main ()
             if (it->path ().filename ().wstring ().rfind (L"config.json.corrupt-", 0) == 0)
                 std::filesystem::remove (it->path (), bEc);
     }
+    // T05: two editors attached on the same UI thread. Each instance must measure/lay out text with
+    // its own DirectWrite factory, so closing either one (including the one that initialised last)
+    // leaves the survivor's brand width, tab widths, drawer hint heights and Measure probe intact.
+    {
+        const std::wstring t05OriginalFont =
+            Utf8ToWide (ReadConfigJsonString (sandbox.dataDir / L"config.json", "font"));
+        const std::vector<std::wstring> t05Fonts = Netmusic::Fonts::List ();
+        std::wstring t05Font;
+        for (const wchar_t* preferred : {L"Microsoft YaHei", L"Arial", L"Segoe UI"})
+        {
+            if (std::wstring (preferred) != t05OriginalFont &&
+                std::find (t05Fonts.begin (), t05Fonts.end (), preferred) != t05Fonts.end ())
+            {
+                t05Font = preferred;
+                break;
+            }
+        }
+        for (size_t i = 0; t05Font.empty () && i < t05Fonts.size (); ++i)
+            if (t05Fonts[i] != t05OriginalFont)
+                t05Font = t05Fonts[i];
+
+        struct T05Editor
+        {
+            HWND host = nullptr;
+            IComponent* comp = nullptr;
+            IEditController* ctrl = nullptr;
+            IPlugView* view = nullptr;
+            HWND nativeHost = nullptr;
+        };
+        auto openEditor = [&] (T05Editor& e, const wchar_t* title) -> bool
+        {
+            e.host = CreateWindowExW (0, L"NetmusicEditorTestHost", title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+                                      CW_USEDEFAULT, 800, 600, nullptr, nullptr, GetModuleHandleW (nullptr), nullptr);
+            if (! e.host)
+                return false;
+            if (factory->createInstance (audioUid, IComponent::iid, reinterpret_cast<void**> (&e.comp)) != kResultOk ||
+                ! e.comp)
+                return false;
+            e.comp->initialize (nullptr);
+            e.comp->queryInterface (IEditController::iid, reinterpret_cast<void**> (&e.ctrl));
+            if (e.ctrl)
+                e.view = e.ctrl->createView ("editor");
+            if (! e.view || e.view->attached (e.host, kPlatformTypeHWND) != kResultOk)
+                return false;
+            ChildInfo info {};
+            for (int i = 0; i < 60 && ! info.host; ++i)
+            {
+                PumpFor (30);
+                info = CollectChildren (e.host);
+            }
+            e.nativeHost = info.host;
+            return e.nativeHost != nullptr;
+        };
+        auto closeEditor = [&] (T05Editor& e)
+        {
+            if (e.view)
+            {
+                e.view->removed ();
+                e.view->release ();
+                e.view = nullptr;
+            }
+            PumpFor (120);
+            if (e.ctrl)
+            {
+                e.ctrl->release ();
+                e.ctrl = nullptr;
+            }
+            if (e.comp)
+            {
+                e.comp->terminate ();
+                e.comp->release ();
+                e.comp = nullptr;
+            }
+            if (e.host)
+            {
+                DestroyWindow (e.host);
+                e.host = nullptr;
+            }
+            e.nativeHost = nullptr;
+            PumpFor (120);
+        };
+        auto metricsFor = [&] (HWND nativeHost) -> std::string
+        {
+            const size_t before = readLog ().size ();
+            SendMessageW (nativeHost, kMsgLayoutMetrics, 0, 0);
+            const std::string full = readLog ();
+            const std::string tail = full.size () > before ? full.substr (before) : std::string ();
+            return LastLineFor (tail, "event=layout-metrics");
+        };
+        static const char* kMetricKeys[] = {"brand=", "tabParse=", "tabBeat=", "cookieHint=",
+                                            "qualityHint=", "fontHint=", "probeW=", "probeH="};
+        auto metricsPositive = [&] (const std::string& line) -> bool
+        {
+            if (line.empty ())
+                return false;
+            for (const char* key : kMetricKeys)
+                if (std::atof (FieldOf (line, key).c_str ()) <= 0.0)
+                    return false;
+            return true;
+        };
+        auto sameMetrics = [&] (const std::string& a, const std::string& b) -> bool
+        {
+            if (a.empty () || b.empty ())
+                return false;
+            for (const char* key : kMetricKeys)
+                if (FieldOf (a, key) != FieldOf (b, key))
+                    return false;
+            return true;
+        };
+        auto runT05 = [&] (bool closeFirst)
+        {
+            T05Editor first;
+            T05Editor second;
+            const bool okFirst = openEditor (first, L"Netmusic T05 A");
+            const bool okSecond = openEditor (second, L"Netmusic T05 B");
+            check (okFirst && okSecond, "T05: two editors attach on the same UI thread");
+            if (okFirst && okSecond)
+            {
+                T05Editor& survivor = closeFirst ? second : first;
+                T05Editor& closing = closeFirst ? first : second;
+                const std::string before = metricsFor (survivor.nativeHost);
+                check (metricsPositive (before), "T05: surviving instance measures text before the close");
+                closeEditor (closing);
+                const std::string after = metricsFor (survivor.nativeHost);
+                check (metricsPositive (after) && sameMetrics (before, after),
+                       closeFirst ? "T05: closing A keeps instance B's brand/tab/hint/Measure results identical"
+                                  : "T05: closing B keeps instance A's brand/tab/hint/Measure results identical");
+                if (! t05Font.empty ())
+                {
+                    SendMessageW (survivor.nativeHost, kMsgFontTest, 0, reinterpret_cast<LPARAM> (t05Font.c_str ()));
+                    PumpFor (150);
+                    check (metricsPositive (metricsFor (survivor.nativeHost)),
+                           "T05: surviving instance keeps measuring after a font switch");
+                    SendMessageW (survivor.nativeHost, kMsgFontTest, 0,
+                                  reinterpret_cast<LPARAM> (t05OriginalFont.c_str ()));
+                    PumpFor (150);
+                    check (sameMetrics (before, metricsFor (survivor.nativeHost)),
+                           "T05: switching the font back restores the surviving instance's measurements");
+                }
+                SendMessageW (survivor.nativeHost, kMsgPage, 1, 0);
+                PumpFor (120);
+                SendMessageW (survivor.nativeHost, kMsgPage, 0, 0);
+                PumpFor (120);
+                check (metricsPositive (metricsFor (survivor.nativeHost)),
+                       "T05: surviving instance keeps measuring after page switches");
+                SendMessageW (survivor.nativeHost, kMsgOpenSettings, 1, 0);
+                PumpFor (200);
+                check (metricsPositive (metricsFor (survivor.nativeHost)),
+                       "T05: surviving instance keeps measuring with the drawer open");
+                SendMessageW (survivor.nativeHost, kMsgOpenSettings, 0, 0);
+                PumpFor (200);
+                check (metricsPositive (metricsFor (survivor.nativeHost)),
+                       "T05: surviving instance keeps measuring after the drawer closes");
+            }
+            closeEditor (first);
+            closeEditor (second);
+        };
+        runT05 (true);
+        runT05 (false);
+    }
+
     check (view->removed () == kResultOk, "view->removed()");
     view->release ();
     PumpFor (250);
@@ -2412,6 +2618,9 @@ int main ()
                 SendMessageW (prodChildren.host, kMsgPostFailTest, 0, 0);
                 SendMessageW (prodChildren.host, kMsgCoverTest, 0, 0);
                 SendMessageW (prodChildren.host, kMsgZoomPersist, 1, 0);
+                SendMessageW (prodChildren.host, kMsgLayoutMetrics, 0, 0);
+                SendMessageW (prodChildren.host, kMsgFontTest, 0,
+                              reinterpret_cast<LPARAM> (L"Microsoft YaHei"));
                 PumpFor (200);
                 const std::string prodCfgAfter = ReadFileBytes (prodCfgPath);
                 check (prodCfgAfter == prodConfig,
@@ -2438,6 +2647,10 @@ int main ()
                        "production-gate: post-fail hook is ignored");
                 check (prodTail.find ("event=cover") == std::string::npos,
                        "production-gate: cover hook is ignored");
+                check (prodTail.find ("event=layout-metrics") == std::string::npos,
+                       "production-gate: layout metrics hook is ignored");
+                check (prodTail.find ("event=font-test") == std::string::npos,
+                       "production-gate: font test hook is ignored");
                 check (SendMessageW (prodChildren.host, kMsgMsgStats, 0, 0) == 0,
                        "production-gate: stats hook reports zero outside test mode");
                 ChildInfo prodChildrenAfter = CollectChildren (prodHost);
