@@ -359,6 +359,8 @@ struct TestSandbox
     std::wstring prevTestMode;
     bool hadDataDir = false;
     std::wstring prevDataDir;
+    bool hadOnnxDll = false;
+    std::wstring prevOnnxDll;
     HWND prevForeground = nullptr;
     struct ClipItem
     {
@@ -401,6 +403,9 @@ struct TestSandbox
         const EnvSnapshot dd = ReadEnvSnapshot (L"NETMUSIC_DATA_DIR");
         hadDataDir = dd.existed;
         prevDataDir = dd.value;
+        const EnvSnapshot od = ReadEnvSnapshot (L"NETMUSIC_ONNXRUNTIME_DLL");
+        hadOnnxDll = od.existed;
+        prevOnnxDll = od.value;
 
         SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", L"1");
         SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", dataDir.wstring ().c_str ());
@@ -416,6 +421,10 @@ struct TestSandbox
             SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", prevDataDir.c_str ());
         else
             SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", nullptr);
+        if (hadOnnxDll)
+            SetEnvironmentVariableW (L"NETMUSIC_ONNXRUNTIME_DLL", prevOnnxDll.c_str ());
+        else
+            SetEnvironmentVariableW (L"NETMUSIC_ONNXRUNTIME_DLL", nullptr);
         RestoreClipboard ();
         for (auto& item : clipboard)
         {
@@ -574,6 +583,30 @@ int main ()
     TestSandbox sandbox (repoRoot);
     // Initial zoom is read before the plugin starts (from the seeded isolated config).
     const int initialZoom = ReadConfigZoom (sandbox.dataDir / L"config.json");
+
+    // T09: stage a copy of onnxruntime.dll inside the isolated data dir and make the plugin load
+    // that copy; after ExitDll the copy must be unlocked (FreeLibrary no longer holds it open).
+    const std::filesystem::path t09RuntimeDir = sandbox.dataDir / L"_t09_runtime";
+    const std::filesystem::path t09Dll = t09RuntimeDir / L"onnxruntime.dll";
+    const std::filesystem::path t09DllSrc = exePath.parent_path () / L"onnxruntime.dll";
+    std::error_code t09Ec;
+    std::filesystem::create_directories (t09RuntimeDir, t09Ec);
+    t09Ec.clear ();
+    std::filesystem::copy_file (t09DllSrc, t09Dll, std::filesystem::copy_options::overwrite_existing, t09Ec);
+    const bool t09CopyOk = ! t09Ec && std::filesystem::exists (t09Dll, t09Ec);
+    check (t09CopyOk, "T09: staged onnxruntime.dll copy for unload test");
+    if (t09CopyOk)
+        SetEnvironmentVariableW (L"NETMUSIC_ONNXRUNTIME_DLL", t09Dll.wstring ().c_str ());
+    // A loaded DLL stays readable, but an exclusive read/write open fails with a sharing
+    // violation until FreeLibrary drops the loader's reference.
+    auto t09ExclusiveOpen = [] (const std::filesystem::path& p) {
+        HANDLE h = CreateFileW (p.c_str (), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+            return false;
+        CloseHandle (h);
+        return true;
+    };
 
     const std::filesystem::path logPath = repoRoot / L"build" / L"editortest-bridge.log";
     std::error_code ec;
@@ -3143,8 +3176,34 @@ int main ()
     check (CacheFingerprint (repoRoot / L".runtime" / L"cache") == sandbox.realCacheBefore,
            "real .runtime/cache is unchanged by the isolated test run");
 
+    // T09: the models ran from the staged copy (T08 analysis); while the runtime is loaded the
+    // process holds onnxruntime.dll open, so an exclusive open must still fail here.
+    check (t09CopyOk && ! t09ExclusiveOpen (t09Dll),
+           "T09: onnxruntime.dll copy is locked while the plugin runtime is loaded");
+
     factory->release ();
     exitDll ();
+    // T09 acceptance: all views were closed (analysis threads joined) and ExitDll ran the module
+    // deinit, which released the OrtEnv and FreeLibrary'd onnxruntime.dll: the copy can now be
+    // opened exclusively, moved and deleted.
+    check (t09CopyOk && t09ExclusiveOpen (t09Dll),
+           "T09: ExitDll unloaded the onnxruntime.dll copy (exclusive open succeeds)");
+    if (t09CopyOk)
+    {
+        const std::filesystem::path t09Moved = t09RuntimeDir / L"onnxruntime-moved.dll";
+        std::error_code moveEc;
+        std::filesystem::rename (t09Dll, t09Moved, moveEc);
+        check (! moveEc && std::filesystem::exists (t09Moved, t09Ec),
+               "T09: onnxruntime.dll copy can be moved after ExitDll");
+        std::error_code delEc;
+        const bool deleted = std::filesystem::remove (t09Moved, delEc);
+        check (deleted && ! delEc, "T09: onnxruntime.dll copy can be deleted after ExitDll");
+    }
+    else
+    {
+        check (false, "T09: onnxruntime.dll copy can be moved after ExitDll");
+        check (false, "T09: onnxruntime.dll copy can be deleted after ExitDll");
+    }
     DestroyWindow (hwnd);
     OleUninitialize ();
 

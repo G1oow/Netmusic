@@ -226,6 +226,7 @@ bool RunModel (const std::vector<float>& mel, int frames, std::vector<float>& be
     std::vector<float> chunk;
     std::vector<std::vector<float>> outputs;
     std::vector<std::vector<int64_t>> shapes;
+    std::vector<size_t> expected (2, 0);
     for (int si = static_cast<int> (starts.size ()) - 1; si >= 0; --si)
     {
         if (cancel && cancel->load ())
@@ -245,7 +246,9 @@ bool RunModel (const std::vector<float>& mel, int frames, std::vector<float>& be
                          static_cast<size_t> (hi - lo) * kMels * sizeof (float));
 
         const int64_t shape[3] = {1, chunkFrames, kMels};
-        if (! session.Run ("mel", chunk.data (), shape, 3, outputs, shapes, error, cancel))
+        expected[0] = static_cast<size_t> (chunkFrames);
+        expected[1] = static_cast<size_t> (chunkFrames);
+        if (! session.Run ("mel", chunk.data (), shape, 3, expected, outputs, shapes, error, cancel))
             return false;
         if (outputs.size () < 2 || outputs[0].size () != static_cast<size_t> (chunkFrames) ||
             outputs[1].size () != static_cast<size_t> (chunkFrames))

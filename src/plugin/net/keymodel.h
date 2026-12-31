@@ -1,4 +1,5 @@
-// Local key estimation with the S-KEY model (Deezer, MIT), run through ONNX Runtime.
+// Local key estimation with the S-KEY model (Deezer; the inference code is MIT, but the exported
+// model weights are licensed for non-commercial research use only), run through ONNX Runtime.
 #pragma once
 
 #include <atomic>

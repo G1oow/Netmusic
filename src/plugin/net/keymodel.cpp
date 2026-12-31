@@ -70,9 +70,10 @@ bool EstimateKey (const std::vector<float>& mono, int sampleRate, int& tonic, bo
     }
 
     const int64_t shape[2] = {1, static_cast<int64_t> (n)};
+    const std::vector<size_t> expected = {24};
     std::vector<std::vector<float>> outputs;
     std::vector<std::vector<int64_t>> shapes;
-    if (! session.Run ("audio", input.data (), shape, 2, outputs, shapes, error, cancel))
+    if (! session.Run ("audio", input.data (), shape, 2, expected, outputs, shapes, error, cancel))
         return false;
     if (outputs.empty () || outputs[0].size () != 24)
     {

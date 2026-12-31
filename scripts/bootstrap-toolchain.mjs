@@ -127,7 +127,7 @@ if (!fs.existsSync(path.join(ortDir, 'bin', 'onnxruntime.dll'))) {
   fs.rmSync(tmp, { recursive: true, force: true });
 } else console.log('[toolchain] ONNX Runtime already present');
 
-// 5) Models: Beat This! small (BPM) + S-KEY (key), both MIT -------------------
+// 5) Models: Beat This! small (BPM, MIT weights) + S-KEY (key, non-commercial weights) ---
 const modelsDir = path.join(tc, 'models');
 fs.mkdirSync(modelsDir, { recursive: true });
 const MODELS = [

@@ -2,6 +2,8 @@
 // plus GetPluginFactory defined here with C linkage so hosts can resolve the plain symbol name.
 #include "netmusic.h"
 
+#include "net/onnxrt.h"
+
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/vsttypes.h"
 #include "public.sdk/source/main/pluginfactory.h"
@@ -19,6 +21,10 @@ bool InitModule ()
 
 bool DeinitModule ()
 {
+    // ExitDll runs after the host has removed every editor view; view teardown joins the
+    // background analysis threads, so the model runtime can release its OrtEnv and unload
+    // onnxruntime.dll instead of staying mapped (and locking the file) for the host's lifetime.
+    Netmusic::Onnx::Shutdown ();
     return true;
 }
 
