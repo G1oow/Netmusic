@@ -63,6 +63,7 @@ constexpr UINT kMsgDragDeferFinish = WM_APP + 0x6E; // test hook: finish the sim
 constexpr UINT kMsgPostFailTest = WM_APP + 0x6F;   // test hook: force a worker/QR post failure (lp = target HWND, 0 = null)
 constexpr UINT kMsgCoverTest = WM_APP + 0x70;      // test hook: start the cover thread (lp = optional URL)
 constexpr UINT kMsgCancelTest = WM_APP + 0x71;     // test hook: trigger the cancel button action
+constexpr UINT kMsgZoomPersist = WM_APP + 0x72;    // test hook: wp = delta zoom steps, persisted (T04)
 constexpr UINT_PTR kTimerDrawer = 1;
 constexpr UINT_PTR kTimerProgress = 2;
 constexpr UINT_PTR kTimerSync = 3;
@@ -2704,6 +2705,7 @@ struct NativeUi::Impl
     void SaveSettingsAction ();
     void ClearCacheAction ();
     void ApplyZoom (int deltaSteps, bool persist = true);
+    void AdoptMergedConfig (const Config& merged);
 
     void StartDrag ();
     void CompleteDrag (HRESULT hr, DWORD effect);
@@ -2987,6 +2989,11 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
          std::to_wstring (static_cast<int> (std::lround (H))) + L" px=" + std::to_wstring (widthPx) + L"x" +
          std::to_wstring (heightPx) + L" dpi=" + std::to_wstring (dpi));
     Log (L"event=controls edit=2 combo=2");
+    if (config.corrupt)
+    {
+        Log (L"event=config-corrupt backup=" + config.corruptBackup);
+        ShowBanner (0, config.loadNote.empty () ? std::wstring (L"配置文件损坏，已使用默认设置") : config.loadNote);
+    }
     InvalidateRect (hwnd, nullptr, FALSE);
     return true;
 }
@@ -3922,7 +3929,8 @@ void NativeUi::Impl::ApplyQrConfirmed (const std::wstring& rawCookie)
     Config next = config;
     next.cookie = cookie;
     std::wstring err;
-    if (! next.Save (&err))
+    Config merged;
+    if (! next.SaveFields (kCfgCookie, &err, &merged))
     {
         qrState = QrState::Error;
         qrStatus = L"登录成功但保存失败";
@@ -3936,7 +3944,7 @@ void NativeUi::Impl::ApplyQrConfirmed (const std::wstring& rawCookie)
             InvalidateRect (hwnd, nullptr, FALSE);
         return;
     }
-    config = next;
+    AdoptMergedConfig (merged);
     if (editCookie)
         SetWindowTextW (editCookie, config.cookie.c_str ());
     qrState = QrState::Confirmed;
@@ -4238,18 +4246,26 @@ void NativeUi::Impl::SaveSettingsAction ()
             font = fontValues[static_cast<size_t> (sel)];
     }
     Config next = config;
-    next.cookie = cookieText;
     next.quality = quality;
     next.font = font;
+    // Cookie is only written when the user actually edited the box (the on-disk value may be a
+    // newer login state written by another instance); saving never touches zoom.
+    unsigned fields = kCfgQuality | kCfgFont;
+    if (cookieText != config.cookie)
+    {
+        next.cookie = cookieText;
+        fields |= kCfgCookie;
+    }
     std::wstring err;
-    if (! next.Save (&err))
+    Config merged;
+    if (! next.SaveFields (fields, &err, &merged))
     {
         saveStatus = err.empty () ? L"保存失败" : err;
         saveStatusKind = 2;
         InvalidateUi ();
         return;
     }
-    config = next;
+    AdoptMergedConfig (merged);
     if (editCookie)
         SetWindowTextW (editCookie, config.cookie.c_str ());
     ApplyFonts ();
@@ -4270,10 +4286,18 @@ void NativeUi::Impl::ClearCacheAction ()
         InvalidateUi ();
         return;
     }
-    const int removed = Runtime::ClearCache ();
-    saveStatus = L"已清理缓存：删除 " + std::to_wstring (removed) + L" 个文件";
+    const Runtime::CacheClearResult cleared = Runtime::ClearCache ();
+    if (! cleared.ok)
+    {
+        saveStatus = cleared.error.empty () ? L"清理缓存失败" : cleared.error;
+        saveStatusKind = 2;
+        Log (L"event=clearCache ok=0");
+        InvalidateUi ();
+        return;
+    }
+    saveStatus = L"已清理缓存：删除 " + std::to_wstring (cleared.removedFiles) + L" 个文件";
     saveStatusKind = 1;
-    Log (L"event=clearCache removed=" + std::to_wstring (removed));
+    Log (L"event=clearCache ok=1 removed=" + std::to_wstring (cleared.removedFiles));
     if (hasTrack)
     {
         trFilePath.clear ();
@@ -4288,6 +4312,27 @@ void NativeUi::Impl::ClearCacheAction ()
     InvalidateUi ();
 }
 
+// Applies the merged on-disk config returned by Config::SaveFields (T04): fields written by other
+// instances (e.g. a fresh login state) are adopted here without discarding them.
+void NativeUi::Impl::AdoptMergedConfig (const Config& merged)
+{
+    const int oldZoom = config.zoom;
+    const std::wstring oldFont = config.font;
+    config = merged;
+    config.corrupt = false;
+    config.loadNote.clear ();
+    config.corruptBackup.clear ();
+    if (config.zoom != oldZoom)
+    {
+        SyncScale ();
+        ApplyControlMetrics ();
+        layoutDirty = true;
+        EnsureLayout ();
+        UpdateChildren ();
+    }
+    if (config.font != oldFont)
+        ApplyFonts ();
+}
 void NativeUi::Impl::ApplyZoom (int deltaSteps, bool persist)
 {
     const int next = std::clamp (config.zoom + deltaSteps, kZoomMin, kZoomMax);
@@ -4298,14 +4343,15 @@ void NativeUi::Impl::ApplyZoom (int deltaSteps, bool persist)
         Config updated = config;
         updated.zoom = next;
         std::wstring err;
-        if (! updated.Save (&err))
+        Config merged;
+        if (! updated.SaveFields (kCfgZoom, &err, &merged))
         {
             ShowBanner (0, err.empty () ? L"保存缩放设置失败" : err);
             footerStatus = L"缩放保存失败";
             InvalidateUi ();
             return;
         }
-        config = updated;
+        AdoptMergedConfig (merged);
     }
     else
     {
@@ -5471,6 +5517,10 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case kMsgCancelTest: // test hook: trigger the same cancel action as the cancel button
         if (Runtime::TestMode ())
             self->CancelResolve ();
+        return 0;
+    case kMsgZoomPersist: // test hook: delta zoom steps through the real persisted UI path (T04)
+        if (Runtime::TestMode ())
+            self->ApplyZoom (static_cast<int> (wp) * kZoomStep, true);
         return 0;
     default:
         break;

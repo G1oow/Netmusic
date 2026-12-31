@@ -5,6 +5,7 @@
 
 #include "fetch.h"
 #include "http.h"
+#include "json.h"
 #include "netease.h"
 #include "qrcode.h"
 #include "runtime.h"
@@ -21,6 +22,9 @@
 
 #include <cstdio>
 #include <cwchar>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -187,7 +191,7 @@ int CmdConfig ()
     test.font = L"Microsoft YaHei";
     test.zoom = 110;
     std::wstring err;
-    if (! test.Save (&err))
+    if (! test.SaveFields (kCfgAll, &err))
     {
         Print (L"error", err);
         return 1;
@@ -201,18 +205,39 @@ int CmdConfig ()
     Print (L"zoom", std::to_wstring (loaded.zoom));
     Print (L"roundtrip", ok ? L"ok" : L"MISMATCH");
     // Restore whatever was there before the test.
-    original.Save ();
+    original.SaveFields (kCfgAll);
     return ok ? 0 : 1;
 }
 
-int CmdClearCache ()
+// Clear-cache CLI (T04): clearing the real data directory requires an explicit --yes; an isolated
+// test data directory (NETMUSIC_DATA_DIR) is cleared without confirmation.
+bool ClearCacheCliAllowed (bool isolated, bool confirmed)
 {
-    const int removed = Runtime::ClearCache ();
-    Print (L"removedFiles", std::to_wstring (removed));
+    return isolated || confirmed;
+}
+
+int CmdClearCache (int argc, wchar_t** argv)
+{
+    bool confirmed = false;
+    for (int i = 2; i < argc; ++i)
+        if (std::wstring (argv[i]) == L"--yes" || std::wstring (argv[i]) == L"-y")
+            confirmed = true;
+    const bool isolated = ! Runtime::EnvString (L"NETMUSIC_DATA_DIR").empty ();
+    if (! ClearCacheCliAllowed (isolated, confirmed))
+    {
+        Print (L"error", L"clear-cache 会删除当前数据目录的缓存：" + Runtime::CacheDir ().wstring () +
+                             L"；请附加 --yes 显式确认（隔离测试目录免确认）");
+        return 2;
+    }
+    const Runtime::CacheClearResult res = Runtime::ClearCache ();
+    Print (L"ok", res.ok ? L"true" : L"false");
+    Print (L"removedFiles", std::to_wstring (res.removedFiles));
+    if (! res.error.empty ())
+        Print (L"error", res.error);
     std::error_code ec;
     Print (L"cacheDirExists", std::filesystem::exists (Runtime::CacheDir (), ec) ? L"true" : L"false");
     Print (L"configStillExists", std::filesystem::exists (Runtime::ConfigPath (), ec) ? L"true" : L"false");
-    return 0;
+    return res.ok ? 0 : 1;
 }
 
 int CmdCrypto (int argc, wchar_t** argv)
@@ -806,6 +831,186 @@ int CmdCancelTest ()
     return ok ? 0 : 1;
 }
 
+std::string CfgTestRead (const Path& p)
+{
+    std::ifstream in (p, std::ios::binary);
+    std::ostringstream ss;
+    if (in)
+        ss << in.rdbuf ();
+    return ss.str ();
+}
+
+void CfgTestWrite (const Path& p, const std::string& data)
+{
+    std::error_code ec;
+    if (p.has_parent_path ())
+        std::filesystem::create_directories (p.parent_path (), ec);
+    std::ofstream out (p, std::ios::binary | std::ios::trunc);
+    out.write (data.data (), static_cast<std::streamsize> (data.size ()));
+}
+
+// T04: multi-instance field-level merge, concurrent writer stress, corrupt-file protection and
+// cache clear results. Runs inside an isolated NETMUSIC_DATA_DIR temp directory.
+int CmdConfigTest ()
+{
+    bool ok = true;
+    EnvGuard dataDirGuard (L"NETMUSIC_DATA_DIR");
+    wchar_t tmp[1024] = {};
+    const DWORD n = GetTempPathW (1024, tmp);
+    const Path dir = Path (std::wstring (tmp, n)) /
+                     (L"netmusic-cfgtest-" + std::to_wstring (GetCurrentProcessId ()) + L"-" +
+                      std::to_wstring (GetTickCount64 ()));
+    std::error_code ec;
+    std::filesystem::create_directories (dir, ec);
+    SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", dir.wstring ().c_str ());
+    const Path cfgPath = dir / L"config.json";
+
+    // 1) Field-level merge: A loads an empty cookie, B saves a new cookie, A then saves zoom only.
+    {
+        const Config a = Config::Load ();
+        Config b;
+        b.cookie = L"MUSIC_U=cfgtest-b; __csrf=csrf-b";
+        std::wstring err;
+        TCheck (ok, L"cfg-merge-b-cookie-save", b.SaveFields (kCfgCookie, &err));
+        Config a2 = a;
+        a2.zoom = 110;
+        Config merged;
+        TCheck (ok, L"cfg-merge-a-zoom-save", a2.SaveFields (kCfgZoom, &err, &merged));
+        const Config disk = Config::Load ();
+        TCheck (ok, L"cfg-merge-keeps-b-cookie", disk.cookie == b.cookie);
+        TCheck (ok, L"cfg-merge-applies-a-zoom", disk.zoom == 110 && disk.quality == L"lossless");
+        TCheck (ok, L"cfg-merge-reports-merged", merged.cookie == b.cookie && merged.zoom == 110);
+    }
+
+    // 2) Concurrent writers: legal JSON, no leftover temp files, fields still valid.
+    {
+        Config seeder;
+        seeder.cookie = L"MUSIC_U=cfgtest-seed; __csrf=csrf-seed";
+        seeder.quality = L"exhigh";
+        seeder.font = L"Microsoft YaHei";
+        seeder.zoom = 100;
+        std::wstring err;
+        TCheck (ok, L"cfg-seed", seeder.SaveFields (kCfgAll, &err));
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t)
+        {
+            workers.emplace_back ([t] () {
+                for (int i = 0; i < 40; ++i)
+                {
+                    Config c;
+                    if (t % 2 == 0)
+                    {
+                        c.zoom = kZoomMin + ((i * 10) % 60);
+                        c.SaveFields (kCfgZoom);
+                    }
+                    else
+                    {
+                        c.font = (i % 2 == 0) ? L"Microsoft YaHei" : L"Segoe UI";
+                        c.SaveFields (kCfgFont);
+                    }
+                }
+            });
+        }
+        for (auto& w : workers)
+            w.join ();
+        Json::Value root;
+        TCheck (ok, L"cfg-concurrent-valid-json", Json::Parse (CfgTestRead (cfgPath), root) && root.isObject ());
+        const Config disk = Config::Load ();
+        TCheck (ok, L"cfg-concurrent-keeps-cookie", disk.cookie == L"MUSIC_U=cfgtest-seed; __csrf=csrf-seed");
+        TCheck (ok, L"cfg-concurrent-zoom-range", disk.zoom >= kZoomMin && disk.zoom <= kZoomMax);
+        TCheck (ok, L"cfg-concurrent-keeps-quality", disk.quality == L"exhigh");
+        int leftovers = 0;
+        for (std::filesystem::directory_iterator it (dir, ec), end; ! ec && it != end; it.increment (ec))
+        {
+            const std::wstring name = it->path ().filename ().wstring ();
+            if (name.find (L".tmp") != std::wstring::npos)
+                ++leftovers;
+        }
+        TCheck (ok, L"cfg-concurrent-no-temp-leftovers", leftovers == 0);
+    }
+
+    // 3) Corrupt config: backup first, salvage readable fields, never write an empty login state.
+    {
+        const std::wstring cookieValue =
+            std::wstring (L"MUSIC_U") + L"=" + L"cfgtest-corrupt; __csrf=csrf-x";
+        const std::string corrupt =
+            std::string ("{\n  \"cookie\": \"") + Text::ToUtf8 (cookieValue) +
+            "\",\n  \"quality\": \"exhigh\",\n"
+            "  \"font\": \"Segoe UI\",\n  \"zoom\": 120,\n  \"extra\": [1, 2";
+        CfgTestWrite (cfgPath, corrupt);
+        const Config broken = Config::Load ();
+        TCheck (ok, L"cfg-corrupt-flagged",
+                broken.corrupt && ! broken.corruptBackup.empty () && ! broken.loadNote.empty ());
+        TCheck (ok, L"cfg-corrupt-defaults", broken.cookie.empty () && broken.zoom == 100);
+        TCheck (ok, L"cfg-corrupt-backup-exact", CfgTestRead (dir / broken.corruptBackup) == corrupt);
+
+        Config z;
+        z.zoom = 90;
+        std::wstring err;
+        Config merged;
+        TCheck (ok, L"cfg-corrupt-zoom-save", z.SaveFields (kCfgZoom, &err, &merged));
+        const Config disk = Config::Load ();
+        TCheck (ok, L"cfg-corrupt-keeps-login", disk.cookie == cookieValue);
+        TCheck (ok, L"cfg-corrupt-keeps-quality", disk.quality == L"exhigh");
+        TCheck (ok, L"cfg-corrupt-applies-zoom", disk.zoom == 90 && ! disk.corrupt);
+        int backups = 0;
+        for (std::filesystem::directory_iterator it (dir, ec), end; ! ec && it != end; it.increment (ec))
+        {
+            const std::wstring name = it->path ().filename ().wstring ();
+            if (name.rfind (L"config.json.corrupt-", 0) == 0)
+                ++backups;
+        }
+        TCheck (ok, L"cfg-corrupt-single-backup", backups == 1);
+
+        // Login cookie whose literal is unreadable: saving zoom must refuse rather than wipe it.
+        const std::string broken2 =
+            std::string ("{\n  \"zoom\": 110,\n  \"cookie\": \"") + Text::ToUtf8 (cookieValue);
+        CfgTestWrite (cfgPath, broken2);
+        const Config stillBroken = Config::Load ();
+        TCheck (ok, L"cfg-corrupt2-flagged", stillBroken.corrupt && ! stillBroken.corruptBackup.empty ());
+        Config z2;
+        z2.zoom = 80;
+        std::wstring err2;
+        TCheck (ok, L"cfg-corrupt2-refuses-empty-login", ! z2.SaveFields (kCfgZoom, &err2) && ! err2.empty ());
+        TCheck (ok, L"cfg-corrupt2-file-preserved", CfgTestRead (cfgPath) == broken2);
+    }
+
+    // 4) ClearCache on a clean isolated dir: real counts, idempotent, failures reported (not 0).
+    {
+        const Path cache = dir / L"cache";
+        std::filesystem::create_directories (cache / L"sub", ec);
+        CfgTestWrite (cache / L"a.txt", "aaa");
+        CfgTestWrite (cache / L"sub" / L"b.txt", "bb");
+        const Runtime::CacheClearResult first = Runtime::ClearCache ();
+        TCheck (ok, L"cfg-cache-clear-ok", first.ok && first.removedFiles == 2 && ! std::filesystem::exists (cache));
+        const Runtime::CacheClearResult second = Runtime::ClearCache ();
+        TCheck (ok, L"cfg-cache-clear-empty", second.ok && second.removedFiles == 0);
+        TCheck (ok, L"cfg-cache-keeps-config", std::filesystem::exists (cfgPath));
+
+        std::filesystem::create_directories (cache, ec);
+        const Path locked = cache / L"locked.bin";
+        CfgTestWrite (locked, "locked");
+        HANDLE hold = CreateFileW (locked.c_str (), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+        const Runtime::CacheClearResult failed = Runtime::ClearCache ();
+        if (hold != INVALID_HANDLE_VALUE)
+            CloseHandle (hold);
+        TCheck (ok, L"cfg-cache-failure-reported", ! failed.ok && ! failed.error.empty ());
+        std::filesystem::remove_all (cache, ec);
+    }
+
+    // 5) Clear-cache CLI policy: the real data dir needs --yes; isolated test dirs do not.
+    {
+        TCheck (ok, L"cfg-clear-cli-confirm-required", ! ClearCacheCliAllowed (false, false));
+        TCheck (ok, L"cfg-clear-cli-yes-allowed", ClearCacheCliAllowed (false, true));
+        TCheck (ok, L"cfg-clear-cli-isolated-allowed", ClearCacheCliAllowed (true, false));
+    }
+
+    std::filesystem::remove_all (dir, ec);
+    Print (L"cfgtest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
 int CmdSelfTest ()
 {
     const int crypto = CmdCryptoTest ();
@@ -813,7 +1018,8 @@ int CmdSelfTest ()
     const int http = CmdHttpTest ();
     const int cancel = CmdCancelTest ();
     const int env = CmdEnvTest ();
-    const bool ok = crypto == 0 && parse == 0 && http == 0 && cancel == 0 && env == 0;
+    const int cfg = CmdConfigTest ();
+    const bool ok = crypto == 0 && parse == 0 && http == 0 && cancel == 0 && env == 0 && cfg == 0;
     Print (L"selftest", ok ? L"ok" : L"FAIL");
     return ok ? 0 : 1;
 }
@@ -827,7 +1033,7 @@ int main ()
     wchar_t** argv = CommandLineToArgvW (GetCommandLineW (), &argc);
     if (! argv || argc < 2)
     {
-        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache|rsa|aes|analyze|beatgen|qr|qrkey|qrcheck|selftest ...");
+        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache [--yes]|cfgtest|rsa|aes|analyze|beatgen|qr|qrkey|qrcheck|selftest ...");
         if (argv)
             LocalFree (argv);
         return 2;
@@ -849,7 +1055,9 @@ int main ()
     else if (cmd == L"config")
         rc = CmdConfig ();
     else if (cmd == L"clear-cache")
-        rc = CmdClearCache ();
+        rc = CmdClearCache (argc, argv);
+    else if (cmd == L"cfgtest")
+        rc = CmdConfigTest ();
     else if (cmd == L"rsa" || cmd == L"aes")
         rc = CmdCrypto (argc, argv);
     else if (cmd == L"analyze")

@@ -61,6 +61,7 @@ constexpr UINT kMsgDragDeferFinish = WM_APP + 0x6E;
 constexpr UINT kMsgPostFailTest = WM_APP + 0x6F;
 constexpr UINT kMsgCoverTest = WM_APP + 0x70;
 constexpr UINT kMsgCancelTest = WM_APP + 0x71;
+constexpr UINT kMsgZoomPersist = WM_APP + 0x72; // test hook: persisted zoom step through the UI path (T04)
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -2248,6 +2249,104 @@ int main ()
         }
     }
 
+    // T04: corrupt config on disk -> readable banner + timestamped backup; a UI zoom save must go
+    // through the field-merge path and keep the salvaged login cookie instead of wiping it.
+    {
+        const std::filesystem::path cfgT04 = sandbox.dataDir / L"config.json";
+        const std::string cfgT04Before = ReadFileBytes (cfgT04);
+        const std::wstring t04Cookie =
+            std::wstring (L"MUSIC_U") + L"=" + L"cfgtest-ui; __csrf=csrf-ui";
+        const std::string corrupt = std::string ("{\n  \"cookie\": \"") + WideToUtf8 (t04Cookie) +
+                                    "\",\n  \"quality\": \"exhigh\",\n  \"zoom\": 120,\n  \"extra\": [1, 2";
+        WriteTextFile (cfgT04, corrupt);
+        const size_t t04LogStart = readLog ().size ();
+
+        HWND t04Host = CreateWindowExW (0, L"NetmusicEditorTestHost", L"Netmusic T04 host",
+                                        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr,
+                                        nullptr, GetModuleHandleW (nullptr), nullptr);
+        IComponent* t04Comp = nullptr;
+        IEditController* t04Ctrl = nullptr;
+        IPlugView* t04View = nullptr;
+        bool t04Attached = false;
+        if (t04Host &&
+            factory->createInstance (audioUid, IComponent::iid, reinterpret_cast<void**> (&t04Comp)) == kResultOk &&
+            t04Comp)
+        {
+            t04Comp->initialize (nullptr);
+            t04Comp->queryInterface (IEditController::iid, reinterpret_cast<void**> (&t04Ctrl));
+            if (t04Ctrl)
+                t04View = t04Ctrl->createView ("editor");
+            if (t04View && t04View->attached (t04Host, kPlatformTypeHWND) == kResultOk)
+                t04Attached = true;
+        }
+        check (t04Attached, "T04 corrupt host: editor view attached");
+        if (t04Attached)
+        {
+            ChildInfo info {};
+            for (int i = 0; i < 60 && ! info.host; ++i)
+            {
+                PumpFor (30);
+                info = CollectChildren (t04Host);
+            }
+            check (info.host != nullptr, "T04 corrupt host: native UI host window created");
+            if (info.host)
+            {
+                PumpFor (150);
+                const std::string t04Log = readLog ().substr (t04LogStart);
+                const std::string corruptLine = LastLineFor (t04Log, "event=config-corrupt");
+                check (! corruptLine.empty (), "T04 corrupt config logs event=config-corrupt");
+                const std::string bannerLine = LastLineFor (t04Log, "event=banner level=0");
+                check (bannerLine.find ("config.json") != std::string::npos,
+                       "T04 corrupt config shows a readable banner mentioning config.json");
+                std::printf ("[editortest] T04 banner: %s\n", bannerLine.c_str ());
+
+                const std::string backupName = FieldOf (corruptLine, "backup=");
+                check (! backupName.empty () &&
+                           ReadFileBytes (sandbox.dataDir / std::filesystem::path (backupName)) == corrupt,
+                       "T04 corrupt config backup holds the original bytes");
+
+                const int delta = initialZoom >= 150 ? -1 : 1;
+                const int expectedZoom = initialZoom + delta * 10;
+                SendMessageW (info.host, kMsgZoomPersist, delta, 0);
+                PumpFor (150);
+                const std::string zoomLine = LastLineFor (readLog ().substr (t04LogStart), "event=zoom value=");
+                check (NumberFieldOf (zoomLine, "value=") == expectedZoom,
+                       "T04 zoom save changes the zoom through the UI persistence path");
+                const std::string cfgAfter = ReadFileBytes (cfgT04);
+                check (cfgAfter.find ("\"zoom\": " + std::to_string (expectedZoom)) != std::string::npos,
+                       "T04 zoom save persists the new zoom value");
+                check (cfgAfter.find ("\"quality\": \"exhigh\"") != std::string::npos,
+                       "T04 zoom save keeps the salvaged quality");
+                const std::string cookieNeedle = WideToUtf8 (t04Cookie);
+                check (cfgAfter.find (cookieNeedle) != std::string::npos,
+                       "T04 zoom save keeps the salvaged login cookie in config.json");
+                int backups = 0;
+                std::error_code bEc;
+                for (std::filesystem::directory_iterator it (sandbox.dataDir, bEc), end; ! bEc && it != end;
+                     it.increment (bEc))
+                    if (it->path ().filename ().wstring ().rfind (L"config.json.corrupt-", 0) == 0)
+                        ++backups;
+                check (backups == 1, "T04 corrupt backup is created exactly once");
+            }
+        }
+        if (t04View)
+            t04View->release ();
+        if (t04Ctrl)
+            t04Ctrl->release ();
+        if (t04Comp)
+        {
+            t04Comp->terminate ();
+            t04Comp->release ();
+        }
+        if (t04Host)
+            DestroyWindow (t04Host);
+        WriteTextFile (cfgT04, cfgT04Before);
+        std::error_code bEc;
+        for (std::filesystem::directory_iterator it (sandbox.dataDir, bEc), end; ! bEc && it != end;
+             it.increment (bEc))
+            if (it->path ().filename ().wstring ().rfind (L"config.json.corrupt-", 0) == 0)
+                std::filesystem::remove (it->path (), bEc);
+    }
     check (view->removed () == kResultOk, "view->removed()");
     view->release ();
     PumpFor (250);
@@ -2311,6 +2410,7 @@ int main ()
                 SendMessageW (prodChildren.host, kMsgDragDeferBegin, 0, 0);
                 SendMessageW (prodChildren.host, kMsgPostFailTest, 0, 0);
                 SendMessageW (prodChildren.host, kMsgCoverTest, 0, 0);
+                SendMessageW (prodChildren.host, kMsgZoomPersist, 1, 0);
                 PumpFor (200);
                 const std::string prodCfgAfter = ReadFileBytes (prodCfgPath);
                 check (prodCfgAfter == prodConfig,
