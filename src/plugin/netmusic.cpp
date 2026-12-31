@@ -68,6 +68,8 @@ tresult PLUGIN_API Plugin::setBusArrangements (SpeakerArrangement* inputs, int32
 tresult PLUGIN_API Plugin::process (ProcessData& data)
 {
     // Audio thread contract: no heap allocation, no locks, no touching project/UI state.
+    if (data.numSamples < 0)
+        return kResultFalse;
     if (data.numOutputs <= 0 || ! data.outputs)
         return kResultOk;
     if (data.symbolicSampleSize != kSample32 && data.symbolicSampleSize != kSample64)
@@ -75,7 +77,7 @@ tresult PLUGIN_API Plugin::process (ProcessData& data)
 
     const bool is64 = data.symbolicSampleSize == kSample64;
     const size_t bytesPerSample = is64 ? sizeof (double) : sizeof (float);
-    const size_t bytes = static_cast<size_t> (data.numSamples > 0 ? data.numSamples : 0) * bytesPerSample;
+    const size_t bytes = static_cast<size_t> (data.numSamples) * bytesPerSample;
     const bool inputBusUsable = data.numInputs > 0 && data.inputs != nullptr &&
                                 inputBusActive_.load (std::memory_order_relaxed);
 
@@ -84,8 +86,7 @@ tresult PLUGIN_API Plugin::process (ProcessData& data)
         AudioBusBuffers& outBus = data.outputs[ob];
         void** out = is64 ? reinterpret_cast<void**> (outBus.channelBuffers64)
                           : reinterpret_cast<void**> (outBus.channelBuffers32);
-        AudioBusBuffers* inBus =
-            (inputBusUsable && ob < data.numInputs) ? &data.inputs[ob] : nullptr;
+        AudioBusBuffers* inBus = (inputBusUsable && ob < data.numInputs) ? &data.inputs[ob] : nullptr;
         void** in = inBus ? (is64 ? reinterpret_cast<void**> (inBus->channelBuffers64)
                                   : reinterpret_cast<void**> (inBus->channelBuffers32))
                           : nullptr;
@@ -103,14 +104,14 @@ tresult PLUGIN_API Plugin::process (ProcessData& data)
                 void* src = in[ch];
                 if (src && ! inputSilent)
                 {
-                    if (dst != src)
+                    if (dst != src && bytes > 0)
                         std::memmove (dst, src, bytes);
                     copied = true;
                 }
             }
             if (! copied)
             {
-                if (dst)
+                if (dst && bytes > 0)
                     std::memset (dst, 0, bytes);
                 if (bitRep)
                     outSilenceFlags |= bit; // channel written as silence (or has no writable buffer)
@@ -132,17 +133,31 @@ IPlugView* PLUGIN_API Plugin::createView (FIDString name)
 
 tresult PLUGIN_API Plugin::getState (IBStream* state)
 {
-    return WriteProjectState (state, projectState_->Snapshot ());
+    try
+    {
+        return WriteProjectState (state, projectState_->Snapshot ());
+    }
+    catch (...)
+    {
+        return kResultFalse; // never let a C++ exception cross the COM boundary
+    }
 }
 
 tresult PLUGIN_API Plugin::setState (IBStream* state)
 {
-    ProjectState parsed;
-    const tresult r = ReadProjectState (state, parsed);
-    if (r != kResultOk)
-        return r;
-    projectState_->ReplaceFromHost (parsed);
-    return kResultOk;
+    try
+    {
+        ProjectState parsed;
+        const tresult r = ReadProjectState (state, parsed);
+        if (r != kResultOk)
+            return r;
+        projectState_->ReplaceFromHost (parsed);
+        return kResultOk;
+    }
+    catch (...)
+    {
+        return kResultFalse;
+    }
 }
 
 tresult PLUGIN_API Plugin::setComponentState (IBStream* state)

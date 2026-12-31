@@ -172,7 +172,8 @@ void RunAudioPrecision (IComponent* comp, IAudioProcessor* proc, bool is64)
         const char* label;
         int kind; // 0 normal, 1 numInputs=0/null arr, 2 numInputs=0/non-null, 3 null data.inputs,
                   // 4 null in.channelBuffers, 5 null in[1], 6 null out[1], 7 in.numChannels=1,
-                  // 8 input bus deactivated, 9 in-place
+                  // 8 input bus deactivated, 9 in-place, 10 null out.channelBuffers,
+                  // 11 numSamples=0, 12 numSamples<0
         uint64 inSilence;
     };
     const Scenario scenarios[] = {
@@ -190,6 +191,9 @@ void RunAudioPrecision (IComponent* comp, IAudioProcessor* proc, bool is64)
         {"partial-silent input ch0", 0, 1},
         {"partial-silent input ch1", 0, 2},
         {"partial-silent ch0 in-place", 9, 1},
+        {"null output channelBuffers array", 10, 0},
+        {"zero numSamples writes nothing", 11, 0},
+        {"negative numSamples rejected without touching buffers", 12, 0},
     };
     for (const auto& sc : scenarios)
     {
@@ -206,7 +210,6 @@ void RunAudioPrecision (IComponent* comp, IAudioProcessor* proc, bool is64)
             inPtrs[1] = nullptr;
         if (sc.kind == 6)
             outPtrs[1] = nullptr;
-
         T expA[N] {}, expB[N] {};
         int expFlags = 0;
         const int32 inNumCh = (sc.kind == 7) ? 1 : 2;
@@ -214,7 +217,7 @@ void RunAudioPrecision (IComponent* comp, IAudioProcessor* proc, bool is64)
             (sc.kind != 1 && sc.kind != 2 && sc.kind != 3 && sc.kind != 4 && sc.kind != 8);
         for (int c = 0; c < 2; ++c)
         {
-            const bool dstNonNull = (c == 1) ? (sc.kind != 6) : true;
+            const bool dstNonNull = (sc.kind != 10) && (c == 1 ? (sc.kind != 6) : true);
             const bool hasSrc = busDataPresent && !(c == 1 && sc.kind == 5) && c < inNumCh &&
                                 ((sc.inSilence & (1ull << c)) == 0) && dstNonNull;
             if (! hasSrc)
@@ -228,12 +231,11 @@ void RunAudioPrecision (IComponent* comp, IAudioProcessor* proc, bool is64)
                     expB[i] = v;
             }
         }
-
         AudioBusBuffers inBus {}, outBus {};
         inBus.numChannels = inNumCh;
         inBus.silenceFlags = sc.inSilence;
         outBus.numChannels = 2;
-        outBus.silenceFlags = 0xFF; // pre-set opposite flags to prove impl overwrites them
+        outBus.silenceFlags = 0xFF; // pre-set flags to prove impl overwrites (or preserves on reject)
         if (is64)
         {
             inBus.channelBuffers64 = reinterpret_cast<double**> (inPtrs);
@@ -251,38 +253,68 @@ void RunAudioPrecision (IComponent* comp, IAudioProcessor* proc, bool is64)
             else
                 inBus.channelBuffers32 = nullptr;
         }
+        if (sc.kind == 10)
+        {
+            if (is64)
+                outBus.channelBuffers64 = nullptr;
+            else
+                outBus.channelBuffers32 = nullptr;
+        }
+        const int32 sampleCount = (sc.kind == 11) ? 0 : (sc.kind == 12 ? -7 : N);
         ProcessData data {};
         data.processMode = kRealtime;
         data.symbolicSampleSize = sampleType;
-        data.numSamples = N;
+        data.numSamples = sampleCount;
         data.numInputs = (sc.kind == 1 || sc.kind == 2) ? 0 : 1;
         data.numOutputs = 1;
         data.inputs = (sc.kind == 1 || sc.kind == 3) ? nullptr : &inBus;
         data.outputs = &outBus;
-
         if (sc.kind == 8)
             comp->activateBus (kAudio, kInput, 0, false);
         const tresult r = proc->process (data);
         if (sc.kind == 8)
             comp->activateBus (kAudio, kInput, 0, true);
-
-        bool ok = (r == kResultOk) && (outBus.silenceFlags == static_cast<uint64> (expFlags));
         int mismatches = 0;
-        if (outPtrs[0])
-            for (int i = 0; i < N; ++i)
-                if (outPtrs[0][i] != expA[i])
-                    ++mismatches;
-        if (outPtrs[1])
-            for (int i = 0; i < N; ++i)
-                if (outPtrs[1][i] != expB[i])
-                    ++mismatches;
-        // Guard band beyond numSamples must remain untouched (and non-inplace inputs stay intact).
-        for (int i = N; i < CAP; ++i)
+        bool ok = true;
+        if (sc.kind == 12)
         {
-            if (outA[i] != sentinel || outB[i] != sentinel)
-                ++mismatches;
-            if (inA[i] != origInA[i] || inB[i] != origInB[i])
-                ++mismatches;
+            if (r != kResultFalse || outBus.silenceFlags != 0xFF)
+                ok = false;
+            for (int i = 0; i < CAP; ++i)
+                if (outA[i] != sentinel || outB[i] != sentinel)
+                    ++mismatches;
+        }
+        else
+        {
+            if (r != kResultOk || outBus.silenceFlags != static_cast<uint64> (expFlags))
+                ok = false;
+            if (sc.kind == 10 || sc.kind == 11)
+            {
+                for (int i = 0; i < CAP; ++i)
+                    if (outA[i] != sentinel || outB[i] != sentinel)
+                        ++mismatches;
+            }
+            else
+            {
+                if (outPtrs[0])
+                    for (int i = 0; i < N; ++i)
+                        if (outPtrs[0][i] != expA[i])
+                            ++mismatches;
+                if (outPtrs[1])
+                    for (int i = 0; i < N; ++i)
+                        if (outPtrs[1][i] != expB[i])
+                            ++mismatches;
+                for (int i = N; i < CAP; ++i)
+                    if (outA[i] != sentinel || outB[i] != sentinel)
+                        ++mismatches;
+            }
+            for (int i = 0; i < CAP; ++i)
+            {
+                const T wantInA = (sc.kind == 9 && i < N) ? expA[i] : origInA[i];
+                const T wantInB = (sc.kind == 9 && i < N) ? expB[i] : origInB[i];
+                if (inA[i] != wantInA || inB[i] != wantInB)
+                    ++mismatches;
+            }
         }
         if (mismatches > 0 || ! ok)
         {
@@ -395,7 +427,7 @@ void RunT13Windowless (IComponent* comp, IAudioProcessor* proc, IEditController*
     };
     check (roundTrip (mutated (4, 99)) != kResultOk && roundTrip (mutated (0, 0xFF)) != kResultOk &&
                roundTrip (mutated (8, 0x80)) != kResultOk && roundTrip (mutated (52, 0xFF)) != kResultOk,
-           "T13: wrong version/magic/reserved flags/oversize string length rejected");
+           "T13: wrong version/magic/reserved flags/string-length overrun rejected");
 
     MemStream writeLimited;
     writeLimited.maxWriteBytes = 10;
@@ -411,6 +443,52 @@ void RunT13Windowless (IComponent* comp, IAudioProcessor* proc, IEditController*
     MemStream afterAll;
     check (comp->getState (&afterAll) == kResultOk && afterAll.bytes == exported.bytes,
            "T13: failed state imports leave existing state unchanged");
+    auto buildPathChars = [] (size_t pathChars) {
+        std::vector<uint8_t> out;
+        auto u32 = [&out] (uint32_t v) {
+            out.push_back (static_cast<uint8_t> (v & 0xFFu));
+            out.push_back (static_cast<uint8_t> ((v >> 8) & 0xFFu));
+            out.push_back (static_cast<uint8_t> ((v >> 16) & 0xFFu));
+            out.push_back (static_cast<uint8_t> ((v >> 24) & 0xFFu));
+        };
+        auto u64 = [&u32] (uint64_t v) {
+            u32 (static_cast<uint32_t> (v & 0xFFFFFFFFu));
+            u32 (static_cast<uint32_t> (v >> 32));
+        };
+        auto str = [&out, &u32] (const std::wstring& s) {
+            u32 (static_cast<uint32_t> (s.size ()));
+            for (wchar_t ch : s)
+            {
+                out.push_back (static_cast<uint8_t> (ch & 0xFFu));
+                out.push_back (static_cast<uint8_t> ((ch >> 8) & 0xFFu));
+            }
+        };
+        u32 (0x4A504D4Eu);
+        u32 (1u);
+        u32 (0u); // flags: hasTrack=false, analysisDone=false
+        u64 (0); // songId
+        u64 (0); // durationMs
+        u64 (0); // fileSize
+        u32 (0u); // br
+        u32 (0xFFFFFFFFu); // tonic = -1
+        u64 (0); // bpm = 0.0 bits
+        str (std::wstring (pathChars, L'a')); // safe single-segment relative path of exactly pathChars
+        str (L"boundary");
+        str (L"");
+        str (L"");
+        str (L"wav");
+        str (L"wav");
+        str (L"");
+        return out;
+    };
+    const std::vector<uint8_t> maxStrBytes = buildPathChars (4096);
+    MemStream maxStrRoundTrip;
+    check (roundTrip (maxStrBytes) == kResultOk && comp->getState (&maxStrRoundTrip) == kResultOk &&
+               maxStrRoundTrip.bytes == maxStrBytes,
+           "T13: 4096-char max-length string round-trips byte-identically");
+    const std::vector<uint8_t> overStrBytes = buildPathChars (4097);
+    check (roundTrip (overStrBytes) != kResultOk,
+           "T13: 4097-char string rejected by length limit even with full payload present");
 }
 
 } // namespace

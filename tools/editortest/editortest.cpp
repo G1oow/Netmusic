@@ -76,6 +76,7 @@ constexpr UINT kMsgMainFrameTest = WM_APP + 0x79;     // test hook: main-window 
 constexpr UINT kMsgMainCoverSampleTest = WM_APP + 0x7A; // test hook: main-target cover pixel readback (T12)
 constexpr UINT kMsgRenderFailTest = WM_APP + 0x7B;     // test hook: EndDraw failure recovery path (T12)
 constexpr UINT kMsgProjectStateInfo = WM_APP + 0x7D; // test hook: log project/UI restore state (T13)
+constexpr UINT kMsgQueueBeatResultTest = WM_APP + 0x7E; // test hook: queue valid-token Analysis msg (T13 P1)
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -5155,6 +5156,20 @@ int main ()
             }
             return out;
         };
+        auto unhexW = [] (const std::string& hex) -> std::wstring {
+            std::string bytes;
+            auto nib = [] (char c) -> int { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; };
+            for (size_t i = 0; i + 1 < hex.size (); i += 2)
+                bytes.push_back (static_cast<char> ((nib (hex[i]) << 4) | nib (hex[i + 1])));
+            if (bytes.empty ())
+                return {};
+            const int n = MultiByteToWideChar (CP_UTF8, 0, bytes.data (), static_cast<int> (bytes.size ()), nullptr, 0);
+            if (n <= 0)
+                return {};
+            std::wstring out (static_cast<size_t> (n), L'\0');
+            MultiByteToWideChar (CP_UTF8, 0, bytes.data (), static_cast<int> (bytes.size ()), out.data (), n);
+            return out;
+        };
         auto bytesContainAscii = [] (const std::vector<uint8_t>& b, const std::string& needle) {
             return std::search (b.begin (), b.end (), needle.begin (), needle.end ()) != b.end ();
         };
@@ -5441,10 +5456,9 @@ int main ()
                 SendMessageW (b.native, kMsgLayoutRects, 0, 0);
                 const std::string rectLog = readLog ().substr (rectStart);
                 const std::string rectsLine = LastLineFor (rectLog, "event=layout-rects");
-                const double srcBpm = std::atof (FieldOf (infoA, "bpm=").c_str ());
-                wchar_t oneDec[32];
-                std::swprintf (oneDec, 32, L"%.1f", srcBpm);
-                check (FieldOf (rectsLine, "bpmDisplay=") == WideToUtf8 (oneDec) &&
+                check (! FieldOf (infoB, "bpm1=").empty () &&
+                           FieldOf (infoB, "bpm1=") == FieldOf (infoA, "bpm1=") &&
+                           FieldOf (rectsLine, "bpmDisplay=") == FieldOf (infoB, "bpm1=") &&
                            tailB.find ("event=analysis-start") == std::string::npos,
                        "T13: beat page renders restored BPM without starting analysis");
                 SendMessageW (b.native, kMsgPage, 0, 0);
@@ -5481,6 +5495,10 @@ int main ()
             }
             closeEd (c);
             closeEd (a);
+            const std::wstring cachedWavPath = unhexW (FieldOf (infoA, "filePathHex="));
+            const std::string cachedAudioBackup = ReadFileBytes (cachedWavPath);
+            check (! cachedWavPath.empty () && ! cachedAudioBackup.empty (),
+                   "T13: cached audio bytes backed up for 0-byte/replacement restore checks");
 
             // Clear the isolated cache directory and restore again: metadata stays, drag disabled.
             std::error_code rmEc;
@@ -5581,6 +5599,77 @@ int main ()
                        "T13: rejected state streams leave existing UI state unchanged");
             }
             closeEd (d);
+            if (! cachedWavPath.empty () && ! cachedAudioBackup.empty ())
+            {
+                std::error_code cacheEc;
+                std::filesystem::create_directories (std::filesystem::path (cachedWavPath).parent_path (), cacheEc);
+                WriteTextFile (cachedWavPath, "");
+                check (std::filesystem::file_size (cachedWavPath, cacheEc) == 0,
+                       "T13: zero-byte cache placeholder written");
+                T13Ed e;
+                check (openEd (e, L"Netmusic T13 E"), "T13: fresh instance E opened for zero-byte/controller tests");
+                if (e.native)
+                {
+                    TestMemStream inZeroCache (exported.bytes);
+                    check (e.comp->setState (&inZeroCache) == kResultOk, "T13: setState ok for zero-byte cache case");
+                    PumpFor (250);
+                    const std::string infoEZero = infoLine (e.native);
+                    check (NumberFieldOf (infoEZero, "hasTrack=") == 1 &&
+                               NumberFieldOf (infoEZero, "cacheReady=") == 0 &&
+                               NumberFieldOf (infoEZero, "dropOk=") == 0,
+                           "T13: existing but 0-byte cache file is treated as cache missing and drag disabled");
+                    WriteTextFile (cachedWavPath, cachedAudioBackup);
+                    const size_t ctrlRestoreStart = readLog ().size ();
+                    TestMemStream inCtrlOnline (exported.bytes);
+                    check (e.ctrl->setState (&inCtrlOnline) == kResultOk,
+                           "T13: IEditController::setState (setEditorState slot) returns kResultOk on open UI");
+                    const bool ctrlRestored = PumpUntil (
+                        [&] () {
+                            const std::string l = readLog ();
+                            return l.find ("event=state-restore ok=1 cache=1", ctrlRestoreStart) != std::string::npos;
+                        },
+                        3000);
+                    PumpFor (120);
+                    check (ctrlRestored, "T13: online IEditController::setState notified UI refresh");
+                    const std::string infoE = infoLine (e.native);
+                    check (NumberFieldOf (infoE, "hasTrack=") == 1 && NumberFieldOf (infoE, "cacheReady=") == 1 &&
+                               NumberFieldOf (infoE, "dropOk=") == 1 && NumberFieldOf (infoE, "beatState=") == 2 &&
+                               FieldOf (infoE, "titleHex=") == FieldOf (infoA, "titleHex=") &&
+                               FieldOf (infoE, "bpm=") == FieldOf (infoA, "bpm=") &&
+                               FieldOf (infoE, "keyHex=") == FieldOf (infoA, "keyHex="),
+                           "T13: online IEditController::setState restores card, BPM/key and drag readiness");
+                    const size_t eClickStart = readLog ().size ();
+                    clickDrop (e.native, infoE);
+                    check (readLog ().find ("event=copy-file ok=1", eClickStart) != std::string::npos,
+                           "T13: after online IEditController::setState drop-zone click copies cached file");
+                    if (FieldOf (infoA, "bpm=") != "97.5000")
+                    {
+                        const size_t raceStart = readLog ().size ();
+                        const LRESULT qPost = SendMessageW (e.native, kMsgQueueBeatResultTest, 0, 0);
+                        TestMemStream raceStream (exported.bytes);
+                        const tresult raceSet = e.comp->setState (&raceStream);
+                        const bool staleDispatched = PumpUntil (
+                            [&] () {
+                                const std::string l = readLog ();
+                                return l.find ("event=analysis ok=1 bpm=97.50", raceStart) != std::string::npos;
+                            },
+                            5000);
+                        PumpFor (350);
+                        const std::string infoRace = infoLine (e.native);
+                        TestMemStream raceReExport;
+                        check (qPost == 1 && raceSet == kResultOk && staleDispatched,
+                               "T13: P1 setup confirmed stale worker message queued before kMsgProjectState and dispatched");
+                        check (FieldOf (infoRace, "bpm=") == FieldOf (infoA, "bpm=") &&
+                                   FieldOf (infoRace, "tonic=") == FieldOf (infoA, "tonic=") &&
+                                   FieldOf (infoRace, "keyHex=") == FieldOf (infoA, "keyHex=") &&
+                                   NumberFieldOf (infoRace, "cacheReady=") == 1 &&
+                                   e.comp->getState (&raceReExport) == kResultOk &&
+                                   raceReExport.bytes == exported.bytes,
+                               "T13: P1 race resolved in host state favor for UI and subsequent getState");
+                    }
+                }
+                closeEd (e);
+            }
         }
         SetEnvironmentVariableW (L"NETMUSIC_API_BASE",
                                  hadPrevApiT13 ? prevApiT13Value.c_str () : nullptr);
@@ -5719,6 +5808,15 @@ int main ()
                 check (prodTail.find ("event=project-state-info") == std::string::npos &&
                            prodTail.find ("event=state-restore") == std::string::npos,
                        "production-gate: T13 project state info hook produces no logs outside test mode");
+                const size_t prodQLogStart = readLog ().size ();
+                check (SendMessageW (prodChildren.host, kMsgQueueBeatResultTest, 0, 0) == 0 &&
+                           SendMessageW (prodChildren.host, kMsgMsgStats, 0, 0) == 0,
+                       "production-gate: T13 queue-beat-result hook returns 0 and posts nothing outside test mode");
+                PumpFor (60);
+                const std::string prodQLog = readLog ().substr (prodQLogStart);
+                check (prodQLog.find ("event=queue-beat-test") == std::string::npos &&
+                           prodQLog.find ("bpm=97.50") == std::string::npos,
+                       "production-gate: T13 queue-beat-result hook produces no worker logs outside test mode");
                 check (prodTail.find ("event=font-test") == std::string::npos,
                        "production-gate: font test hook is ignored");
                 check (SendMessageW (prodChildren.host, kMsgMsgStats, 0, 0) == 0,

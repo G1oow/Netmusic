@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "pluginterfaces/base/fplatform.h"
 #include "pluginterfaces/base/ibstream.h"
@@ -16,11 +17,12 @@
 namespace Netmusic {
 
 inline constexpr uint32_t kProjectStateVersion = 1;
-// Message posted to the registered NativeUi HWND after setState replaces the shared state.
-// Carries only the generation in lParam (no heap payload, no lifetime coupling).
+// Message posted to registered NativeUi HWNDs after setState replaces the host state.
+// Carries the host revision in lParam (no heap payload, no lifetime coupling).
 inline constexpr UINT kMsgProjectState = WM_APP + 0x7C;
-// Test-mode only observability hook (gated by Runtime::TestMode()).
+// Test-mode only hooks (gated by Runtime::TestMode()).
 inline constexpr UINT kMsgProjectStateInfo = WM_APP + 0x7D;
+inline constexpr UINT kMsgQueueBeatResultTest = WM_APP + 0x7E;
 
 struct ProjectState
 {
@@ -46,7 +48,6 @@ struct ProjectState
     bool keyFromModel = false;
 };
 
-// Validates semantic ranges, string lengths and relative cache path safety.
 bool IsValidProjectState (const ProjectState& s);
 bool IsSafeCacheRelPath (const std::wstring& rel);
 // Resolves a relative cache path under Runtime::CacheDir(); rejects traversal/absolute paths.
@@ -58,24 +59,31 @@ bool ResolveProjectCachePath (const std::wstring& cacheRelPath, std::wstring& fu
 Steinberg::tresult WriteProjectState (Steinberg::IBStream* stream, const ProjectState& s);
 Steinberg::tresult ReadProjectState (Steinberg::IBStream* stream, ProjectState& out);
 
-// Shared between the Plugin component/controller and its NativeUi instance(s).
-// Never used on the audio processing thread.
+// Shared between the Plugin component/controller and its NativeUi view(s).
+// Never used on the audio processing thread. Keeps host-originated target state (hostState_/hostRev_)
+// separate from UI worker-originated snapshot updates (StoreFromUi) so a worker result queued ahead
+// of kMsgProjectState cannot overwrite a host setState restore.
 class ProjectStateStore
 {
 public:
     ProjectState Snapshot () const;
     bool HasData () const;
-    uint64_t StoreFromUi (const ProjectState& s); // updates without posting back to UI
-    void ReplaceFromHost (const ProjectState& s); // updates and posts kMsgProjectState to UI
+    uint64_t HostRevision () const;
+    uint64_t StoreFromUi (const ProjectState& s); // UI-originated update of Snapshot() state only
+    void ReplaceFromHost (const ProjectState& s); // updates host+snapshot state, notifies all views
+    // Returns true (and latches host target into snapshot state_) iff hostRev_ differs from lastSeenRev.
+    bool TakeHostStateIfNewer (uint64_t lastSeenRev, ProjectState& out, uint64_t& outRev);
     void RegisterUi (HWND hwnd);
     void UnregisterUi (HWND hwnd);
 
 private:
     mutable std::mutex mutex_;
-    ProjectState state_;
+    ProjectState state_;      // snapshot exported by getState
     bool hasData_ = false;
-    uint64_t revision_ = 0;
-    HWND uiHwnd_ = nullptr;
+    ProjectState hostState_;  // last target state supplied by host setState
+    uint64_t hostRev_ = 0;    // revision of hostState_ (0 = host never supplied state)
+    uint64_t revision_ = 0;   // monotonic revision counter
+    std::vector<HWND> uiHwnds_;
 };
 
 } // namespace Netmusic

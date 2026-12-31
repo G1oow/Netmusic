@@ -1466,6 +1466,7 @@ struct NativeUi::Impl
     std::function<void ()> onDestroyed;
     std::shared_ptr<ProjectStateStore> projectStore;
     HWND uiNotifyHwnd = nullptr;
+    uint64_t lastAppliedHostRev = 0; // last host revision applied to this view's UI
     // Teardown state: core cleanup runs exactly once whichever path drives it (Destroy,
     // WM_NCDESTROY cascade, or the deferred completion after an OLE drag modal loop).
     bool destroying_ = false;
@@ -3586,10 +3587,21 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
     }
     if (projectStore)
     {
-        uiNotifyHwnd = hwnd;
-        projectStore->RegisterUi (hwnd);
-        if (projectStore->HasData ())
-            ApplyProjectStateToUi (projectStore->Snapshot ());
+        try
+        {
+            uiNotifyHwnd = hwnd;
+            projectStore->RegisterUi (hwnd);
+            ApplyProjectStateFromStore ();
+            if (lastAppliedHostRev == 0 && projectStore->HasData ())
+                ApplyProjectStateToUi (projectStore->Snapshot ());
+        }
+        catch (...)
+        {
+            projectStore->UnregisterUi (uiNotifyHwnd);
+            uiNotifyHwnd = nullptr;
+            Log (L"event=state-restore ok=0 reason=exception");
+            return false;
+        }
     }
     InvalidateRect (hwnd, nullptr, FALSE);
     return true;
@@ -4240,8 +4252,15 @@ void NativeUi::Impl::ApplyProjectStateToUi (const ProjectState& s)
 
 void NativeUi::Impl::ApplyProjectStateFromStore ()
 {
-    if (projectStore)
-        ApplyProjectStateToUi (projectStore->Snapshot ());
+    if (! projectStore)
+        return;
+    ProjectState s;
+    uint64_t rev = 0;
+    if (projectStore->TakeHostStateIfNewer (lastAppliedHostRev, s, rev))
+    {
+        ApplyProjectStateToUi (s);
+        lastAppliedHostRev = rev;
+    }
 }
 
 void NativeUi::Impl::LogProjectStateInfo ()
@@ -4280,7 +4299,7 @@ void NativeUi::Impl::LogProjectStateInfo ()
         L" dur=" + std::to_wstring (trDurationMs) + L" size=" + std::to_wstring (trFileSize) +
         L" downgraded=" + std::to_wstring (trDowngraded ? 1 : 0) +
         L" beatState=" + std::to_wstring (static_cast<int> (beatState)) +
-        L" bpm=" + bpmBuf + L" tonic=" + std::to_wstring (beatTonic) +
+        L" bpm=" + bpmBuf + L" bpm1=" + BpmText () + L" tonic=" + std::to_wstring (beatTonic) +
         L" minor=" + std::to_wstring (beatMinor ? 1 : 0) + L" page=" + std::to_wstring (page) +
         L" typeHex=" + hexW (trType) + L" titleHex=" + hexW (trTitle) +
         L" artistsHex=" + hexW (trArtists) + L" albumHex=" + hexW (trAlbum) +
@@ -6011,6 +6030,7 @@ void NativeUi::Impl::OnTimer (UINT_PTR id)
             if (hwnd)
                 InvalidateRect (hwnd, nullptr, FALSE);
         }
+        ApplyProjectStateFromStore (); // compensates any failed/missed kMsgProjectState PostMessageW
     }
 }
 
@@ -6801,6 +6821,28 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (Runtime::TestMode ())
             self->LogProjectStateInfo ();
         return 0;
+    case kMsgQueueBeatResultTest: // test hook: queue a valid-token Analysis worker msg before setState (P1 race)
+        if (! Runtime::TestMode () || ! self->hwnd)
+            return 0;
+        try
+        {
+            WorkerMsgOwner m (NewWorkerMsg ());
+            m->kind = WKind::Analysis;
+            m->token = self->beatToken;
+            m->analysisOk = true;
+            m->bpm = 97.5;
+            m->bpmInt = 98;
+            m->tonic = 4;
+            m->minor = true;
+            m->keyName = Analysis::KeyName (4, true);
+            self->PostWorkerMsg (self->hwnd, m.release ());
+            self->Log (L"event=queue-beat-test posted=1");
+            return 1;
+        }
+        catch (...)
+        {
+            return 0;
+        }
     default:
         break;
     }

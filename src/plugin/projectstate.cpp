@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-#include <vector>
 
 #include "net/runtime.h"
 
@@ -19,7 +18,7 @@ using Steinberg::tresult;
 
 namespace {
 
-constexpr uint32_t kMagic = 0x4A504D4Eu; // "NMPJ" little-endian bytes 4E 4D 50 4A
+constexpr uint32_t kMagic = 0x4A504D4Eu; // bytes 4E 4D 50 4A ("NMPJ")
 constexpr uint32_t kKnownFlagMask = 0x3Fu; // hasTrack, downgraded, analysisDone, minor, bpmFromModel, keyFromModel
 constexpr uint32_t kMaxStringChars = 4096;
 
@@ -285,9 +284,17 @@ bool ProjectStateStore::HasData () const
     return hasData_;
 }
 
+uint64_t ProjectStateStore::HostRevision () const
+{
+    std::lock_guard<std::mutex> lk (mutex_);
+    return hostRev_;
+}
+
 uint64_t ProjectStateStore::StoreFromUi (const ProjectState& s)
 {
     std::lock_guard<std::mutex> lk (mutex_);
+    // Only updates the getState snapshot; never clobbers hostState_/hostRev_ (a host restore already
+    // queued on the UI thread must still apply and re-assert its own snapshot when it runs).
     state_ = s;
     hasData_ = true;
     return ++revision_;
@@ -295,30 +302,52 @@ uint64_t ProjectStateStore::StoreFromUi (const ProjectState& s)
 
 void ProjectStateStore::ReplaceFromHost (const ProjectState& s)
 {
-    HWND target = nullptr;
-    uint64_t rev = 0;
+    std::vector<HWND> targets;
+    uint64_t postedRev = 0;
     {
         std::lock_guard<std::mutex> lk (mutex_);
         state_ = s;
         hasData_ = true;
-        rev = ++revision_;
-        target = uiHwnd_;
+        hostState_ = s;
+        postedRev = ++revision_;
+        hostRev_ = postedRev;
+        targets = uiHwnds_; // snapshot HWND list; PostMessage outside the lock
     }
-    if (target)
-        PostMessageW (target, kMsgProjectState, 0, static_cast<LPARAM> (rev));
+    for (HWND target : targets)
+    {
+        if (! target)
+            continue;
+        // If PostMessageW fails (e.g. queue full), the 100 ms kTimerSync check on each view applies
+        // hostState_ via TakeHostStateIfNewer within 100 ms regardless.
+        PostMessageW (target, kMsgProjectState, 0, static_cast<LPARAM> (postedRev));
+    }
+}
+
+bool ProjectStateStore::TakeHostStateIfNewer (uint64_t lastSeenRev, ProjectState& out, uint64_t& outRev)
+{
+    std::lock_guard<std::mutex> lk (mutex_);
+    if (hostRev_ == 0 || hostRev_ == lastSeenRev)
+        return false;
+    out = hostState_;
+    outRev = hostRev_;
+    state_ = hostState_; // re-assert snapshot against any older worker StoreFromUi before this message
+    hasData_ = true;
+    return true;
 }
 
 void ProjectStateStore::RegisterUi (HWND hwnd)
 {
+    if (! hwnd)
+        return;
     std::lock_guard<std::mutex> lk (mutex_);
-    uiHwnd_ = hwnd;
+    if (std::find (uiHwnds_.begin (), uiHwnds_.end (), hwnd) == uiHwnds_.end ())
+        uiHwnds_.push_back (hwnd);
 }
 
 void ProjectStateStore::UnregisterUi (HWND hwnd)
 {
     std::lock_guard<std::mutex> lk (mutex_);
-    if (uiHwnd_ == hwnd)
-        uiHwnd_ = nullptr;
+    uiHwnds_.erase (std::remove (uiHwnds_.begin (), uiHwnds_.end (), hwnd), uiHwnds_.end ());
 }
 
 } // namespace Netmusic
