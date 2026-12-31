@@ -141,7 +141,7 @@ struct NativeChildPixelCapture
 {
     bool ok = false;
     bool usedPrintWindow = false;
-    int w = 0, h = 0, bw = 0, bh = 0, painted = 0, nonBg = 0, bg = 0, bright = 0;
+    int w = 0, h = 0, painted = 0, sentinel = 0, nonBg = 0, contrast = 0, bg = 0, bright = 0;
     COLORREF modeColor = 0;
 };
 
@@ -185,58 +185,48 @@ NativeChildPixelCapture CaptureNativeChildPixels (HWND child)
     DeleteObject (fill);
     out.w = w;
     out.h = h;
-    // WM_PRINTCLIENT may draw at window-relative offsets inside the DC: measure the bounding box of
-    // non-sentinel pixels and use its mode colour as the painted control's background.
-    int minX = w, minY = h, maxX = -1, maxY = -1;
+    std::vector<uint32_t> colors;
+    colors.reserve (static_cast<size_t> (w) * h);
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x)
-            if (GetPixel (mem, x, y) != sentinel)
-            {
-                minX = std::min (minX, x);
-                minY = std::min (minY, y);
-                maxX = std::max (maxX, x);
-                maxY = std::max (maxY, y);
-            }
-    if (maxX >= minX && maxY >= minY)
-    {
-        out.bw = maxX - minX + 1;
-        out.bh = maxY - minY + 1;
-        std::vector<uint32_t> colors;
-        colors.reserve (static_cast<size_t> (out.bw) * out.bh);
-        for (int y = minY; y <= maxY; ++y)
-            for (int x = minX; x <= maxX; ++x)
-            {
-                const COLORREF c = GetPixel (mem, x, y);
-                if (c != sentinel)
-                    colors.push_back (static_cast<uint32_t> (c));
-            }
-        out.painted = static_cast<int> (colors.size ());
-        if (! colors.empty ())
         {
-            std::sort (colors.begin (), colors.end ());
-            size_t bestStart = 0, bestLen = 1, curStart = 0;
-            for (size_t i = 1; i <= colors.size (); ++i)
+            const COLORREF c = GetPixel (mem, x, y);
+            if (c != sentinel)
+                colors.push_back (static_cast<uint32_t> (c));
+        }
+    out.painted = static_cast<int> (colors.size ());
+    out.sentinel = w * h - out.painted;
+    if (! colors.empty ())
+    {
+        std::vector<uint32_t> sorted = colors;
+        std::sort (sorted.begin (), sorted.end ());
+        size_t bestStart = 0, bestLen = 1, curStart = 0;
+        for (size_t i = 1; i <= sorted.size (); ++i)
+        {
+            if (i < sorted.size () && sorted[i] == sorted[curStart])
+                continue;
+            if (i - curStart > bestLen)
             {
-                if (i < colors.size () && colors[i] == colors[curStart])
-                    continue;
-                if (i - curStart > bestLen)
-                {
-                    bestStart = curStart;
-                    bestLen = i - curStart;
-                }
-                curStart = i;
+                bestStart = curStart;
+                bestLen = i - curStart;
             }
-            out.modeColor = static_cast<COLORREF> (colors[bestStart]);
-            out.bg = static_cast<int> (bestLen);
-            for (size_t i = 0; i < colors.size (); ++i)
-            {
-                const COLORREF c = static_cast<COLORREF> (colors[i]);
-                if (c == out.modeColor)
-                    continue;
-                ++out.nonBg;
-                if (GetRValue (c) > 180 && GetGValue (c) > 180 && GetBValue (c) > 180)
-                    ++out.bright;
-            }
+            curStart = i;
+        }
+        out.modeColor = static_cast<COLORREF> (sorted[bestStart]);
+        out.bg = static_cast<int> (bestLen);
+        for (size_t i = 0; i < colors.size (); ++i)
+        {
+            const COLORREF c = static_cast<COLORREF> (colors[i]);
+            if (c == out.modeColor)
+                continue;
+            ++out.nonBg;
+            const int dr = std::abs (static_cast<int> (GetRValue (c)) - static_cast<int> (GetRValue (out.modeColor)));
+            const int dg = std::abs (static_cast<int> (GetGValue (c)) - static_cast<int> (GetGValue (out.modeColor)));
+            const int db = std::abs (static_cast<int> (GetBValue (c)) - static_cast<int> (GetBValue (out.modeColor)));
+            if (std::max (dr, std::max (dg, db)) >= 30)
+                ++out.contrast;
+            if (GetRValue (c) > 180 && GetGValue (c) > 180 && GetBValue (c) > 180)
+                ++out.bright;
         }
     }
     SelectObject (mem, oldBmp);
@@ -244,6 +234,48 @@ NativeChildPixelCapture CaptureNativeChildPixels (HWND child)
     DeleteDC (mem);
     out.ok = out.painted > 0;
     return out;
+}
+
+// 100x200 (1:2 tall) 32bpp BMP with five horizontal colour bands. Center square crop is y in [50, 150):
+// target v=0.04/0.12 -> Green (vertical stretch would be Red), v=0.50 -> Yellow, v=0.88..0.96 -> Blue
+// (vertical stretch would be Magenta). Rows are uniform horizontally so u (right side) avoids the badge.
+std::string MakeBandedPortraitBmp ()
+{
+    constexpr int W = 100, H = 200;
+    const uint32_t dataBytes = static_cast<uint32_t> (W * H * 4);
+    std::vector<unsigned char> b (54 + dataBytes, 0);
+    b[0] = 'B';
+    b[1] = 'M';
+    auto put32 = [&] (size_t off, uint32_t v) { std::memcpy (b.data () + off, &v, 4); };
+    auto put16 = [&] (size_t off, uint16_t v) { std::memcpy (b.data () + off, &v, 2); };
+    put32 (2, static_cast<uint32_t> (b.size ()));
+    put32 (10, 54);
+    put32 (14, 40);
+    put32 (18, static_cast<uint32_t> (W));
+    put32 (22, static_cast<uint32_t> (H));
+    put16 (26, 1);
+    put16 (28, 32);
+    put32 (34, dataBytes);
+    for (int fileRow = 0; fileRow < H; ++fileRow)
+        for (int x = 0; x < W; ++x)
+        {
+            const int y = H - 1 - fileRow; // positive BMP height stores the bottom image row first
+            unsigned r = 255, g = 0, bl = 0;
+            if (y >= 30 && y < 80)
+            { r = 0; g = 220; bl = 0; }
+            else if (y >= 80 && y < 120)
+            { r = 240; g = 220; bl = 0; }
+            else if (y >= 120 && y < 170)
+            { r = 0; g = 120; bl = 255; }
+            else if (y >= 170)
+            { r = 255; g = 0; bl = 255; }
+            unsigned char* p = b.data () + 54 + (static_cast<size_t> (fileRow) * W + x) * 4;
+            p[0] = static_cast<unsigned char> (bl);
+            p[1] = static_cast<unsigned char> (g);
+            p[2] = static_cast<unsigned char> (r);
+            p[3] = 255;
+        }
+    return std::string (reinterpret_cast<const char*> (b.data ()), b.size ());
 }
 
 // 200x100 (2:1 wide) 32bpp BMP with five vertical colour bands. Center square crop is x in [50, 150):
@@ -3227,13 +3259,102 @@ int main ()
     // ---- T12: cover resource-domain isolation, center-crop and native child real pixels ----
     if (children.host)
     {
-        auto nativeInkCheck = [&] (HWND ctl, const char* what)
+        auto effectiveShown = [] (HWND ctl)
+        {
+            if (! OwnWindowShown (ctl))
+                return false;
+            const HWND par = GetParent (ctl);
+            return ! par || ! IsWindowVisible (par) || IsWindowVisible (ctl);
+        };
+        auto nativeInkCheck = [&] (HWND ctl, bool fullCoverage, const char* what)
         {
             const NativeChildPixelCapture cap = CaptureNativeChildPixels (ctl);
-            std::printf ("[editortest] native-child-pixels %s: source=%s shown=%d client=%dx%d painted=%d mode=%06lX bgPixels=%d nonBgInk=%d\n",
-                         what, cap.usedPrintWindow ? "PrintWindow" : "WM_PRINTCLIENT", OwnWindowShown (ctl) ? 1 : 0,
-                         cap.w, cap.h, cap.painted, static_cast<unsigned long> (cap.modeColor), cap.bg, cap.nonBg);
-            check (ctl && OwnWindowShown (ctl) && cap.ok && cap.bg >= 50 && cap.nonBg >= 20, what);
+            const bool coverageOk = ! fullCoverage || cap.sentinel * 10 < cap.w * cap.h;
+            std::printf ("[editortest] native-child-pixels %s: source=%s shown=%d client=%dx%d painted=%d sentinel=%d mode=%06lX bgPixels=%d nonBgInk=%d contrastInk=%d\n",
+                         what, cap.usedPrintWindow ? "PrintWindow" : "WM_PRINTCLIENT", effectiveShown (ctl) ? 1 : 0,
+                         cap.w, cap.h, cap.painted, cap.sentinel, static_cast<unsigned long> (cap.modeColor),
+                         cap.bg, cap.nonBg, cap.contrast);
+            check (ctl && effectiveShown (ctl) && cap.ok && coverageOk && cap.contrast >= 20, what);
+        };
+        // Strict owner-draw closed-field check through the real parent-window WM_DRAWITEM dispatch
+        // (OnDrawItem draws brushElevated #18181B fill and #F3F3EF text; chevron/border never reach >180).
+        auto ownerDrawClosedComboCheck = [&] ()
+        {
+            HWND qc = GetDlgItem (children.host, 102);
+            RECT crc {};
+            if (qc)
+                GetClientRect (qc, &crc);
+            const int w = crc.right - crc.left, h = crc.bottom - crc.top;
+            HDC winDc = qc ? GetDC (qc) : nullptr;
+            HDC mem = winDc ? CreateCompatibleDC (winDc) : nullptr;
+            HBITMAP bmp = (winDc && w > 0 && h > 0) ? CreateCompatibleBitmap (winDc, w, h) : nullptr;
+            if (winDc)
+                ReleaseDC (qc, winDc);
+            bool ok = false;
+            long long sentinel = -1, bright = -1;
+            unsigned mode = 0;
+            if (mem && bmp && w > 0 && h > 0)
+            {
+                HGDIOBJ oldBmp = SelectObject (mem, bmp);
+                HBRUSH fill = CreateSolidBrush (RGB (255, 0, 255));
+                RECT full {0, 0, w, h};
+                FillRect (mem, &full, fill);
+                DeleteObject (fill);
+                DRAWITEMSTRUCT dis {};
+                dis.CtlType = ODT_COMBOBOX;
+                dis.CtlID = 102;
+                dis.hwndItem = qc;
+                dis.itemID = static_cast<UINT> (-1);
+                dis.itemAction = ODA_DRAWENTIRE;
+                dis.itemState = 0;
+                dis.hDC = mem;
+                dis.rcItem = full;
+                const LRESULT r = SendMessageW (children.host, WM_DRAWITEM, 102, reinterpret_cast<LPARAM> (&dis));
+                std::vector<uint32_t> drawn;
+                sentinel = 0;
+                bright = 0;
+                const int arrowMargin = std::max (12, static_cast<int> (std::lround (30.0 * h / 34.0)));
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < w; ++x)
+                    {
+                        const COLORREF c = GetPixel (mem, x, y);
+                        if (c == RGB (255, 0, 255))
+                        { ++sentinel; continue; }
+                        drawn.push_back (static_cast<uint32_t> (c));
+                        if (x < w - arrowMargin && GetRValue (c) > 180 && GetGValue (c) > 180 && GetBValue (c) > 180)
+                            ++bright;
+                    }
+                if (! drawn.empty ())
+                {
+                    std::sort (drawn.begin (), drawn.end ());
+                    size_t bestLen = 1, bestStart = 0, curStart = 0;
+                    for (size_t i = 1; i <= drawn.size (); ++i)
+                    {
+                        if (i < drawn.size () && drawn[i] == drawn[curStart])
+                            continue;
+                        if (i - curStart > bestLen)
+                        { bestStart = curStart; bestLen = i - curStart; }
+                        curStart = i;
+                    }
+                    mode = drawn[bestStart];
+                    const COLORREF mc = static_cast<COLORREF> (mode);
+                    const bool darkFill = std::abs (static_cast<int> (GetRValue (mc)) - 0x18) <= 8 &&
+                                          std::abs (static_cast<int> (GetGValue (mc)) - 0x18) <= 8 &&
+                                          std::abs (static_cast<int> (GetBValue (mc)) - 0x1B) <= 8;
+                    ok = r == TRUE && sentinel * 20 < w * h && darkFill && bright >= 20;
+                }
+                SelectObject (mem, oldBmp);
+                DeleteObject (bmp);
+                DeleteDC (mem);
+            }
+            else
+            {
+                if (bmp) DeleteObject (bmp);
+                if (mem) DeleteDC (mem);
+            }
+            std::printf ("[editortest] T12 owner-draw closed field: w=%d h=%d sentinel=%lld brightText=%lld mode=%06X ok=%d\n",
+                         w, h, sentinel, bright, mode, ok ? 1 : 0);
+            check (ok, "T12: WM_DRAWITEM closed ComboBox fills dark bg and draws bright text ink");
         };
         // Closed quality ComboBox is shown natively inside the open settings drawer.
         SendMessageW (children.host, kMsgPage, 0, 0);
@@ -3247,8 +3368,9 @@ int main ()
         check (qualityCombo && OwnWindowShown (qualityCombo) &&
                    SendMessageW (qualityCombo, CB_GETDROPPEDSTATE, 0, 0) == FALSE,
                "T12: closed quality ComboBox is shown natively while drawer is open");
-        nativeInkCheck (qualityCombo,
+        nativeInkCheck (qualityCombo, false,
                         "T12: closed ComboBox native pixels contain non-background text/border ink");
+        ownerDrawClosedComboCheck ();
         // Share-link EDIT is shown natively when the drawer is closed on the parse page.
         SendMessageW (children.host, kMsgOpenSettings, 0, 0);
         PumpFor (500);
@@ -3262,7 +3384,7 @@ int main ()
             SetWindowTextW (linkCtl, L"https://music.163.com/song?id=1333340512");
         SetFocus (children.host);
         PumpFor (60);
-        nativeInkCheck (linkCtl,
+        nativeInkCheck (linkCtl, true,
                         "T12: shown share-link EDIT native pixels contain non-background text ink");
         if (linkCtl)
             SetWindowTextW (linkCtl, savedLinkBuf);
@@ -3270,9 +3392,12 @@ int main ()
         // Cover domain isolation and center-crop checks: real cover download+decode worker -> main target
         // and offscreen PNG snapshot, comparing actual pixels in both outputs.
         struct CoverPoint { float u, v; int r, g, b; };
-        const CoverPoint expectedPts[6] = {
+        const CoverPoint expectedWide[6] = {
             {0.04f, 0.30f, 0, 220, 0}, {0.12f, 0.30f, 0, 220, 0}, {0.50f, 0.30f, 240, 220, 0},
             {0.88f, 0.30f, 0, 120, 255}, {0.96f, 0.30f, 0, 120, 255}, {0.90f, 0.85f, 0, 120, 255}};
+        const CoverPoint expectedTall[6] = {
+            {0.88f, 0.04f, 0, 220, 0}, {0.88f, 0.12f, 0, 220, 0}, {0.88f, 0.50f, 240, 220, 0},
+            {0.88f, 0.88f, 0, 120, 255}, {0.88f, 0.92f, 0, 120, 255}, {0.88f, 0.96f, 0, 120, 255}};
         auto layoutCover = [&] (double& l, double& t, double& r, double& b, double& wDip, double& hDip)
         {
             const size_t p0 = readLog ().size ();
@@ -3285,20 +3410,21 @@ int main ()
             wDip = std::strtod (FieldOf (line, "w=").c_str (), nullptr);
             hDip = std::strtod (FieldOf (line, "h=").c_str (), nullptr);
         };
-        auto mainCoverPixelsOk = [&] (const std::string& line, bool checkBg)
+        auto mainCoverPixelsOk = [&] (const std::string& line, const CoverPoint* pts, int profile)
         {
             bool colorsOk = true;
             for (int i = 0; i < 6; ++i)
             {
                 const std::string key = "s" + std::to_string (i) + "=";
                 const unsigned rgb = static_cast<unsigned> (std::strtoul (FieldOf (line, key).c_str (), nullptr, 16));
-                if (! RgbNear (rgb, expectedPts[i].r, expectedPts[i].g, expectedPts[i].b))
+                if (! RgbNear (rgb, pts[i].r, pts[i].g, pts[i].b))
                     colorsOk = false;
             }
             const long long bgPix = NumberFieldOf (line, "bgPix=");
-            return FieldOf (line, "ok=") == "1" && colorsOk && (! checkBg || bgPix == 0);
+            return FieldOf (line, "ok=") == "1" && NumberFieldOf (line, "profile=") == profile &&
+                   colorsOk && bgPix == 0;
         };
-        auto snapshotCoverOk = [&] (bool& wroteOk, std::string& detail)
+        auto snapshotCoverOk = [&] (bool& wroteOk, std::string& detail, const CoverPoint* pts)
         {
             const size_t s0 = readLog ().size ();
             SendMessageW (children.host, kMsgSnapshot, 0, 0);
@@ -3316,8 +3442,8 @@ int main ()
             {
                 for (int i = 0; i < 6; ++i)
                 {
-                    const double dx = l + (r - l) * expectedPts[i].u;
-                    const double dy = t + (b - t) * expectedPts[i].v;
+                    const double dx = l + (r - l) * pts[i].u;
+                    const double dy = t + (b - t) * pts[i].v;
                     const int x = static_cast<int> (std::lround (dx * pw / wDip));
                     const int y = static_cast<int> (std::lround (dy * ph / hDip));
                     if (x < 0 || y < 0 || x >= pw || y >= ph)
@@ -3325,7 +3451,7 @@ int main ()
                     const uint32_t c = px[static_cast<size_t> (y) * pw + x];
                     const unsigned rgb = (((c >> 16) & 0xFF) << 16) | (((c >> 8) & 0xFF) << 8) | (c & 0xFF);
                     got[i] = rgb;
-                    if (! RgbNear (rgb, expectedPts[i].r, expectedPts[i].g, expectedPts[i].b))
+                    if (! RgbNear (rgb, pts[i].r, pts[i].g, pts[i].b))
                         match = false;
                 }
             }
@@ -3343,6 +3469,11 @@ int main ()
         bmpResp.body = MakeBandedWideBmp ();
         coverSrv.Route ("/t12/cover-a.bmp", bmpResp);
         coverSrv.Route ("/t12/cover-b.bmp", bmpResp);
+        TestHttp::Response tallResp;
+        tallResp.status = 200;
+        tallResp.contentType = "image/bmp";
+        tallResp.body = MakeBandedPortraitBmp ();
+        coverSrv.Route ("/t12/cover-tall.bmp", tallResp);
         const bool coverSrvOk = coverSrv.Start ();
         check (coverSrvOk, "T12: local cover image HTTP server started");
 
@@ -3368,7 +3499,7 @@ int main ()
         check (mainFirst == 1, "T12: main window renders cover into main render target");
         bool snapWroteA = false;
         std::string snapDetailA;
-        const bool snapOkA = snapshotCoverOk (snapWroteA, snapDetailA);
+        const bool snapOkA = snapshotCoverOk (snapWroteA, snapDetailA, expectedWide);
         std::printf ("[editortest] T12 snapshot-after-main: %s\n", snapDetailA.c_str ());
         check (snapWroteA, "T12: snapshot after main-window cover load writes ok=1 (no cross-domain failure)");
         check (snapOkA, "T12: offscreen snapshot renders center-cropped cover pixels");
@@ -3388,7 +3519,7 @@ int main ()
         check (loadedB, "T12: wide 2:1 cover B decoded via cover worker");
         bool snapWroteB = false;
         std::string snapDetailB;
-        const bool snapOkB = snapshotCoverOk (snapWroteB, snapDetailB);
+        const bool snapOkB = snapshotCoverOk (snapWroteB, snapDetailB, expectedWide);
         std::printf ("[editortest] T12 snapshot-before-main: %s\n", snapDetailB.c_str ());
         check (snapWroteB && snapOkB, "T12: snapshot first with cover data renders cover and writes ok=1");
 
@@ -3398,7 +3529,7 @@ int main ()
         const std::string mainTail = mainFull.size () > mainLogFrom ? mainFull.substr (mainLogFrom) : std::string ();
         const std::string mpLine = LastLineFor (mainTail, "event=main-cover-pixels");
         std::printf ("[editortest] T12 main-target pixels: %s\n", mpLine.c_str ());
-        check (sampleRet == 1 && mainCoverPixelsOk (mpLine, true),
+        check (sampleRet == 1 && mainCoverPixelsOk (mpLine, expectedWide, 0),
                "T12: main window cover pixels match center-cropped cover (not placeholder box or stretch)");
         check (mainTail.find ("event=render-failed") == std::string::npos,
                "T12: main window cover draw has no EndDraw failure");
@@ -3419,12 +3550,39 @@ int main ()
         const std::string afAll = readLog ();
         const std::string afLine = LastLineFor (afAll.size () > afterFailFrom ? afAll.substr (afterFailFrom) : std::string (),
                                                "event=main-cover-pixels");
-        check (mainCoverPixelsOk (afLine, true),
+        check (mainCoverPixelsOk (afLine, expectedWide, 0),
                "T12: cover displays normally on rebuilt target after non-recreate EndDraw failure");
 
         const LRESULT failRecreate = SendMessageW (children.host, kMsgRenderFailTest, 1, 0);
         check (failRecreate == 1 && SendMessageW (children.host, kMsgMainFrameTest, 0, 0) == 1,
                "T12: D2DERR_RECREATE_TARGET recovery path also rebuilds and redraws");
+
+        // Portrait 100x200 (1:2 tall) cover exercises y0 vertical center crop (not horizontal-only math).
+        coverLogFrom = readLog ().size ();
+        const std::wstring urlTall = coverSrv.BaseUrl () + L"/t12/cover-tall.bmp";
+        SendMessageW (children.host, kMsgCoverTest, 0, reinterpret_cast<LPARAM> (urlTall.c_str ()));
+        const bool loadedTall = PumpUntil (
+            [&] () {
+                const std::string full = readLog ();
+                const std::string tail = full.size () > coverLogFrom ? full.substr (coverLogFrom) : std::string ();
+                const std::string l = LastLineFor (tail, "event=cover ok=1");
+                return FieldOf (l, "w=") == "100" && FieldOf (l, "h=") == "200";
+            }, 6000);
+        check (loadedTall, "T12: tall 1:2 cover decoded via cover worker");
+        const size_t tallLogFrom = readLog ().size ();
+        const LRESULT tallRet = SendMessageW (children.host, kMsgMainCoverSampleTest, 1, 0);
+        const std::string tallFull = readLog ();
+        const std::string tallLine = LastLineFor (tallFull.size () > tallLogFrom ? tallFull.substr (tallLogFrom) : std::string (),
+                                                  "event=main-cover-pixels");
+        std::printf ("[editortest] T12 tall main-target pixels: %s\n", tallLine.c_str ());
+        check (tallRet == 1 && mainCoverPixelsOk (tallLine, expectedTall, 1),
+               "T12: main target portrait cover pixels match vertical center crop (y0, not vertical stretch)");
+        bool tallSnapWrote = false;
+        std::string tallSnapDetail;
+        const bool tallSnapOk = snapshotCoverOk (tallSnapWrote, tallSnapDetail, expectedTall);
+        std::printf ("[editortest] T12 tall snapshot: %s\n", tallSnapDetail.c_str ());
+        check (tallSnapWrote && tallSnapOk,
+               "T12: offscreen snapshot portrait cover pixels match vertical center crop");
 
         // Join cover worker before stopping the local HTTP server; restore neutral parse-page state.
         SendMessageW (children.host, kMsgCoverTest, 0, reinterpret_cast<LPARAM> (L""));

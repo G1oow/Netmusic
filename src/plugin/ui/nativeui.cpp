@@ -1008,7 +1008,7 @@ public:
             props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
             props.dpiX = dpi;
             props.dpiY = dpi;
-            props.usage = D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE; // enables GDI interop pixel readback on main target
+            props.usage = Runtime::TestMode () ? D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE : D2D1_RENDER_TARGET_USAGE_NONE;
             props.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
             D2D1_HWND_RENDER_TARGET_PROPERTIES hp {};
             hp.hwnd = hwnd;
@@ -3370,7 +3370,7 @@ struct NativeUi::Impl
     HRESULT RenderMainFrame ();
     bool FinishMainDraw (HRESULT hr);
     void ReleaseMainRenderResources ();
-    LRESULT SampleMainCoverPixelsForTest ();
+    LRESULT SampleMainCoverPixelsForTest (int profile);
     void OnSize (int w, int h);
     void OnDpiChanged (UINT newDpi);
 
@@ -5747,24 +5747,32 @@ void NativeUi::Impl::OnPaint ()
 {
     PAINTSTRUCT ps {};
     HDC hdc = BeginPaint (hwnd, &ps);
-    if (hdc)
+    try
     {
-        const HRESULT hr = RenderMainFrame ();
-        if (FinishMainDraw (hr))
+        if (hdc)
         {
-            if (! ready)
-                ready = true;
-            if (! readyLogged)
+            const HRESULT hr = RenderMainFrame ();
+            if (FinishMainDraw (hr))
             {
-                readyLogged = true;
-                Log (L"event=native-ready");
-            }
-            if (! snapshotDone && ! snapshotPath.empty ())
-            {
-                snapshotDone = true;
-                WriteSnapshot ();
+                if (! ready)
+                    ready = true;
+                if (! readyLogged)
+                {
+                    readyLogged = true;
+                    Log (L"event=native-ready");
+                }
+                if (! snapshotDone && ! snapshotPath.empty ())
+                {
+                    snapshotDone = true;
+                    WriteSnapshot ();
+                }
             }
         }
+    }
+    catch (...)
+    {
+        EndPaint (hwnd, &ps);
+        throw;
     }
     EndPaint (hwnd, &ps);
 }
@@ -5789,9 +5797,16 @@ HRESULT NativeUi::Impl::RenderMainFrame ()
         return E_POINTER;
     EnsureLayout ();
     rt->BeginDraw ();
+    try
     {
         ScopedSolidBrush brushScope (rt, gfx.SolidBrush ());
         Render (rt);
+    }
+    catch (...)
+    {
+        (void) rt->EndDraw ();
+        ReleaseMainRenderResources ();
+        throw;
     }
     return rt->EndDraw ();
 }
@@ -5824,7 +5839,7 @@ bool NativeUi::Impl::FinishMainDraw (HRESULT hr)
     return true;
 }
 
-LRESULT NativeUi::Impl::SampleMainCoverPixelsForTest ()
+LRESULT NativeUi::Impl::SampleMainCoverPixelsForTest (int profile)
 {
     if (! Runtime::TestMode () || ! initialized || ! hwnd)
         return 0;
@@ -5840,9 +5855,16 @@ LRESULT NativeUi::Impl::SampleMainCoverPixelsForTest ()
         return 0;
     }
     rt->BeginDraw ();
+    try
     {
         ScopedSolidBrush brushScope (rt, gfx.SolidBrush ());
         Render (rt); // renders on the main window render target (rt == gfx.Target())
+    }
+    catch (...)
+    {
+        (void) rt->EndDraw ();
+        ReleaseMainRenderResources ();
+        throw;
     }
     // GDI interop GetDC is valid inside BeginDraw/EndDraw and copies current target pixels.
     Com<ID2D1GdiInteropRenderTarget> gi;
@@ -5858,8 +5880,12 @@ LRESULT NativeUi::Impl::SampleMainCoverPixelsForTest ()
     if (SUCCEEDED (qiHr) && gi && SUCCEEDED (gi->GetDC (D2D1_DC_INITIALIZE_MODE_COPY, &dc)) && dc)
     {
         giHr = S_OK;
-        const float us[6] = {0.04f, 0.12f, 0.50f, 0.88f, 0.96f, 0.90f};
-        const float vs[6] = {0.30f, 0.30f, 0.30f, 0.30f, 0.30f, 0.85f};
+        const float wideU[6] = {0.04f, 0.12f, 0.50f, 0.88f, 0.96f, 0.90f};
+        const float wideV[6] = {0.30f, 0.30f, 0.30f, 0.30f, 0.30f, 0.85f};
+        const float tallU[6] = {0.88f, 0.88f, 0.88f, 0.88f, 0.88f, 0.88f};
+        const float tallV[6] = {0.04f, 0.12f, 0.50f, 0.88f, 0.92f, 0.96f};
+        const float* us = (profile == 1) ? tallU : wideU;
+        const float* vs = (profile == 1) ? tallV : wideV;
         for (int i = 0; i < 6; ++i)
         {
             const float dipX = rCover.left + (rCover.right - rCover.left) * us[i];
@@ -5893,6 +5919,7 @@ LRESULT NativeUi::Impl::SampleMainCoverPixelsForTest ()
         return std::wstring (b);
     };
     std::wstring line = std::wstring (L"event=main-cover-pixels ok=") + (ok ? L"1" : L"0") +
+                        L" profile=" + std::to_wstring (profile) +
                         L" giHr=0x" + hexStr (static_cast<unsigned> (giHr), 8) +
                         L" bgPix=" + std::to_wstring (bgPix) + L" scan=" + std::to_wstring (scanCount);
     for (int i = 0; i < 6; ++i)
@@ -6474,10 +6501,10 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         self->Log (std::wstring (L"event=main-frame ok=") + (ok ? L"1" : L"0"));
         return ok ? 1 : 0;
     }
-    case kMsgMainCoverSampleTest: // test hook: main-target cover pixels (distinct from offscreen PNG snapshot, T12)
+    case kMsgMainCoverSampleTest: // test hook: main-target cover pixels (wp=0 wide, wp=1 tall profile; T12)
         if (! Runtime::TestMode ())
             return 0;
-        return self->SampleMainCoverPixelsForTest ();
+        return self->SampleMainCoverPixelsForTest (static_cast<int> (wp));
     case kMsgRenderFailTest: // test hook: run EndDraw failure recovery path (wp=1 recreate, other non-recreate, T12)
     {
         if (! Runtime::TestMode ())
