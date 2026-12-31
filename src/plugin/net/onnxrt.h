@@ -21,8 +21,15 @@ const OrtApi* Api ();
 
 // Releases the OrtEnv and unloads onnxruntime.dll. Called from DeinitModule after the host has
 // closed every editor view (their analysis threads are joined on teardown); if a Session is
-// still alive the unload is deferred until the last Session is destroyed. Idempotent.
+// still alive the unload is deferred until the last Session is destroyed. Shutdown is sticky:
+// Api() and Session::Load() refuse to reload until Init() re-arms the loader for a new
+// InitDll/ExitDll module cycle, so a late stray thread can never re-lock the DLL after ExitDll.
+// Idempotent.
 void Shutdown ();
+
+// Re-arms lazy loading for a new module cycle (InitModule / InitDll); clears the sticky
+// Shutdown state without loading anything by itself.
+void Init ();
 
 // Test seam (never used in production): number of OrtEnv objects successfully created so far.
 int EnvCreationCountForTest ();
@@ -47,11 +54,12 @@ public:
     bool Load (const std::wstring& modelPath, std::wstring& error);
 
     // One float input (by name) -> all float outputs, flattened, with their shapes. Every output
-    // must be a FLOAT tensor with non-negative dimensions whose element count matches
-    // expectedOutputElements[i]; any mismatch fails before output data is read or copied.
+    // must be a FLOAT tensor whose rank and dimensions exactly match expectedOutputShapes[i] and
+    // whose element count matches the shape's product; any mismatch fails before output data is
+    // read or copied, and partial results are cleared.
     // A per-call OrtRunOptions terminates the inference when cancel flips to true while it runs.
     bool Run (const char* inputName, const float* input, const int64_t* shape, size_t rank,
-              const std::vector<size_t>& expectedOutputElements,
+              const std::vector<std::vector<int64_t>>& expectedOutputShapes,
               std::vector<std::vector<float>>& outputs, std::vector<std::vector<int64_t>>& shapes,
               std::wstring& error, const std::atomic<bool>* cancel = nullptr);
 

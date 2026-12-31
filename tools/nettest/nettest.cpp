@@ -2097,16 +2097,24 @@ std::string OnnxAttrInts (const std::string& name, const std::vector<int64_t>& v
     return attr;
 }
 
-// Builds a tiny single-node opset-13 ONNX model: Cast(to INT64) when wrongType is set, else
-// ReduceMean over every axis (keepdims=0). Both take a dynamic-shape FLOAT input named
-// inputName and emit output "y" with either the wrong element type or a scalar element count.
-std::string MakeOnnxModel (const std::string& inputName, int inputRank, bool wrongType)
+enum class OnnxTestModel { Identity, CastInt64, ReduceMeanAll };
+
+// Builds a tiny single-node opset-13 ONNX model taking a dynamic-shape FLOAT input named
+// inputName and emitting one output "y":
+//   Identity      -> FLOAT with the same shape (valid control model)
+//   CastInt64     -> INT64 tensor (wrong element type)
+//   ReduceMeanAll -> FLOAT scalar (wrong shape / element count)
+std::string MakeOnnxModel (const std::string& inputName, int inputRank, OnnxTestModel kind)
 {
     std::string node = OnnxProto::BytesField (1, inputName); // NodeProto.input
     node += OnnxProto::BytesField (2, "y");                  // NodeProto.output
     std::string attrs;
     int outputType = 1; // FLOAT
-    if (wrongType)
+    if (kind == OnnxTestModel::Identity)
+    {
+        node += OnnxProto::BytesField (4, "Identity");
+    }
+    else if (kind == OnnxTestModel::CastInt64)
     {
         node += OnnxProto::BytesField (4, "Cast");
         attrs = OnnxProto::BytesField (5, OnnxAttrInt ("to", 7)); // INT64
@@ -2136,6 +2144,47 @@ std::string MakeOnnxModel (const std::string& inputName, int inputRank, bool wro
     return model;
 }
 
+// Beat This!-shaped two-output model: input "mel" [1, frames, 128]; output 0 is a valid FLOAT
+// tensor of shape [1, frames] (ReduceMean over the mel axis, keepdims=0), while output 1 is
+// either Cast-to-INT64 of the full input (wrong type) or ReduceMean over all axes (scalar FLOAT,
+// wrong shape). This exercises metadata validation on output 2 and partial-result cleanup.
+std::string MakeBeatTwoOutputModel (bool secondWrongType)
+{
+    std::string node0 = OnnxProto::BytesField (1, "mel") + OnnxProto::BytesField (2, "beat") +
+                        OnnxProto::BytesField (4, "ReduceMean");
+    node0 += OnnxProto::BytesField (5, OnnxAttrInts ("axes", {2}));
+    node0 += OnnxProto::BytesField (5, OnnxAttrInt ("keepdims", 0));
+
+    std::string node1 = OnnxProto::BytesField (1, "mel") + OnnxProto::BytesField (2, "downbeat");
+    int secondType = 1;
+    if (secondWrongType)
+    {
+        node1 += OnnxProto::BytesField (4, "Cast");
+        node1 += OnnxProto::BytesField (5, OnnxAttrInt ("to", 7));
+        secondType = 7;
+    }
+    else
+    {
+        node1 += OnnxProto::BytesField (4, "ReduceMean");
+        node1 += OnnxProto::BytesField (5, OnnxAttrInts ("axes", {0, 1, 2}));
+        node1 += OnnxProto::BytesField (5, OnnxAttrInt ("keepdims", 0));
+    }
+
+    std::string graph;
+    graph += OnnxProto::BytesField (1, node0);
+    graph += OnnxProto::BytesField (1, node1);
+    graph += OnnxProto::BytesField (2, "g");
+    graph += OnnxProto::BytesField (11, OnnxValueInfo ("mel", 1, 3));
+    graph += OnnxProto::BytesField (12, OnnxValueInfo ("beat", 1, 0));
+    graph += OnnxProto::BytesField (12, OnnxValueInfo ("downbeat", secondType, 0));
+
+    std::string model;
+    model += OnnxProto::VarintField (1, 7);
+    model += OnnxProto::BytesField (7, graph);
+    model += OnnxProto::BytesField (8, OnnxProto::VarintField (2, 13));
+    return model;
+}
+
 bool WriteBinaryFile (const std::filesystem::path& path, const std::string& data)
 {
     std::error_code ec;
@@ -2155,6 +2204,7 @@ int CmdOnnxTest ()
     EnvGuard ortGuard (L"NETMUSIC_ONNXRUNTIME_DLL");
     // Start from a clean loader state even if an earlier command in this process used the runtime.
     Onnx::Shutdown ();
+    Onnx::Init ();
 
     wchar_t tmp[1024] = {};
     const DWORD n = GetTempPathW (1024, tmp);
@@ -2314,11 +2364,13 @@ int CmdOnnxTest ()
             Print (L"t09-error-debug", err);
     }
 
-    // --- output tensor metadata validation: wrong element type / element count are rejected --
-    const std::filesystem::path badTypeModel = dir / L"bad-type.onnx";
-    const std::filesystem::path badShapeModel = dir / L"bad-shape.onnx";
-    TCheck (ok, L"t09-badtype-model-written", WriteBinaryFile (badTypeModel, MakeOnnxModel ("x", 2, true)));
-    TCheck (ok, L"t09-badshape-model-written", WriteBinaryFile (badShapeModel, MakeOnnxModel ("x", 2, false)));
+    // --- output tensor metadata validation: type, rank, dims and element count ----------------
+    const std::filesystem::path identityModel = dir / L"identity.onnx";
+    const std::filesystem::path castModel = dir / L"cast-int64.onnx";
+    TCheck (ok, L"t09-identity-model-written",
+            WriteBinaryFile (identityModel, MakeOnnxModel ("x", 2, OnnxTestModel::Identity)));
+    TCheck (ok, L"t09-cast-model-written",
+            WriteBinaryFile (castModel, MakeOnnxModel ("x", 2, OnnxTestModel::CastInt64)));
     {
         std::vector<float> input (4, 0.5f);
         const int64_t shape[2] = {1, 4};
@@ -2326,49 +2378,89 @@ int CmdOnnxTest ()
         std::vector<std::vector<int64_t>> shapes;
         std::wstring err;
         Onnx::Session session;
-        const bool loaded = session.Load (badTypeModel.wstring (), err);
-        TCheck (ok, L"t09-badtype-model-loaded", loaded);
+        const bool loaded = session.Load (identityModel.wstring (), err);
+        TCheck (ok, L"t09-identity-model-loaded", loaded);
         if (loaded)
         {
-            const bool ran = session.Run ("x", input.data (), shape, 2, {4}, outputs, shapes, err);
+            const bool exact = session.Run ("x", input.data (), shape, 2, {{1, 4}}, outputs, shapes, err);
+            TCheck (ok, L"t09-exact-shape-accepted",
+                    exact && outputs.size () == 1 && outputs[0].size () == 4 && shapes.size () == 1 &&
+                        shapes[0] == std::vector<int64_t> {1, 4});
+            outputs.clear ();
+            shapes.clear ();
+            // Same element count (4) but a different rank: a product-only check would accept it.
+            const bool rankRun = session.Run ("x", input.data (), shape, 2, {{4}}, outputs, shapes, err);
+            TCheck (ok, L"t09-rank-mismatch-rejected",
+                    ! rankRun && err.find (L"尺寸") != std::wstring::npos && outputs.empty () && shapes.empty ());
+            outputs.clear ();
+            shapes.clear ();
+            // Same element count (4) but different dimensions: also rejected.
+            const bool dimsRun = session.Run ("x", input.data (), shape, 2, {{4, 1}}, outputs, shapes, err);
+            TCheck (ok, L"t09-dims-mismatch-rejected",
+                    ! dimsRun && err.find (L"尺寸") != std::wstring::npos && outputs.empty () && shapes.empty ());
+            outputs.clear ();
+            shapes.clear ();
+            const bool countRun = session.Run ("x", input.data (), shape, 2, {{1, 5}}, outputs, shapes, err);
+            TCheck (ok, L"t09-count-mismatch-rejected",
+                    ! countRun && err.find (L"尺寸") != std::wstring::npos && outputs.empty () && shapes.empty ());
+            if (! exact || rankRun || dimsRun || countRun)
+                Print (L"t09-shape-debug", err);
+        }
+    }
+    {
+        std::vector<float> input (4, 0.5f);
+        const int64_t shape[2] = {1, 4};
+        std::vector<std::vector<float>> outputs;
+        std::vector<std::vector<int64_t>> shapes;
+        std::wstring err;
+        Onnx::Session session;
+        const bool loaded = session.Load (castModel.wstring (), err);
+        TCheck (ok, L"t09-cast-model-loaded", loaded);
+        if (loaded)
+        {
+            const bool ran = session.Run ("x", input.data (), shape, 2, {{1, 4}}, outputs, shapes, err);
             TCheck (ok, L"t09-badtype-rejected", ! ran && err.find (L"类型") != std::wstring::npos);
             TCheck (ok, L"t09-badtype-no-output", outputs.empty () && shapes.empty ());
             if (ran || err.find (L"类型") == std::wstring::npos)
                 Print (L"t09-badtype-debug", err);
         }
     }
+
+    // --- two-output beat-shaped model: output 0 valid, output 1 invalid; partial results clear -
+    const std::filesystem::path beatTypeModel = dir / L"beat-badtype.onnx";
+    const std::filesystem::path beatShapeModel = dir / L"beat-badshape.onnx";
+    TCheck (ok, L"t09-beat-badtype-model-written", WriteBinaryFile (beatTypeModel, MakeBeatTwoOutputModel (true)));
+    TCheck (ok, L"t09-beat-badshape-model-written",
+            WriteBinaryFile (beatShapeModel, MakeBeatTwoOutputModel (false)));
+    for (int variant = 0; variant < 2; ++variant)
     {
-        std::vector<float> input (4, 0.5f);
-        const int64_t shape[2] = {1, 4};
+        const std::filesystem::path model = variant == 0 ? beatTypeModel : beatShapeModel;
+        const std::wstring tag = variant == 0 ? L"t09-beat-badtype" : L"t09-beat-badshape";
+        const std::wstring wantErr = variant == 0 ? L"类型" : L"尺寸";
+        std::vector<float> input (4 * 128, 0.25f);
+        const int64_t shape[3] = {1, 4, 128};
         std::vector<std::vector<float>> outputs;
         std::vector<std::vector<int64_t>> shapes;
         std::wstring err;
         Onnx::Session session;
-        const bool loaded = session.Load (badShapeModel.wstring (), err);
-        TCheck (ok, L"t09-badshape-model-loaded", loaded);
+        const bool loaded = session.Load (model.wstring (), err);
+        TCheck (ok, tag + L"-loaded", loaded);
         if (loaded)
         {
-            // Control: the synthesized ReduceMean model runs in ONNX Runtime and returns one
-            // FLOAT scalar, proving the metadata validation (not ORT) rejects a size mismatch.
-            const bool scalarOk = session.Run ("x", input.data (), shape, 2, {1}, outputs, shapes, err);
-            TCheck (ok, L"t09-badshape-control-runs", scalarOk && outputs.size () == 1 && outputs[0].size () == 1 &&
-                                                         shapes.size () == 1 && shapes[0].empty ());
-            outputs.clear ();
-            shapes.clear ();
-            const bool ran = session.Run ("x", input.data (), shape, 2, {24}, outputs, shapes, err);
-            TCheck (ok, L"t09-badshape-rejected", ! ran && err.find (L"尺寸") != std::wstring::npos);
-            TCheck (ok, L"t09-badshape-no-output", outputs.empty () && shapes.empty ());
-            if (ran || err.find (L"尺寸") == std::wstring::npos)
-                Print (L"t09-badshape-debug", err);
+            const bool ran = session.Run ("mel", input.data (), shape, 3, {{1, 4}, {1, 4}}, outputs, shapes, err);
+            TCheck (ok, tag + L"-rejected", ! ran && err.find (wantErr) != std::wstring::npos);
+            TCheck (ok, tag + L"-partial-cleared", outputs.empty () && shapes.empty ());
+            if (ran || err.find (wantErr) == std::wstring::npos)
+                Print (tag + L"-debug", err);
         }
     }
 
-    // --- end-to-end fallback to the DSP estimator when the model emits abnormal tensors ------
+    // --- end-to-end fallback to the DSP estimator when models emit abnormal tensors ----------
     {
         const std::filesystem::path badTypeModels = dir / L"badtype-models";
         std::filesystem::create_directories (badTypeModels, ec);
-        WriteBinaryFile (badTypeModels / L"beat_this_small0.onnx", MakeOnnxModel ("mel", 3, true));
-        WriteBinaryFile (badTypeModels / L"skey.onnx", MakeOnnxModel ("audio", 2, true));
+        WriteBinaryFile (badTypeModels / L"beat_this_small0.onnx", MakeBeatTwoOutputModel (true));
+        WriteBinaryFile (badTypeModels / L"skey.onnx", MakeOnnxModel ("audio", 2, OnnxTestModel::CastInt64));
         const std::filesystem::path fbWav = dir / L"t09-fallback-type.wav";
         TestWav::Write (fbWav, 120.0, 0, false, 8.0);
         const std::filesystem::path fbSidecar (fbWav.wstring () + L".analysis.txt");
@@ -2382,8 +2474,8 @@ int CmdOnnxTest ()
     {
         const std::filesystem::path badShapeModels = dir / L"badshape-models";
         std::filesystem::create_directories (badShapeModels, ec);
-        WriteBinaryFile (badShapeModels / L"beat_this_small0.onnx", MakeOnnxModel ("mel", 3, false));
-        WriteBinaryFile (badShapeModels / L"skey.onnx", MakeOnnxModel ("audio", 2, false));
+        WriteBinaryFile (badShapeModels / L"beat_this_small0.onnx", MakeBeatTwoOutputModel (false));
+        WriteBinaryFile (badShapeModels / L"skey.onnx", MakeOnnxModel ("audio", 2, OnnxTestModel::ReduceMeanAll));
         const std::filesystem::path fbWav = dir / L"t09-fallback-shape.wav";
         TestWav::Write (fbWav, 120.0, 0, false, 8.0);
         const std::filesystem::path fbSidecar (fbWav.wstring () + L".analysis.txt");
@@ -2396,11 +2488,27 @@ int CmdOnnxTest ()
     }
     SetEnvironmentVariableW (L"NETMUSIC_MODELS_DIR", realModels.c_str ());
 
-    // --- shutdown unloads the runtime (file unlock), a later analysis reloads it lazily ------
+    // --- sticky Shutdown: after module deinit Api()/Load() never reload the DLL; the runtime is
+    //     released and a late analysis falls back to DSP without re-locking the copy -----------
     TCheck (ok, L"t09-loaded-before-shutdown", copyOk && ! exclusiveOpen (copyDll));
     Onnx::Shutdown ();
     TCheck (ok, L"t09-shutdown-unlocks-copy", copyOk && exclusiveOpen (copyDll));
+    TCheck (ok, L"t09-shutdown-sticky-api-null", Onnx::Api () == nullptr);
+    TCheck (ok, L"t09-shutdown-sticky-no-lock", copyOk && exclusiveOpen (copyDll));
     const int envAfterShutdown = Onnx::EnvCreationCountForTest ();
+    {
+        const std::filesystem::path postWav = dir / L"t09-post-shutdown.wav";
+        TestWav::Write (postWav, 120.0, 0, false, 8.0);
+        const std::filesystem::path postSidecar (postWav.wstring () + L".analysis.txt");
+        const Analysis::Result r = Analysis::AnalyzeFile (postWav.wstring (), false, nullptr);
+        TCheck (ok, L"t09-post-shutdown-dsp-fallback", r.ok && ! r.bpmFromModel && ! r.keyFromModel);
+        TCheck (ok, L"t09-post-shutdown-no-reload",
+                copyOk && exclusiveOpen (copyDll) && Onnx::EnvCreationCountForTest () == envAfterShutdown &&
+                    ! std::filesystem::exists (postSidecar, ec));
+    }
+
+    // --- Init re-arms for the next InitDll cycle: the next analysis reloads the DLL/env --------
+    Onnx::Init ();
     {
         const std::filesystem::path reloadWav = dir / L"t09-reload.wav";
         TestWav::Write (reloadWav, 120.0, 0, false, 8.0);
@@ -2409,9 +2517,25 @@ int CmdOnnxTest ()
         TCheck (ok, L"t09-reload-env-recreated", Onnx::EnvCreationCountForTest () == envAfterShutdown + 1);
         TCheck (ok, L"t09-reload-locks-copy", copyOk && ! exclusiveOpen (copyDll));
     }
-    Onnx::Shutdown ();
-    Onnx::Shutdown (); // idempotent
-    TCheck (ok, L"t09-second-shutdown-unlocks", copyOk && exclusiveOpen (copyDll));
+
+    // --- deferred shutdown: a live Session keeps the runtime mapped until it is destroyed ------
+    {
+        std::wstring err;
+        Onnx::Session session;
+        const bool loaded = session.Load ((realModels / L"skey.onnx").wstring (), err);
+        TCheck (ok, L"t09-deferred-session-loaded", loaded);
+        Onnx::Shutdown ();
+        TCheck (ok, L"t09-deferred-api-null", Onnx::Api () == nullptr);
+        TCheck (ok, L"t09-deferred-still-mapped", copyOk && ! exclusiveOpen (copyDll));
+        Onnx::Session blocked;
+        std::wstring blockErr;
+        const bool blockedLoaded = blocked.Load ((realModels / L"skey.onnx").wstring (), blockErr);
+        TCheck (ok, L"t09-deferred-load-blocked", ! blockedLoaded && blockErr == L"模型运行库已卸载");
+        TCheck (ok, L"t09-deferred-load-no-reload", Onnx::EnvCreationCountForTest () == envAfterShutdown + 1);
+        TCheck (ok, L"t09-deferred-still-mapped-2", copyOk && ! exclusiveOpen (copyDll));
+    }
+    TCheck (ok, L"t09-deferred-unlocked-on-last-session", copyOk && exclusiveOpen (copyDll));
+    TCheck (ok, L"t09-deferred-sticky-api-null", Onnx::Api () == nullptr);
     if (copyOk)
     {
         const std::filesystem::path moved = copyDir / L"onnxruntime-moved.dll";
@@ -2427,7 +2551,7 @@ int CmdOnnxTest ()
     {
         const std::filesystem::path missing = dir / L"missing-runtime.dll";
         SetEnvironmentVariableW (L"NETMUSIC_ONNXRUNTIME_DLL", missing.c_str ());
-        Onnx::Shutdown ();
+        Onnx::Init ();
         // A nonexistent override falls back to <module dir>\onnxruntime.dll (the nettest build
         // dir has the real DLL), so the runtime still becomes available there.
         TCheck (ok, L"t09-missing-override-falls-back", Onnx::Api () != nullptr);
@@ -2437,7 +2561,7 @@ int CmdOnnxTest ()
         const std::filesystem::path bogus = dir / L"bogus-runtime.dll";
         WriteBinaryFile (bogus, "not a pe image");
         SetEnvironmentVariableW (L"NETMUSIC_ONNXRUNTIME_DLL", bogus.c_str ());
-        Onnx::Shutdown ();
+        Onnx::Init ();
         TCheck (ok, L"t09-bogus-runtime-null", Onnx::Api () == nullptr);
         Onnx::Shutdown ();
     }
@@ -2454,13 +2578,16 @@ int CmdOnnxTest ()
         if (haveVersion)
         {
             SetEnvironmentVariableW (L"NETMUSIC_ONNXRUNTIME_DLL", versionCopy.c_str ());
-            Onnx::Shutdown ();
+            Onnx::Init ();
             TCheck (ok, L"t09-missing-export-null", Onnx::Api () == nullptr);
             TCheck (ok, L"t09-missing-export-unlocks", exclusiveOpen (versionCopy));
             Onnx::Shutdown ();
         }
     }
 
+    // Re-arm lazy loading for the next command in this process (a real plugin calls InitModule
+    // / InitDll); nothing is loaded until the next Api()/Session::Load().
+    Onnx::Init ();
     std::filesystem::remove_all (dir, ec);
     Print (L"onnxtest", ok ? L"ok" : L"FAIL");
     return ok ? 0 : 1;

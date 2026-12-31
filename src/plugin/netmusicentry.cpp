@@ -16,6 +16,9 @@ static const FUID kNetmusicProcessorUID (0x9C4F1A27, 0x7B3E4D52, 0x8A61C0D9, 0xE
 // Required by public.sdk/source/main/dllmain.cpp.
 bool InitModule ()
 {
+    // Re-arm the model runtime loader for this InitDll/ExitDll cycle (Shutdown stays sticky
+    // between ExitDll and the next InitDll so late threads cannot re-lock onnxruntime.dll).
+    Netmusic::Onnx::Init ();
     return true;
 }
 
@@ -24,6 +27,8 @@ bool DeinitModule ()
     // ExitDll runs after the host has removed every editor view; view teardown joins the
     // background analysis threads, so the model runtime can release its OrtEnv and unload
     // onnxruntime.dll instead of staying mapped (and locking the file) for the host's lifetime.
+    // Shutdown stays sticky until the next InitModule, so a stray late analysis falls back to
+    // DSP instead of reloading the DLL after ExitDll returned.
     Netmusic::Onnx::Shutdown ();
     return true;
 }

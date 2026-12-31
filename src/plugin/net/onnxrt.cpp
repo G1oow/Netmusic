@@ -30,6 +30,7 @@ HMODULE g_ortModule = nullptr;
 const OrtApi* g_api = nullptr;
 OrtEnv* g_env = nullptr;
 bool g_triedLoad = false;
+bool g_shuttingDown = false;   // sticky until Init(): no reload after module deinit
 bool g_shutdownPending = false;
 int g_activeSessions = 0;
 int g_envCreates = 0;
@@ -189,7 +190,7 @@ void ReleaseRuntimeLocked ()
 const OrtApi* Api ()
 {
     std::lock_guard<std::mutex> lock (g_mutex);
-    if (g_shutdownPending)
+    if (g_shuttingDown)
         return nullptr;
     return LoadLocked ();
 }
@@ -197,6 +198,7 @@ const OrtApi* Api ()
 void Shutdown ()
 {
     std::lock_guard<std::mutex> lock (g_mutex);
+    g_shuttingDown = true;
     if (g_activeSessions > 0)
     {
         // A Session is still alive on another thread: keep the DLL mapped and only release the
@@ -205,6 +207,14 @@ void Shutdown ()
         return;
     }
     UnloadRuntimeLocked ();
+    g_shutdownPending = false;
+    g_triedLoad = false;
+}
+
+void Init ()
+{
+    std::lock_guard<std::mutex> lock (g_mutex);
+    g_shuttingDown = false;
     g_shutdownPending = false;
     g_triedLoad = false;
 }
@@ -256,13 +266,14 @@ Session::~Session ()
 
 bool Session::Load (const std::wstring& modelPath, std::wstring& error)
 {
+    error.clear ();
     const OrtApi* api = nullptr;
     OrtEnv* env = nullptr;
     {
         std::lock_guard<std::mutex> lock (g_mutex);
-        if (g_shutdownPending)
+        if (g_shuttingDown)
         {
-            error = L"模型运行库正在卸载";
+            error = L"模型运行库已卸载";
             return false;
         }
         api = LoadLocked ();
@@ -291,60 +302,80 @@ bool Session::Load (const std::wstring& modelPath, std::wstring& error)
         outputNames_.clear ();
     }
 
-    OrtSessionOptions* options = nullptr;
-    if (! Check (api, api->CreateSessionOptions (&options), error) || ! options)
-        return false;
     struct SessionOptionsGuard
     {
         const OrtApi* api;
-        OrtSessionOptions* options;
+        OrtSessionOptions* options = nullptr;
         ~SessionOptionsGuard ()
         {
             if (options)
                 api->ReleaseSessionOptions (options);
         }
-    } optionsGuard {api, options};
-    if (! Check (api, api->SetIntraOpNumThreads (options, 2), error))
+    } optionsGuard {api};
+    if (! Check (api, api->CreateSessionOptions (&optionsGuard.options), error) || ! optionsGuard.options)
         return false;
-    if (! Check (api, api->SetSessionGraphOptimizationLevel (options, ORT_ENABLE_ALL), error))
+    if (! Check (api, api->SetIntraOpNumThreads (optionsGuard.options, 2), error))
+        return false;
+    if (! Check (api, api->SetSessionGraphOptimizationLevel (optionsGuard.options, ORT_ENABLE_ALL), error))
         return false;
 
-    OrtSession* session = nullptr;
-    OrtStatus* status = api->CreateSession (env, modelPath.c_str (), options, &session);
-    if (! Check (api, status, error) || ! session)
+    struct SessionGuard
+    {
+        const OrtApi* api;
+        OrtSession* session = nullptr;
+        ~SessionGuard ()
+        {
+            if (session)
+                api->ReleaseSession (session);
+        }
+    } sessionGuard {api};
+    if (! Check (api, api->CreateSession (env, modelPath.c_str (), optionsGuard.options, &sessionGuard.session),
+                 error) ||
+        ! sessionGuard.session)
         return false;
-    api->ReleaseSessionOptions (options);
+    api->ReleaseSessionOptions (optionsGuard.options);
     optionsGuard.options = nullptr;
-    session_ = session;
 
     OrtAllocator* allocator = nullptr;
     if (! Check (api, api->GetAllocatorWithDefaultOptions (&allocator), error) || ! allocator)
         return false;
     size_t outputCount = 0;
-    if (! Check (api, api->SessionGetOutputCount (session, &outputCount), error))
+    if (! Check (api, api->SessionGetOutputCount (sessionGuard.session, &outputCount), error))
         return false;
+    std::vector<std::string> names;
+    names.reserve (outputCount);
     for (size_t i = 0; i < outputCount; ++i)
     {
         char* name = nullptr;
-        if (! Check (api, api->SessionGetOutputName (session, i, allocator, &name), error))
+        const bool okName =
+            Check (api, api->SessionGetOutputName (sessionGuard.session, i, allocator, &name), error);
+        if (! okName)
+        {
+            if (name)
+                allocator->Free (allocator, name);
             return false;
-        outputNames_.emplace_back (name ? name : "");
+        }
+        names.emplace_back (name ? name : "");
         if (name)
             allocator->Free (allocator, name);
     }
-    if (outputNames_.empty ())
+    if (names.empty ())
     {
         error = L"模型没有输出张量";
         return false;
     }
+    session_ = sessionGuard.session;
+    sessionGuard.session = nullptr;
+    outputNames_ = std::move (names);
     return true;
 }
 
 bool Session::Run (const char* inputName, const float* input, const int64_t* shape, size_t rank,
-                   const std::vector<size_t>& expectedOutputElements,
+                   const std::vector<std::vector<int64_t>>& expectedOutputShapes,
                    std::vector<std::vector<float>>& outputs, std::vector<std::vector<int64_t>>& shapes,
                    std::wstring& error, const std::atomic<bool>* cancel)
 {
+    error.clear ();
     const OrtApi* api = api_;
     outputs.clear ();
     shapes.clear ();
@@ -361,18 +392,42 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
     auto* session = static_cast<OrtSession*> (session_);
 
     const size_t outputCount = outputNames_.size ();
-    if (expectedOutputElements.size () != outputCount)
+    if (expectedOutputShapes.size () != outputCount)
     {
         error = L"ONNX 输出期望配置无效";
         return false;
     }
-    for (size_t expected : expectedOutputElements)
+    std::vector<size_t> expectedElements (outputCount, 0);
+    for (size_t i = 0; i < outputCount; ++i)
     {
-        if (expected == 0)
+        const std::vector<int64_t>& expected = expectedOutputShapes[i];
+        if (expected.empty () || expected.size () > 8)
         {
             error = L"ONNX 输出期望配置无效";
             return false;
         }
+        uint64_t elements = 1;
+        for (int64_t dim : expected)
+        {
+            if (dim <= 0)
+            {
+                error = L"ONNX 输出期望配置无效";
+                return false;
+            }
+            const uint64_t ud = static_cast<uint64_t> (dim);
+            if (elements > (std::numeric_limits<uint64_t>::max) () / ud)
+            {
+                error = L"ONNX 输出期望配置无效";
+                return false;
+            }
+            elements *= ud;
+        }
+        if (elements == 0 || elements > (std::numeric_limits<size_t>::max) ())
+        {
+            error = L"ONNX 输出期望配置无效";
+            return false;
+        }
+        expectedElements[i] = static_cast<size_t> (elements);
     }
     if (! input || ! shape || rank == 0 || rank > 8)
     {
@@ -403,44 +458,53 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
 
     // One OrtRunOptions per inference call: it is released when this call returns. A tiny watcher
     // calls RunOptionsSetTerminate as soon as cancel flips so a long inference stops promptly.
-    OrtRunOptions* runOptions = nullptr;
-    if (! Check (api, api->CreateRunOptions (&runOptions), error) || ! runOptions)
-        return false;
     struct RunOptionsGuard
     {
         const OrtApi* api;
-        OrtRunOptions* options;
+        OrtRunOptions* options = nullptr;
         ~RunOptionsGuard ()
         {
             if (options)
                 api->ReleaseRunOptions (options);
         }
-    } runOptionsGuard {api, runOptions};
+    } runOptionsGuard {api};
+    if (! Check (api, api->CreateRunOptions (&runOptionsGuard.options), error) || ! runOptionsGuard.options)
+        return false;
+    OrtRunOptions* const runOptions = runOptionsGuard.options;
 
-    OrtMemoryInfo* memInfo = nullptr;
-    if (! Check (api, api->CreateCpuMemoryInfo (OrtArenaAllocator, OrtMemTypeDefault, &memInfo), error) ||
-        ! memInfo)
+    struct MemoryInfoGuard
+    {
+        const OrtApi* api;
+        OrtMemoryInfo* info = nullptr;
+        ~MemoryInfoGuard ()
+        {
+            if (info)
+                api->ReleaseMemoryInfo (info);
+        }
+    } memInfoGuard {api};
+    if (! Check (api, api->CreateCpuMemoryInfo (OrtArenaAllocator, OrtMemTypeDefault, &memInfoGuard.info), error) ||
+        ! memInfoGuard.info)
         return false;
 
-    OrtValue* inputValue = nullptr;
-    OrtStatus* status = api->CreateTensorWithDataAsOrtValue (
-        memInfo, const_cast<float*> (input), static_cast<size_t> (count) * sizeof (float), shape, rank,
-        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValue);
-    api->ReleaseMemoryInfo (memInfo);
-    if (! Check (api, status, error) || ! inputValue)
-        return false;
-    // RAII holders keep every OrtValue alive / freed correctly even if allocation or thread
-    // creation throws while unwinding.
+    // RAII holders keep every OrtValue / OrtMemoryInfo alive / freed correctly even on partial
+    // failures or if allocation or thread creation throws while unwinding.
     struct InputValueGuard
     {
         const OrtApi* api;
-        OrtValue* value;
+        OrtValue* value = nullptr;
         ~InputValueGuard ()
         {
             if (value)
                 api->ReleaseValue (value);
         }
-    } inputGuard {api, inputValue};
+    } inputGuard {api};
+    OrtStatus* status = api->CreateTensorWithDataAsOrtValue (
+        memInfoGuard.info, const_cast<float*> (input), static_cast<size_t> (count) * sizeof (float), shape, rank,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputGuard.value);
+    api->ReleaseMemoryInfo (memInfoGuard.info);
+    memInfoGuard.info = nullptr;
+    if (! Check (api, status, error) || ! inputGuard.value)
+        return false;
 
     std::vector<const char*> outputNamePtrs (outputCount);
     for (size_t i = 0; i < outputCount; ++i)
@@ -460,7 +524,7 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
         }
     } outputGuard {api, outputValues};
     const char* inputNames[1] = {inputName};
-    const OrtValue* inputs[1] = {inputValue};
+    const OrtValue* inputs[1] = {inputGuard.value};
 
     std::atomic<bool> runDone {false};
     std::thread watcher;
@@ -526,7 +590,6 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
     bool ok = true;
     for (size_t i = 0; i < outputCount && ok; ++i)
     {
-        OrtTensorTypeAndShapeInfo* info = nullptr;
         struct InfoGuard
         {
             const OrtApi* api;
@@ -537,14 +600,18 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
                     api->ReleaseTensorTypeAndShapeInfo (info);
             }
         } infoGuard {api};
-        if (! Check (api, api->GetTensorTypeAndShape (outputValues[i], &info), error) || ! info)
+        if (! Check (api, api->GetTensorTypeAndShape (outputValues[i], &infoGuard.info), error))
         {
-            if (! info && error.empty ())
-                error = L"ONNX 输出张量信息不可用";
             ok = false;
             break;
         }
-        infoGuard.info = info;
+        if (! infoGuard.info)
+        {
+            error = L"ONNX 输出张量信息不可用";
+            ok = false;
+            break;
+        }
+        OrtTensorTypeAndShapeInfo* const info = infoGuard.info;
 
         ONNXTensorElementDataType elementType = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
         if (! Check (api, api->GetTensorElementType (info, &elementType), error))
@@ -581,8 +648,9 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
         infoGuard.info = nullptr;
 
         // Validate the complete tensor metadata before reading a single element of the output
-        // buffer: only FLOAT tensors with non-negative dimensions whose product equals both the
-        // reported element count and the caller's expectation are safe to copy.
+        // buffer: only FLOAT tensors whose rank/dimensions exactly match the caller's expected
+        // shape, with non-negative dims whose product equals the reported element count, are safe
+        // to copy. A product-only check would accept e.g. [2, 12] for an expected [24] output.
         if (elementType != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
         {
             error = L"ONNX 输出张量类型异常";
@@ -607,7 +675,7 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
             product *= ud;
         }
         if (! shapeOk || product != static_cast<uint64_t> (reportedElements) ||
-            product != static_cast<uint64_t> (expectedOutputElements[i]))
+            dimsVec != expectedOutputShapes[i] || product != static_cast<uint64_t> (expectedElements[i]))
         {
             error = L"ONNX 输出张量尺寸异常";
             ok = false;
@@ -626,7 +694,7 @@ bool Session::Run (const char* inputName, const float* input, const int64_t* sha
             ok = false;
             break;
         }
-        std::vector<float> values (data, data + expectedOutputElements[i]);
+        std::vector<float> values (data, data + expectedElements[i]);
         outputs.push_back (std::move (values));
         shapes.push_back (std::move (dimsVec));
     }
