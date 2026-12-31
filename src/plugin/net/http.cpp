@@ -243,6 +243,7 @@ struct Request
     HINTERNET req = nullptr;
     const CancelToken* token = nullptr;
     std::wstring finalUrl; // URL of the response currently held in req (last redirect hop)
+    int winError = 0;      // last WinHTTP/system error code seen by Open() (0 when none)
 
     Request () = default;
     Request (const Request&) = delete;
@@ -447,6 +448,7 @@ bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::
 {
     cancelled = false;
     err.clear ();
+    r.winError = 0;
     if (Cancelled (cancel))
     {
         cancelled = true;
@@ -469,7 +471,8 @@ bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::
         session = WinHttpOpen (L"NetmusicVST/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (! session)
     {
-        err = L"网络初始化失败：" + ErrorText (GetLastError ());
+        r.winError = static_cast<int> (GetLastError ());
+        err = L"网络初始化失败：" + ErrorText (static_cast<DWORD> (r.winError));
         return false;
     }
     r.session = Handle (session);
@@ -504,7 +507,8 @@ bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::
         r.conn = Handle (WinHttpConnect (r.session.h, host, uc.nPort, 0));
         if (! r.conn.h)
         {
-            err = L"连接服务器失败：" + ErrorText (GetLastError ());
+            r.winError = static_cast<int> (GetLastError ());
+            err = L"连接服务器失败：" + ErrorText (static_cast<DWORD> (r.winError));
             return false;
         }
         const DWORD flags = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
@@ -512,7 +516,8 @@ bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::
                                     WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
         if (! r.req)
         {
-            err = L"创建请求失败：" + ErrorText (GetLastError ());
+            r.winError = static_cast<int> (GetLastError ());
+            err = L"创建请求失败：" + ErrorText (static_cast<DWORD> (r.winError));
             return false;
         }
         r.token = cancel;
@@ -539,7 +544,8 @@ bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::
             }
             else
             {
-                err = L"发送请求失败：" + ErrorText (GetLastError ());
+                r.winError = static_cast<int> (GetLastError ());
+                err = L"发送请求失败：" + ErrorText (static_cast<DWORD> (r.winError));
             }
             return false;
         }
@@ -552,7 +558,8 @@ bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::
             }
             else
             {
-                err = L"等待响应失败：" + ErrorText (GetLastError ());
+                r.winError = static_cast<int> (GetLastError ());
+                err = L"等待响应失败：" + ErrorText (static_cast<DWORD> (r.winError));
             }
             return false;
         }
@@ -607,9 +614,10 @@ uint64_t ContentLength (HINTERNET req)
 }
 
 bool ReadBody (HINTERNET req, size_t maxBytes, std::string& out, std::wstring& err, const CancelToken* cancel,
-               bool& cancelled)
+               bool& cancelled, int& winError)
 {
     cancelled = false;
+    winError = 0;
     out.clear ();
     std::vector<char> chunk (32768);
     while (true)
@@ -630,7 +638,8 @@ bool ReadBody (HINTERNET req, size_t maxBytes, std::string& out, std::wstring& e
             }
             else
             {
-                err = L"读取响应失败：" + ErrorText (GetLastError ());
+                winError = static_cast<int> (GetLastError ());
+                err = L"读取响应失败：" + ErrorText (static_cast<DWORD> (winError));
             }
             return false;
         }
@@ -647,7 +656,8 @@ bool ReadBody (HINTERNET req, size_t maxBytes, std::string& out, std::wstring& e
             }
             else
             {
-                err = L"读取响应失败：" + ErrorText (GetLastError ());
+                winError = static_cast<int> (GetLastError ());
+                err = L"读取响应失败：" + ErrorText (static_cast<DWORD> (winError));
             }
             return false;
         }
@@ -745,14 +755,18 @@ Result GetWithPolicy (const std::wstring& url, const std::wstring& headers, size
     Result res;
     Request r;
     if (! Open (r, L"GET", url, headers, nullptr, 0, policy, cancel, receiveTimeoutMs, res.error, res.cancelled))
+    {
+        res.winError = r.winError;
         return res;
+    }
     res.status = StatusCode (r.req);
     res.finalUrl = r.finalUrl;
     res.rawHeaders = RawHeaders (r.req);
     if (res.status != 200)
     {
         bool bodyCancelled = false;
-        if (! ReadBody (r.req, 4096, res.body, res.error, cancel, bodyCancelled))
+        int bodyWinError = 0;
+        if (! ReadBody (r.req, 4096, res.body, res.error, cancel, bodyCancelled, bodyWinError))
         {
             res.body.clear ();
             if (bodyCancelled)
@@ -764,7 +778,7 @@ Result GetWithPolicy (const std::wstring& url, const std::wstring& headers, size
         res.error = L"HTTP " + std::to_wstring (res.status);
         return res;
     }
-    if (! ReadBody (r.req, maxBytes, res.body, res.error, cancel, res.cancelled))
+    if (! ReadBody (r.req, maxBytes, res.body, res.error, cancel, res.cancelled, res.winError))
         return res;
     res.ok = true;
     return res;
@@ -784,14 +798,18 @@ Result PostForm (const std::wstring& url, const std::wstring& headers, const std
     Request r;
     if (! Open (r, L"POST", url, headers, body.data (), static_cast<DWORD> (body.size ()), ApiRedirectPolicy (),
                 cancel, receiveTimeoutMs, res.error, res.cancelled))
+    {
+        res.winError = r.winError;
         return res;
+    }
     res.status = StatusCode (r.req);
     res.finalUrl = r.finalUrl;
     res.rawHeaders = RawHeaders (r.req);
     if (res.status != 200)
     {
         bool bodyCancelled = false;
-        if (! ReadBody (r.req, 4096, res.body, res.error, cancel, bodyCancelled))
+        int bodyWinError = 0;
+        if (! ReadBody (r.req, 4096, res.body, res.error, cancel, bodyCancelled, bodyWinError))
         {
             res.body.clear ();
             if (bodyCancelled)
@@ -803,7 +821,7 @@ Result PostForm (const std::wstring& url, const std::wstring& headers, const std
         res.error = L"HTTP " + std::to_wstring (res.status);
         return res;
     }
-    if (! ReadBody (r.req, maxBytes, res.body, res.error, cancel, res.cancelled))
+    if (! ReadBody (r.req, maxBytes, res.body, res.error, cancel, res.cancelled, res.winError))
         return res;
     res.ok = true;
     return res;
@@ -842,7 +860,7 @@ std::wstring ResolveFinalUrl (const std::wstring& url, const std::wstring& heade
 DownloadResult Download (const std::wstring& url, const std::wstring& headers, const std::wstring& destPath,
                          const std::wstring& expectedMd5,
                          const std::function<void (uint64_t got, uint64_t total)>& progress,
-                         const CancelToken* cancel)
+                         const CancelToken* cancel, uint64_t expectedSize)
 {
     DownloadResult res;
     std::error_code ec;
@@ -855,7 +873,10 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
                                nullptr);
     if (file == INVALID_HANDLE_VALUE)
     {
-        res.error = L"无法写入缓存文件：错误码 " + std::to_wstring (GetLastError ());
+        const DWORD openError = GetLastError ();
+        res.errorCategory = L"io";
+        res.errorDetail = L"open=" + std::to_wstring (openError);
+        res.error = L"无法写入缓存文件：错误码 " + std::to_wstring (openError);
         return res;
     }
 
@@ -871,43 +892,54 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
             BCryptCloseAlgorithmProvider (hAlg, 0);
         CloseHandle (file);
     };
+    auto fail = [&res, &partPath] (const wchar_t* category, const std::wstring& detail, const std::wstring& error) {
+        res.errorCategory = category;
+        res.errorDetail = detail;
+        res.error = error;
+        // Every failure (including size/MD5 verification) discards the ".part" fragment.
+        DeleteFileW (partPath.c_str ());
+        return res;
+    };
 
     Request r;
     if (! Open (r, L"GET", url, headers, nullptr, 0, SafeRedirectPolicy (), cancel, 0, res.error, res.cancelled))
     {
         cleanup ();
         DeleteFileW (partPath.c_str ());
-        return res;
+        if (res.cancelled)
+            return fail (L"cancel", L"stage=download", L"已取消");
+        if (r.winError == static_cast<int> (ERROR_WINHTTP_TIMEOUT))
+            return fail (L"timeout", L"winerror=" + std::to_wstring (r.winError), res.error);
+        if (r.winError != 0)
+            return fail (L"network", L"winerror=" + std::to_wstring (r.winError), res.error);
+        return fail (L"network", L"stage=download", res.error);
     }
     const int status = StatusCode (r.req);
+    res.status = status;
     if (status != 200)
     {
+        cleanup ();
+        DeleteFileW (partPath.c_str ());
         if (Cancelled (cancel))
         {
             res.cancelled = true;
-            res.error = L"已取消";
+            return fail (L"cancel", L"stage=download", L"已取消");
         }
-        else
-        {
-            res.error = L"下载失败：HTTP " + std::to_wstring (status);
-        }
-        cleanup ();
-        DeleteFileW (partPath.c_str ());
-        return res;
+        return fail (L"http", L"http=" + std::to_wstring (status), L"下载失败：HTTP " + std::to_wstring (status));
     }
 
     const uint64_t total = ContentLength (r.req);
     std::vector<char> chunk (65536);
     uint64_t got = 0;
+    int readWinError = 0;
     while (true)
     {
         if (Cancelled (cancel))
         {
             res.cancelled = true;
-            res.error = L"已取消";
             cleanup ();
             DeleteFileW (partPath.c_str ());
-            return res;
+            return fail (L"cancel", L"stage=download", L"已取消");
         }
         DWORD avail = 0;
         if (! WinHttpQueryDataAvailable (r.req, &avail))
@@ -919,7 +951,8 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
             }
             else
             {
-                res.error = L"下载中断：" + ErrorText (GetLastError ());
+                readWinError = static_cast<int> (GetLastError ());
+                res.error = L"下载中断：" + ErrorText (static_cast<DWORD> (readWinError));
             }
             break;
         }
@@ -936,7 +969,8 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
             }
             else
             {
-                res.error = L"下载中断：" + ErrorText (GetLastError ());
+                readWinError = static_cast<int> (GetLastError ());
+                res.error = L"下载中断：" + ErrorText (static_cast<DWORD> (readWinError));
             }
             break;
         }
@@ -945,7 +979,10 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
         DWORD written = 0;
         if (! WriteFile (file, chunk.data (), read, &written, nullptr) || written != read)
         {
-            res.error = L"写入缓存文件失败：错误码 " + std::to_wstring (GetLastError ());
+            const DWORD writeError = GetLastError ();
+            res.errorCategory = L"io";
+            res.errorDetail = L"write=" + std::to_wstring (writeError);
+            res.error = L"写入缓存文件失败：错误码 " + std::to_wstring (writeError);
             break;
         }
         if (hHash)
@@ -963,26 +1000,40 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
     }
     cleanup ();
 
-    if (res.error.empty () && total != 0 && got != total)
-        res.error = L"下载不完整：" + std::to_wstring (got) + L" / " + std::to_wstring (total) + L" 字节";
-    if (res.error.empty () && got == 0)
-        res.error = L"下载结果为空";
-    if (res.error.empty () && ! expectedMd5.empty ())
-    {
-        std::wstring expected = Text::ToLower (expectedMd5);
-        if (expected != res.md5)
-            res.error = L"MD5 校验失败：期望 " + expected + L"，实际 " + res.md5;
-    }
     if (! res.error.empty ())
     {
         DeleteFileW (partPath.c_str ());
-        return res;
+        if (res.cancelled)
+            return fail (L"cancel", L"stage=download", L"已取消");
+        if (! res.errorCategory.empty ())
+            return res;
+        if (readWinError == static_cast<int> (ERROR_WINHTTP_TIMEOUT))
+            return fail (L"timeout", L"winerror=" + std::to_wstring (readWinError), res.error);
+        if (readWinError != 0)
+            return fail (L"network", L"winerror=" + std::to_wstring (readWinError), res.error);
+        return fail (L"interrupted", L"stage=download", res.error);
+    }
+    if (total != 0 && got != total)
+        return fail (L"size", L"incomplete=" + std::to_wstring (got) + L"/" + std::to_wstring (total),
+                     L"下载不完整：" + std::to_wstring (got) + L" / " + std::to_wstring (total) + L" 字节");
+    if (expectedSize != 0 && got != expectedSize)
+        return fail (L"size", L"size=" + std::to_wstring (expectedSize) + L"/" + std::to_wstring (got),
+                     L"下载大小不符：期望 " + std::to_wstring (expectedSize) + L"，实际 " + std::to_wstring (got) +
+                         L" 字节");
+    if (got == 0)
+        return fail (L"empty", L"size=0", L"下载结果为空");
+    if (! expectedMd5.empty ())
+    {
+        const std::wstring expected = Text::ToLower (expectedMd5);
+        if (expected != res.md5)
+            return fail (L"md5", L"md5=" + expected + L"/" + res.md5,
+                         L"MD5 校验失败：期望 " + expected + L"，实际 " + res.md5);
     }
     if (! MoveFileExW (partPath.c_str (), destPath.c_str (), MOVEFILE_REPLACE_EXISTING))
     {
-        res.error = L"移动缓存文件失败：错误码 " + std::to_wstring (GetLastError ());
-        DeleteFileW (partPath.c_str ());
-        return res;
+        const DWORD moveError = GetLastError ();
+        return fail (L"move", L"move=" + std::to_wstring (moveError),
+                     L"移动缓存文件失败：错误码 " + std::to_wstring (moveError));
     }
     res.bytes = got;
     res.ok = true;

@@ -138,6 +138,8 @@ int CmdFetch (int argc, wchar_t** argv)
     if (! r.ok)
     {
         Print (L"errorKind", r.errorKind);
+        Print (L"errorCategory", r.errorCategory);
+        Print (L"errorDetail", r.errorDetail);
         Print (L"error", r.message);
         return 1;
     }
@@ -154,6 +156,7 @@ int CmdFetch (int argc, wchar_t** argv)
     Print (L"fileSize", std::to_wstring (r.fileSize));
     Print (L"cached", r.cached ? L"true" : L"false");
     Print (L"downgraded", r.downgraded ? L"true" : L"false");
+    Print (L"qualityTag", r.qualityTag);
     Print (L"qualityNote", r.qualityNote);
     Print (L"message", r.message);
     Print (L"fileMd5", Http::Md5File (r.filePath));
@@ -963,6 +966,322 @@ int CmdRedirectTest ()
     return ok ? 0 : 1;
 }
 
+int CmdFetchTest ()
+{
+    bool ok = true;
+
+    // --- T07: quality labels/tags (pure) ------------------------------------------------
+    TCheck (ok, L"t07-label-128k", Fetch::QualityLabel (L"mp3", 128000) == L"128k MP3");
+    TCheck (ok, L"t07-label-320k", Fetch::QualityLabel (L"mp3", 320000) == L"320k MP3");
+    TCheck (ok, L"t07-label-320k-threshold", Fetch::QualityLabel (L"mp3", 300000) == L"320k MP3");
+    TCheck (ok, L"t07-label-192k", Fetch::QualityLabel (L"mp3", 192000) == L"192k MP3");
+    TCheck (ok, L"t07-label-unknown-br", Fetch::QualityLabel (L"mp3", 0) == L"MP3");
+    TCheck (ok, L"t07-label-flac", Fetch::QualityLabel (L"flac", 999000) == L"无损 FLAC");
+    TCheck (ok, L"t07-tag-128k", Fetch::QualityTag (L"mp3", 128000) == L"128k");
+    TCheck (ok, L"t07-tag-320k", Fetch::QualityTag (L"mp3", 320000) == L"320k");
+    TCheck (ok, L"t07-tag-lossless", Fetch::QualityTag (L"flac", 999000) == L"lossless");
+    TCheck (ok, L"t07-tag-192k", Fetch::QualityTag (L"mp3", 192000) == L"192k");
+
+    EnvGuard testModeGuard (L"NETMUSIC_EDITOR_TEST");
+    EnvGuard apiBaseGuard (L"NETMUSIC_API_BASE");
+    EnvGuard dataDirGuard (L"NETMUSIC_DATA_DIR");
+    wchar_t tmp[1024] = {};
+    const DWORD n = GetTempPathW (1024, tmp);
+    const std::wstring tempDir = std::wstring (tmp, n) + L"netmusic-t07-data-" +
+                                 std::to_wstring (GetCurrentProcessId ()) + L"-" +
+                                 std::to_wstring (GetTickCount64 ());
+    SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", tempDir.c_str ());
+    SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", L"1");
+
+    TestHttp::Server api;
+    TCheck (ok, L"t07-listen", api.Start ());
+    if (! ok)
+        return 1;
+    SetEnvironmentVariableW (L"NETMUSIC_API_BASE", api.BaseUrl ().c_str ());
+
+    const std::string body128 (4096, 'a');
+    const std::string body320 (8192, 'b');
+    const std::string bodyFlac (6144, 'c');
+    const std::string bodyTrial (512, 't');
+    const std::string md5_128 = Http::Md5Bytes (body128.data (), body128.size ());
+    const std::string md5_320 = Http::Md5Bytes (body320.data (), body320.size ());
+    const std::string md5_flac = Http::Md5Bytes (bodyFlac.data (), bodyFlac.size ());
+    const std::string md5_trial = Http::Md5Bytes (bodyTrial.data (), bodyTrial.size ());
+
+    auto jsonResp = [] (const std::string& body) {
+        TestHttp::Response resp;
+        resp.body = body;
+        return resp;
+    };
+    auto audioResp = [&] (const std::string& body) {
+        TestHttp::Response resp;
+        resp.contentType = "audio/mpeg";
+        resp.body = body;
+        return resp;
+    };
+    const std::string baseUrlUtf8 = Text::ToUtf8 (api.BaseUrl ());
+    auto urlBody = [&] (int64_t id, const std::string& path, int br, const std::string& type, size_t size,
+                        const std::string& md5, const std::string& extra = std::string ()) {
+        return "{\"code\":200,\"data\":[{\"id\":" + std::to_string (id) + ",\"url\":\"" + baseUrlUtf8 + path +
+               "\",\"br\":" + std::to_string (br) + ",\"type\":\"" + type + "\",\"size\":" +
+               std::to_string (size) + ",\"md5\":\"" + md5 + "\",\"code\":200" + extra + "}]}";
+    };
+    const std::string detailBody =
+        "{\"songs\":[{\"id\":7001,\"name\":\"T07 Song\",\"ar\":[{\"name\":\"T07 Artist\"}],"
+        "\"al\":{\"name\":\"T07 Album\",\"picUrl\":\"\"},\"dt\":180000,\"fee\":0}],\"code\":200}";
+    const std::string riskBody = "{\"code\":-462,\"message\":\"风控测试拦截\"}";
+
+    // Responses in the exact order Fetch::Run consumes them (weapi player/url is tried first).
+    std::vector<TestHttp::Response> urlSeq;
+    urlSeq.push_back (jsonResp (urlBody (7001, "/t07/audio128.mp3", 128000, "mp3", body128.size (), md5_128)));
+    urlSeq.push_back (jsonResp (urlBody (7001, "/t07/audio320.mp3", 320000, "mp3", body320.size (), md5_320)));
+    urlSeq.push_back (jsonResp (urlBody (7001, "/t07/audio320.mp3", 320000, "mp3", body320.size (), md5_320)));
+    urlSeq.push_back (jsonResp (urlBody (7001, "/t07/audio128.mp3", 128000, "mp3", body128.size (), md5_128)));
+    urlSeq.push_back (jsonResp (urlBody (7001, "/t07/audio320.mp3", 320000, "mp3", body320.size (), md5_320)));
+    urlSeq.push_back (jsonResp (urlBody (7001, "/t07/audio320.mp3", 320000, "mp3", body320.size (), std::string (32, '0'))));
+    urlSeq.push_back (jsonResp (urlBody (7001, "/t07/trial.mp3", 320000, "mp3", bodyTrial.size (), md5_trial,
+                                         ",\"freeTrialInfo\":{\"start\":0,\"end\":30}")));
+    urlSeq.push_back (jsonResp (riskBody));
+    urlSeq.push_back (jsonResp (urlBody (7002, "/t07/audio.flac", 999000, "flac", bodyFlac.size (), md5_flac)));
+    urlSeq.push_back (jsonResp (urlBody (7003, "/t07/audio320.mp3", 320000, "mp3", body320.size (), md5_320)));
+    urlSeq.push_back (jsonResp (urlBody (7004, "/t07/audio320.mp3", 320000, "mp3", body320.size () + 7, md5_320)));
+    urlSeq.push_back (jsonResp (urlBody (7001, "/t07/audio128.mp3", 128000, "mp3", body128.size (), md5_128)));
+    api.RouteSequence ("/weapi/song/enhance/player/url", urlSeq);
+    api.RouteSequence ("/api/song/enhance/player/url", {jsonResp (riskBody)});
+    api.RouteSequence ("/weapi/v3/song/detail", {jsonResp (detailBody)});
+    api.RouteSequence ("/api/song/detail", {jsonResp (detailBody)});
+    api.RouteSequence ("/t07/audio128.mp3", {audioResp (body128)});
+    api.RouteSequence ("/t07/audio320.mp3", {audioResp (body320)});
+    api.RouteSequence ("/t07/audio.flac", {audioResp (bodyFlac)});
+    api.RouteSequence ("/t07/trial.mp3", {audioResp (bodyTrial)});
+
+    auto requestCount = [] (TestHttp::Server& s, const std::string& prefix) {
+        size_t count = 0;
+        for (const auto& req : s.Requests ())
+            if (req.target.compare (0, prefix.size (), prefix) == 0)
+                ++count;
+        return count;
+    };
+    auto diskSize = [] (const std::wstring& path) -> uint64_t {
+        std::error_code ec;
+        return std::filesystem::is_regular_file (path, ec) ? std::filesystem::file_size (path, ec) : 0;
+    };
+    auto readText = [] (const std::wstring& path) -> std::string {
+        std::ifstream in (path, std::ios::binary);
+        std::ostringstream ss;
+        if (in)
+            ss << in.rdbuf ();
+        return ss.str ();
+    };
+    auto countFiles = [] (const std::filesystem::path& dir) {
+        int files = 0;
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it (dir, ec), end; ! ec && it != end; it.increment (ec))
+            if (it->is_regular_file (ec))
+                ++files;
+        return files;
+    };
+
+    Config cfg;
+    cfg.cookie = L"MUSIC_U=t07-test-cookie; __csrf=t07-csrf";
+    auto run = [&] (int64_t id, const std::wstring& quality) {
+        cfg.quality = quality;
+        return Fetch::Run (L"https://music.163.com/song?id=" + std::to_wstring (id), cfg, {});
+    };
+    const std::filesystem::path cacheDir = Runtime::CacheDir ();
+    std::wstring path128;
+    std::wstring path320;
+
+    // 1) 128k request -> 128k file, never labelled 320k.
+    {
+        const Fetch::Result r = run (7001, L"standard");
+        path128 = r.filePath;
+        TCheck (ok, L"t07-128-downloaded", r.ok && ! r.cached);
+        TCheck (ok, L"t07-128-note", r.qualityNote.find (L"128k") != std::wstring::npos &&
+                                         r.qualityNote.find (L"320k") == std::wstring::npos &&
+                                         r.message.find (L"320k") == std::wstring::npos);
+        TCheck (ok, L"t07-128-path-tag", r.filePath.find (L"[128k].mp3") != std::wstring::npos);
+        TCheck (ok, L"t07-128-size-md5", r.fileSize == body128.size () && diskSize (r.filePath) == body128.size () &&
+                                             Http::Md5File (r.filePath) == Text::ToWide (md5_128));
+        const std::string meta = readText (r.filePath + L".meta.txt");
+        TCheck (ok, L"t07-128-meta",
+                meta.find ("version=1") != std::string::npos && meta.find ("ext=mp3") != std::string::npos &&
+                    meta.find ("quality=128k") != std::string::npos && meta.find ("br=128000") != std::string::npos &&
+                    meta.find ("size=" + std::to_string (body128.size ())) != std::string::npos &&
+                    meta.find ("md5=" + md5_128) != std::string::npos);
+        TCheck (ok, L"t07-128-audio-requests", requestCount (api, "/t07/audio128.mp3") == 1);
+    }
+
+    // 2) Switching to 320k downloads the 320k file; the 128k file stays intact.
+    {
+        const Fetch::Result r = run (7001, L"exhigh");
+        path320 = r.filePath;
+        TCheck (ok, L"t07-320-downloaded", r.ok && ! r.cached);
+        TCheck (ok, L"t07-320-note", r.qualityNote.find (L"320k") != std::wstring::npos &&
+                                         r.qualityNote.find (L"128k") == std::wstring::npos);
+        TCheck (ok, L"t07-320-path-tag", r.filePath.find (L"[320k].mp3") != std::wstring::npos &&
+                                             r.filePath != path128);
+        TCheck (ok, L"t07-320-size-md5", r.fileSize == body320.size () && diskSize (r.filePath) == body320.size () &&
+                                             Http::Md5File (r.filePath) == Text::ToWide (md5_320));
+        TCheck (ok, L"t07-320-audio-requests",
+                requestCount (api, "/t07/audio320.mp3") == 1 && requestCount (api, "/t07/audio128.mp3") == 1);
+        TCheck (ok, L"t07-128-file-intact", diskSize (path128) == body128.size () &&
+                                                Http::Md5File (path128) == Text::ToWide (md5_128));
+    }
+
+    // 3) Repeated 320k request is a cache hit without a download.
+    {
+        const Fetch::Result r = run (7001, L"exhigh");
+        TCheck (ok, L"t07-320-hit", r.ok && r.cached && r.filePath == path320);
+        TCheck (ok, L"t07-320-hit-note", r.qualityNote.find (L"320k") != std::wstring::npos &&
+                                             r.message.find (L"已命中缓存") != std::wstring::npos);
+        TCheck (ok, L"t07-320-hit-no-download", requestCount (api, "/t07/audio320.mp3") == 1);
+    }
+
+    // 4) Switching back to 128k hits the 128k file (no cross-tier mix-up).
+    {
+        const Fetch::Result r = run (7001, L"standard");
+        TCheck (ok, L"t07-128-hit", r.ok && r.cached && r.filePath == path128);
+        TCheck (ok, L"t07-128-hit-note", r.qualityNote.find (L"128k") != std::wstring::npos &&
+                                             r.qualityNote.find (L"320k") == std::wstring::npos);
+        TCheck (ok, L"t07-128-hit-no-download", requestCount (api, "/t07/audio128.mp3") == 1);
+    }
+
+    // 5) A truncated cache file is never reported as a hit: it is re-downloaded and restored.
+    {
+        {
+            std::ofstream out (path320, std::ios::binary | std::ios::trunc);
+            out.write (body320.data (), static_cast<std::streamsize> (body320.size () / 2));
+        }
+        const Fetch::Result r = run (7001, L"exhigh");
+        TCheck (ok, L"t07-truncated-redownload", r.ok && ! r.cached);
+        TCheck (ok, L"t07-truncated-restored",
+                diskSize (path320) == body320.size () && Http::Md5File (path320) == Text::ToWide (md5_320));
+        TCheck (ok, L"t07-truncated-audio-requests", requestCount (api, "/t07/audio320.mp3") == 2);
+    }
+
+    // 6) Wrong server MD5 fails the download, leaves no ".part" and keeps the old cache intact.
+    {
+        const Fetch::Result r = run (7001, L"exhigh");
+        TCheck (ok, L"t07-md5-fail", ! r.ok && r.errorKind == L"download");
+        TCheck (ok, L"t07-md5-category", r.errorCategory == L"md5" && r.errorDetail.find (L"md5=") != std::wstring::npos);
+        TCheck (ok, L"t07-md5-message", r.message.find (L"MD5") != std::wstring::npos);
+        TCheck (ok, L"t07-md5-no-part", ! std::filesystem::exists (std::filesystem::path (path320 + L".part")));
+        TCheck (ok, L"t07-md5-keeps-old-cache",
+                diskSize (path320) == body320.size () && Http::Md5File (path320) == Text::ToWide (md5_320));
+        TCheck (ok, L"t07-md5-detail-no-cookie", r.errorDetail.find (L"t07-test-cookie") == std::wstring::npos);
+    }
+
+    // 7) Non-empty freeTrialInfo: VIP/preview failure, no download and no cache file.
+    {
+        const int filesBefore = countFiles (cacheDir / L"7001");
+        const Fetch::Result r = run (7001, L"exhigh");
+        TCheck (ok, L"t07-trial-fail", ! r.ok && r.errorKind == L"vip");
+        TCheck (ok, L"t07-trial-category", r.errorCategory == L"vip-trial" && r.errorDetail == L"freeTrial");
+        TCheck (ok, L"t07-trial-message",
+                r.message.find (L"试听") != std::wstring::npos && r.message.find (L"黑胶 VIP") != std::wstring::npos);
+        TCheck (ok, L"t07-trial-no-download", requestCount (api, "/t07/trial.mp3") == 0);
+        TCheck (ok, L"t07-trial-no-cache-file", countFiles (cacheDir / L"7001") == filesBefore);
+        TCheck (ok, L"t07-trial-detail-no-cookie", r.errorDetail.find (L"t07-test-cookie") == std::wstring::npos);
+    }
+
+    // 8) Root-level business code -462 is surfaced as a readable Chinese reason.
+    {
+        const size_t legacyBefore = requestCount (api, "/api/song/enhance/player/url");
+        const Fetch::Result r = run (7001, L"exhigh");
+        TCheck (ok, L"t07-462-fail", ! r.ok && r.errorKind == L"api");
+        TCheck (ok, L"t07-462-category", r.errorCategory == L"api-code" && r.errorDetail == L"code=-462");
+        TCheck (ok, L"t07-462-message",
+                r.message.find (L"风控") != std::wstring::npos && r.message.find (L"风控测试拦截") != std::wstring::npos);
+        TCheck (ok, L"t07-462-legacy-tried", requestCount (api, "/api/song/enhance/player/url") == legacyBefore + 1);
+        TCheck (ok, L"t07-462-detail-no-cookie", r.errorDetail.find (L"t07-test-cookie") == std::wstring::npos);
+    }
+
+    // 9) Legacy untagged FLAC with matching server size/MD5 is adopted once (renamed + metadata).
+    {
+        std::error_code ec;
+        const std::filesystem::path legacy = cacheDir / L"7002" / L"T07 Artist - T07 Song.flac";
+        std::filesystem::create_directories (legacy.parent_path (), ec);
+        {
+            std::ofstream out (legacy, std::ios::binary | std::ios::trunc);
+            out.write (bodyFlac.data (), static_cast<std::streamsize> (bodyFlac.size ()));
+        }
+        const Fetch::Result r = run (7002, L"lossless");
+        TCheck (ok, L"t07-legacy-flac-claimed", r.ok && r.cached);
+        TCheck (ok, L"t07-legacy-flac-path", r.filePath.find (L"[lossless].flac") != std::wstring::npos);
+        TCheck (ok, L"t07-legacy-flac-renamed",
+                ! std::filesystem::exists (legacy) && diskSize (r.filePath) == bodyFlac.size () &&
+                    Http::Md5File (r.filePath) == Text::ToWide (md5_flac) &&
+                    std::filesystem::exists (r.filePath + L".meta.txt"));
+        TCheck (ok, L"t07-legacy-flac-no-download", requestCount (api, "/t07/audio.flac") == 0);
+        TCheck (ok, L"t07-legacy-flac-note",
+                r.qualityNote.find (L"无损 FLAC") != std::wstring::npos && ! r.downgraded);
+    }
+
+    // 10) Legacy untagged MP3 is never adopted (128k must not pass as 320k); it stays on disk.
+    {
+        std::error_code ec;
+        const std::filesystem::path legacy = cacheDir / L"7003" / L"T07 Artist - T07 Song.mp3";
+        std::filesystem::create_directories (legacy.parent_path (), ec);
+        {
+            std::ofstream out (legacy, std::ios::binary | std::ios::trunc);
+            out.write (body128.data (), static_cast<std::streamsize> (body128.size ()));
+        }
+        const Fetch::Result r = run (7003, L"exhigh");
+        TCheck (ok, L"t07-legacy-mp3-downloaded", r.ok && ! r.cached);
+        TCheck (ok, L"t07-legacy-mp3-path", r.filePath.find (L"[320k].mp3") != std::wstring::npos);
+        TCheck (ok, L"t07-legacy-mp3-content",
+                diskSize (r.filePath) == body320.size () && Http::Md5File (r.filePath) == Text::ToWide (md5_320));
+        TCheck (ok, L"t07-legacy-mp3-untouched",
+                diskSize (legacy) == body128.size () && Http::Md5File (legacy) == Text::ToWide (md5_128));
+    }
+
+    // 11) Server-declared size mismatch fails the download and leaves neither audio nor ".part".
+    {
+        const Fetch::Result r = run (7004, L"exhigh");
+        TCheck (ok, L"t07-size-fail", ! r.ok && r.errorKind == L"download");
+        TCheck (ok, L"t07-size-category", r.errorCategory == L"size" && r.errorDetail.find (L"size=") != std::wstring::npos);
+        TCheck (ok, L"t07-size-message", r.message.find (L"大小不符") != std::wstring::npos);
+        TCheck (ok, L"t07-size-no-cache-file", countFiles (cacheDir / L"7004") == 0);
+    }
+
+    // 12) Missing or size-mismatched metadata forces a re-download instead of a false hit.
+    {
+        std::error_code ec;
+        const std::wstring meta128 = path128 + L".meta.txt";
+        std::filesystem::remove (meta128, ec);
+        const Fetch::Result r = run (7001, L"standard");
+        TCheck (ok, L"t07-meta-missing-redownload", r.ok && ! r.cached && r.filePath == path128);
+        TCheck (ok, L"t07-meta-missing-requests", requestCount (api, "/t07/audio128.mp3") == 2);
+        TCheck (ok, L"t07-meta-missing-rewritten", std::filesystem::exists (meta128));
+        {
+            std::ofstream out (meta128, std::ios::binary | std::ios::trunc);
+            out << "version=1\next=mp3\nquality=128k\nbr=128000\nsize=1\nmd5=" << md5_128 << "\n";
+        }
+        const Fetch::Result r2 = run (7001, L"standard");
+        TCheck (ok, L"t07-meta-size-mismatch-redownload", r2.ok && ! r2.cached && r2.filePath == path128);
+        TCheck (ok, L"t07-meta-size-mismatch-requests", requestCount (api, "/t07/audio128.mp3") == 3);
+        TCheck (ok, L"t07-meta-size-mismatch-rewritten",
+                readText (meta128).find ("size=" + std::to_string (body128.size ())) != std::string::npos);
+    }
+
+    // 13) Lossless request downgraded to MP3 keeps the downgrade note and reuses the 128k tier.
+    {
+        const Fetch::Result r = run (7001, L"lossless");
+        TCheck (ok, L"t07-downgrade-ok", r.ok && r.downgraded && r.cached && r.filePath == path128);
+        TCheck (ok, L"t07-downgrade-note",
+                r.qualityNote.find (L"已获取 128k MP3") != std::wstring::npos &&
+                    r.qualityNote.find (L"服务端未下发无损") != std::wstring::npos &&
+                    r.qualityNote.find (L"320k") == std::wstring::npos);
+    }
+
+    api.Stop ();
+    std::error_code rmEc;
+    std::filesystem::remove_all (tempDir, rmEc);
+    Print (L"fetchtest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
 int CmdCancelTest ()
 {
     bool ok = true;
@@ -1359,9 +1678,10 @@ int CmdSelfTest ()
     const int cancel = CmdCancelTest ();
     const int env = CmdEnvTest ();
     const int redirect = CmdRedirectTest ();
+    const int fetch = CmdFetchTest ();
     const int cfg = CmdConfigTest ();
     const bool ok = crypto == 0 && parse == 0 && http == 0 && cancel == 0 && env == 0 && redirect == 0 &&
-                    cfg == 0;
+                    fetch == 0 && cfg == 0;
     Print (L"selftest", ok ? L"ok" : L"FAIL");
     return ok ? 0 : 1;
 }
@@ -1424,6 +1744,8 @@ int main ()
         rc = CmdHttpTest ();
     else if (cmd == L"redirecttest")
         rc = CmdRedirectTest ();
+    else if (cmd == L"fetchtest")
+        rc = CmdFetchTest ();
     else if (cmd == L"envtest")
         rc = CmdEnvTest ();
     else if (cmd == L"selftest")

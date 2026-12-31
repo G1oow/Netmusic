@@ -18,6 +18,7 @@ struct Result
     std::wstring finalUrl;
     std::wstring rawHeaders; // raw response headers (CRLF separated), includes every Set-Cookie line
     std::wstring error;
+    int winError = 0; // WinHTTP/system error code of the transport failure (0 when none)
 };
 
 // Cooperative cancellation shared between the worker thread running a WinHTTP call and the
@@ -132,13 +133,21 @@ struct DownloadResult
     uint64_t bytes = 0;
     std::wstring md5;
     std::wstring error;
+    // Secret-free diagnostics for the failure log: category is one of cancel | timeout | network |
+    // http | io | interrupted | incomplete | empty | size | md5 | move; detail is a short summary
+    // such as "http=404", "md5=<expected>/<actual>" or "size=<expected>/<actual>".
+    std::wstring errorCategory;
+    std::wstring errorDetail;
+    int status = 0; // HTTP status of the download response (0 when the request never got a response)
 };
 
-// Streams url into destPath (via a temp ".part" file), verifies expectedMd5 when non-empty.
+// Streams url into destPath (via a temp ".part" file), verifies expectedMd5 when non-empty and
+// expectedSize when non-zero, and only then moves the completed file into place (atomic rename).
+// Any failure or cancellation removes the ".part" file.
 DownloadResult Download (const std::wstring& url, const std::wstring& headers, const std::wstring& destPath,
                           const std::wstring& expectedMd5,
                           const std::function<void (uint64_t got, uint64_t total)>& progress,
-                          const CancelToken* cancel);
+                          const CancelToken* cancel, uint64_t expectedSize = 0);
 
 // Lower-case hex MD5 of a file (empty on error).
 std::wstring Md5File (const std::wstring& path);

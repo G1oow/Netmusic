@@ -31,7 +31,17 @@ struct UrlInfo
     std::wstring type; // "flac" / "mp3"
     int64_t size = 0;
     std::wstring md5;
-    int code = 0;
+    int code = 0;              // item-level code (e.g. -110 when only a VIP account may play it)
+    bool freeTrial = false;    // non-empty freeTrialInfo: only a preview clip is authorized
+    int rootCode = 200;        // root-level business code (e.g. -462 risk control)
+    std::wstring message;      // server message of a business-level rejection (readable, may be empty)
+};
+
+// Short, secret-free diagnostics for a failed API call (written to the fetch failure log).
+struct ApiDiagnostic
+{
+    std::wstring category; // cancel | http | timeout | network | api | empty
+    std::wstring detail;   // e.g. "stage=detail,http=404", "winerror=12002", "stage=url"
 };
 
 struct ParseResult
@@ -39,6 +49,7 @@ struct ParseResult
     bool ok = false;
     int64_t songId = 0;
     std::wstring error;
+    std::wstring reason; // short secret-free code: empty | no-link | foreign | not-song | bad-id | short-link | short-link-target | cancel
 };
 
 // Extracts a single-song id from a share text / URL / short link (follows 163cn.tv redirects).
@@ -62,9 +73,13 @@ std::wstring ApiHeaders (const Config& config);
 std::wstring ApiBaseUrl ();
 
 bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring& error,
-                 const Http::CancelToken* cancel = nullptr);
+                 const Http::CancelToken* cancel = nullptr, ApiDiagnostic* diag = nullptr);
 bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::wstring& error,
-               const Http::CancelToken* cancel = nullptr);
+               const Http::CancelToken* cancel = nullptr, ApiDiagnostic* diag = nullptr);
+
+// Human-readable text for a business-level API rejection code: -462 becomes a risk-control
+// explanation with a retry hint; other codes pass the server message through unchanged.
+std::wstring ApiErrorText (int code, const std::wstring& serverMessage);
 
 // --- QR login (legacy plaintext /api/login/qrcode/*) -------------------------
 // The QR endpoints must use the unencrypted legacy channel with the old desktop identity

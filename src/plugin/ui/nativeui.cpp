@@ -3462,7 +3462,19 @@ void NativeUi::Impl::OnFetchResult (Fetch::Result&& r)
     if (hwnd)
         KillTimer (hwnd, kTimerProgress);
     JoinThread (worker);
-    Log (std::wstring (L"event=fetchResult ok=") + (r.ok ? L"1" : L"0"));
+    const std::wstring kind = r.errorKind.empty () ? std::wstring (L"api") : r.errorKind;
+    if (r.ok)
+    {
+        Log (L"event=fetchResult ok=1 cached=" + std::wstring (r.cached ? L"1" : L"0") + L" quality=" + r.qualityTag +
+             L" br=" + std::to_wstring (r.url.br));
+    }
+    else
+    {
+        // Secret-free diagnostics only: category plus a short detail built from codes/sizes/hashes.
+        Log (L"event=fetchResult ok=0 kind=" + kind +
+             L" category=" + (r.errorCategory.empty () ? std::wstring (L"unknown") : r.errorCategory) +
+             L" detail=" + (r.errorDetail.empty () ? std::wstring (L"-") : r.errorDetail));
+    }
     if (r.ok)
     {
         HideBanner ();
@@ -3489,7 +3501,6 @@ void NativeUi::Impl::OnFetchResult (Fetch::Result&& r)
         InvalidateUi ();
         return;
     }
-    const std::wstring kind = r.errorKind.empty () ? std::wstring (L"api") : r.errorKind;
     const std::wstring text = r.message;
     if (kind == L"cancel")
     {

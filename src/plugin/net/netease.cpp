@@ -330,6 +330,42 @@ bool ParseTrack (const Json::Value& song, int64_t fallbackId, Track& out)
     return ! out.title.empty ();
 }
 
+std::wstring JsonText (const Json::Value& root, const char* key)
+{
+    if (const auto* v = root.find (key))
+        return Text::ToWide (v->str ());
+    return {};
+}
+
+// Any non-empty freeTrialInfo marker means the response only authorizes a preview clip.
+bool HasTrialMarker (const Json::Value& v)
+{
+    switch (v.type)
+    {
+    case Json::Type::Null:
+        return false;
+    case Json::Type::Bool:
+        return v.boolean;
+    case Json::Type::Number:
+        return v.number != 0.0;
+    case Json::Type::String:
+        return ! v.string.empty ();
+    case Json::Type::Array:
+        return ! v.array.empty ();
+    case Json::Type::Object:
+        return ! v.object.empty ();
+    }
+    return false;
+}
+
+std::wstring ServerMessage (const Json::Value& root)
+{
+    std::wstring message = JsonText (root, "message");
+    if (message.empty ())
+        message = JsonText (root, "msg");
+    return message;
+}
+
 bool ParseUrlInfo (const Json::Value& root, UrlInfo& out)
 {
     const Json::Value* data = root.find ("data");
@@ -337,6 +373,8 @@ bool ParseUrlInfo (const Json::Value& root, UrlInfo& out)
     if (! item)
         return false;
     out = UrlInfo ();
+    if (const auto* v = root.find ("code"))
+        out.rootCode = static_cast<int> (v->integer (200));
     if (const auto* v = item->find ("url"))
         out.url = Text::ToWide (v->str ());
     out.hasUrl = ! out.url.empty ();
@@ -350,14 +388,12 @@ bool ParseUrlInfo (const Json::Value& root, UrlInfo& out)
         out.md5 = Text::ToWide (v->str ());
     if (const auto* v = item->find ("code"))
         out.code = static_cast<int> (v->integer ());
+    if (const auto* v = item->find ("freeTrialInfo"))
+        out.freeTrial = HasTrialMarker (*v);
+    if (! out.freeTrial)
+        if (const auto* v = root.find ("freeTrialInfo"))
+            out.freeTrial = HasTrialMarker (*v);
     return true;
-}
-
-std::wstring JsonText (const Json::Value& root, const char* key)
-{
-    if (const auto* v = root.find (key))
-        return Text::ToWide (v->str ());
-    return {};
 }
 
 // Legacy plaintext QR channel: the reference implementations (and a real-device check) show
@@ -406,7 +442,79 @@ std::wstring RiskControlText (int code, const std::wstring& serverMessage)
     return text;
 }
 
+constexpr int kWinHttpTimeoutError = 12002; // ERROR_WINHTTP_TIMEOUT
+
+void SetDiag (ApiDiagnostic* diag, const std::wstring& category, const std::wstring& detail)
+{
+    if (! diag)
+        return;
+    diag->category = category;
+    diag->detail = detail;
+}
+
+// Classifies a transport-level failure of the two API attempts (weapi first, legacy second).
+// Only codes and stages are recorded, never request headers or cookies.
+void ClassifyTransportFailure (const Http::Result& r, const Http::Result& r2, const wchar_t* stage,
+                               ApiDiagnostic* diag)
+{
+    if (! diag)
+        return;
+    const std::wstring stagePart = std::wstring (L"stage=") + stage;
+    if (r.cancelled || r2.cancelled)
+    {
+        SetDiag (diag, L"cancel", stagePart);
+        return;
+    }
+    const int status = r.status >= 400 ? r.status : (r2.status >= 400 ? r2.status : 0);
+    if (status != 0)
+    {
+        SetDiag (diag, L"http", stagePart + L",http=" + std::to_wstring (status));
+        return;
+    }
+    const int winError = r.winError != 0 ? r.winError : r2.winError;
+    if (winError == kWinHttpTimeoutError)
+    {
+        SetDiag (diag, L"timeout", stagePart + L",winerror=" + std::to_wstring (winError));
+        return;
+    }
+    if (winError != 0)
+    {
+        SetDiag (diag, L"network", stagePart + L",winerror=" + std::to_wstring (winError));
+        return;
+    }
+    SetDiag (diag, L"empty", stagePart);
+}
+
+// Parses a player/url response body. Returns true when a UrlInfo was produced (a playable URL or
+// an item-level rejection such as -110). |businessError| is set when the root-level business code
+// rejected the request (e.g. -462 risk control); |out| then carries that code and the server
+// message so the caller can surface a readable reason instead of a generic network error.
+bool ParsePlayerUrlBody (const std::string& body, UrlInfo& out, bool& businessError)
+{
+    businessError = false;
+    Json::Value root;
+    if (! Json::Parse (body, root))
+        return false;
+    int code = 200;
+    if (const auto* v = root.find ("code"))
+        code = static_cast<int> (v->integer (200));
+    if (code != 200 && code != 0)
+    {
+        out = UrlInfo ();
+        out.rootCode = code;
+        out.message = ServerMessage (root);
+        businessError = true;
+        return false;
+    }
+    return ParseUrlInfo (root, out);
+}
+
 } // namespace
+
+std::wstring ApiErrorText (int code, const std::wstring& serverMessage)
+{
+    return RiskControlText (code, serverMessage);
+}
 
 bool ParseSongUrl (const std::wstring& url, int64_t& songId)
 {
@@ -450,6 +558,7 @@ ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* c
     if (trimmed.empty ())
     {
         res.error = L"分享链接为空";
+        res.reason = L"empty";
         return res;
     }
     const std::vector<std::wstring> urls = ExtractUrls (trimmed);
@@ -486,6 +595,7 @@ ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* c
             if (cancel && cancel->Cancelled ())
             {
                 res.error = L"已取消";
+                res.reason = L"cancel";
                 return res;
             }
             const std::wstring headers = L"User-Agent: " + Http::UserAgent () + L"\r\nAccept: */*\r\n";
@@ -494,6 +604,7 @@ ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* c
             if (finalUrl.empty ())
             {
                 res.error = L"短链解析失败：" + (err.empty () ? shortUrl : err);
+                res.reason = L"short-link";
                 return res;
             }
             int64_t id2 = 0;
@@ -504,6 +615,7 @@ ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* c
                 return res;
             }
             res.error = L"短链已跳转，但目标不是单曲链接：" + finalUrl;
+            res.reason = L"short-link-target";
             return res;
         }
     }
@@ -515,12 +627,21 @@ ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* c
         return res;
     }
     if (invalidSongId)
+    {
         res.error = L"曲目编号无效：id 必须为大于 0 的十进制整数";
+        res.reason = L"bad-id";
+    }
     else if (sawSongHost)
+    {
         res.error = L"不是网易云音乐单曲链接（仅支持单曲，不含歌单/专辑）";
+        res.reason = L"not-song";
+    }
     else
+    {
         res.error = urls.empty () ? L"未在文本中找到链接"
                                   : L"不是网易云音乐单曲链接（仅支持单曲，不含歌单/专辑）";
+        res.reason = urls.empty () ? L"no-link" : L"foreign";
+    }
     return res;
 }
 
@@ -545,7 +666,7 @@ std::wstring ApiHeaders (const Config& config)
 }
 
 bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring& error,
-                 const Http::CancelToken* cancel)
+                 const Http::CancelToken* cancel, ApiDiagnostic* diag)
 {
     const std::wstring idText = std::to_wstring (songId);
     const std::string payload =
@@ -556,6 +677,7 @@ bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring&
     if (r.cancelled)
     {
         error = L"已取消";
+        SetDiag (diag, L"cancel", L"stage=detail");
         return false;
     }
     if (r.ok)
@@ -574,6 +696,7 @@ bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring&
     if (cancel && cancel->Cancelled ())
     {
         error = L"已取消";
+        SetDiag (diag, L"cancel", L"stage=detail");
         return false;
     }
     Http::Result r2 = Http::GetWithPolicy (ApiBase () + L"/api/song/detail/?id=" + idText + L"&ids=%5B" + idText +
@@ -582,6 +705,7 @@ bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring&
     if (r2.cancelled)
     {
         error = L"已取消";
+        SetDiag (diag, L"cancel", L"stage=detail");
         return false;
     }
     if (r2.ok)
@@ -599,32 +723,47 @@ bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring&
     error = r.error.empty () ? L"获取曲目信息失败（接口未返回歌曲）" : (L"获取曲目信息失败：" + r.error);
     if (! r2.ok && ! r2.error.empty ())
         error += L" / " + r2.error;
+    ClassifyTransportFailure (r, r2, L"detail", diag);
     return false;
 }
 
 bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::wstring& error,
-               const Http::CancelToken* cancel)
+               const Http::CancelToken* cancel, ApiDiagnostic* diag)
 {
     const std::wstring idText = std::to_wstring (songId);
     const std::string payload = "{\"ids\":[" + std::to_string (songId) + "],\"br\":" + std::to_string (br) + "}";
+
+    UrlInfo businessErrorInfo;
+    bool haveBusinessError = false;
 
     Http::Result r = Http::PostForm (ApiBase () + L"/weapi/song/enhance/player/url", ApiHeaders (config),
                                      Weapi::EncryptRequest (payload), 1u << 20, cancel);
     if (r.cancelled)
     {
         error = L"已取消";
+        SetDiag (diag, L"cancel", L"stage=url");
         return false;
     }
     if (r.ok)
     {
-        Json::Value root;
-        if (Json::Parse (r.body, root) && ParseUrlInfo (root, out))
+        bool businessError = false;
+        UrlInfo info;
+        if (ParsePlayerUrlBody (r.body, info, businessError))
+        {
+            out = info;
             return true;
+        }
+        if (businessError)
+        {
+            businessErrorInfo = info;
+            haveBusinessError = true;
+        }
     }
 
     if (cancel && cancel->Cancelled ())
     {
         error = L"已取消";
+        SetDiag (diag, L"cancel", L"stage=url");
         return false;
     }
     Http::Result r2 = Http::GetWithPolicy (ApiBase () + L"/api/song/enhance/player/url?ids=%5B" + idText + L"%5D&br=" +
@@ -633,18 +772,36 @@ bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::
     if (r2.cancelled)
     {
         error = L"已取消";
+        SetDiag (diag, L"cancel", L"stage=url");
         return false;
     }
     if (r2.ok)
     {
-        Json::Value root;
-        if (Json::Parse (r2.body, root) && ParseUrlInfo (root, out))
+        bool businessError = false;
+        UrlInfo info;
+        if (ParsePlayerUrlBody (r2.body, info, businessError))
+        {
+            out = info;
             return true;
+        }
+        if (businessError)
+        {
+            businessErrorInfo = info;
+            haveBusinessError = true;
+        }
     }
 
+    if (haveBusinessError)
+    {
+        // Root-level business rejection (e.g. -462 risk control): hand the code and the server
+        // message to the caller so it can show a readable reason.
+        out = businessErrorInfo;
+        return true;
+    }
     error = r.error.empty () ? L"获取音频地址失败（接口返回为空）" : (L"获取音频地址失败：" + r.error);
     if (! r2.ok && ! r2.error.empty ())
         error += L" / " + r2.error;
+    ClassifyTransportFailure (r, r2, L"url", diag);
     return false;
 }
 

@@ -2573,6 +2573,218 @@ int main ()
         runT05 (false);
     }
 
+    // ---- T07: VIP preview clips are rejected before any cache file or drop-zone activation ----
+    {
+        TestHttp::Server t07Server;
+        const bool t07ServerOk = t07Server.Start ();
+        check (t07ServerOk, "T07: local API server started");
+        if (t07ServerOk)
+        {
+            auto t07LogSince = [&] (size_t from) {
+                const std::string l = readLog ();
+                return l.size () > from ? l.substr (from) : std::string ();
+            };
+            auto t07WaitLog = [&] (size_t from, const std::string& needle, int ms) {
+                return PumpUntil ([&] () { return t07LogSince (from).find (needle) != std::string::npos; }, ms);
+            };
+            auto jsonResp = [] (const std::string& body) {
+                TestHttp::Response resp;
+                resp.body = body;
+                return resp;
+            };
+            const std::string detailBody =
+                "{\"songs\":[{\"id\":7901,\"name\":\"T07 Preview Song\",\"ar\":[{\"name\":\"T07 Artist\"}],"
+                "\"al\":{\"name\":\"T07 Album\",\"picUrl\":\"\"},\"dt\":180000,\"fee\":1}],\"code\":200}";
+            const std::string trialBody (256, 'T');
+            const std::string trialUrlBody =
+                "{\"code\":200,\"data\":[{\"id\":7901,\"url\":\"" + WideToUtf8 (t07Server.BaseUrl ()) +
+                "/t07/preview.mp3\",\"br\":320000,\"type\":\"mp3\",\"size\":256,\"md5\":\"\","
+                "\"freeTrialInfo\":{\"start\":0,\"end\":30},\"code\":200}]}";
+            const std::string riskBody = "{\"code\":-462,\"message\":\"风控测试拦截\"}";
+            t07Server.RouteSequence ("/weapi/v3/song/detail", {jsonResp (detailBody)});
+            t07Server.RouteSequence ("/api/song/detail", {jsonResp (detailBody)});
+            t07Server.RouteSequence ("/weapi/song/enhance/player/url",
+                                     {jsonResp (trialUrlBody), jsonResp (riskBody)});
+            t07Server.RouteSequence ("/api/song/enhance/player/url", {jsonResp (riskBody)});
+            TestHttp::Response previewAudio;
+            previewAudio.contentType = "audio/mpeg";
+            previewAudio.body = trialBody;
+            t07Server.RouteSequence ("/t07/preview.mp3", {previewAudio});
+
+            // Deterministic sandbox config with a known fake login cookie and the same font as the
+            // running editor (so the drop-zone click coordinates stay identical). The original
+            // config.json is restored after the test.
+            const std::filesystem::path t07Cfg = sandbox.dataDir / L"config.json";
+            const std::string t07CfgBefore = ReadFileBytes (t07Cfg);
+            const std::string t07Font = ReadConfigJsonString (t07Cfg, "font");
+            const std::wstring t07Cookie = L"MUSIC_U=t07-secret-cookie; __csrf=t07-csrf";
+            const std::string t07CfgJson = std::string ("{\n  \"cookie\": \"") + WideToUtf8 (t07Cookie) +
+                                           "\",\n  \"quality\": \"exhigh\",\n  \"font\": \"" + t07Font +
+                                           "\",\n  \"zoom\": 100\n}\n";
+            WriteTextFile (t07Cfg, t07CfgJson);
+
+            wchar_t prevApiT07[2048] {};
+            const DWORD prevApiT07Len = GetEnvironmentVariableW (L"NETMUSIC_API_BASE", prevApiT07, 2048);
+            const bool hadPrevApiT07 = prevApiT07Len > 0 && prevApiT07Len < 2048;
+            const std::wstring prevApiT07Value =
+                hadPrevApiT07 ? std::wstring (prevApiT07, prevApiT07Len) : std::wstring ();
+            auto setApiBaseT07 = [&] (const std::wstring& value) {
+                if (value.empty ())
+                    SetEnvironmentVariableW (L"NETMUSIC_API_BASE", nullptr);
+                else
+                    SetEnvironmentVariableW (L"NETMUSIC_API_BASE", value.c_str ());
+            };
+            setApiBaseT07 (t07Server.BaseUrl ());
+
+            HWND t07Host = CreateWindowExW (0, L"NetmusicEditorTestHost", L"Netmusic T07 host", WS_OVERLAPPEDWINDOW,
+                                            CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr,
+                                            GetModuleHandleW (nullptr), nullptr);
+            IComponent* t07Comp = nullptr;
+            IEditController* t07Ctrl = nullptr;
+            IPlugView* t07View = nullptr;
+            bool t07Attached = false;
+            if (t07Host &&
+                factory->createInstance (audioUid, IComponent::iid, reinterpret_cast<void**> (&t07Comp)) ==
+                    kResultOk &&
+                t07Comp)
+            {
+                t07Comp->initialize (nullptr);
+                t07Comp->queryInterface (IEditController::iid, reinterpret_cast<void**> (&t07Ctrl));
+                if (t07Ctrl)
+                    t07View = t07Ctrl->createView ("editor");
+                if (t07View && t07View->attached (t07Host, kPlatformTypeHWND) == kResultOk)
+                    t07Attached = true;
+            }
+            check (t07Attached, "T07: editor view attached");
+            if (t07Attached)
+            {
+                ChildInfo info {};
+                for (int i = 0; i < 60 && ! info.host; ++i)
+                {
+                    PumpFor (30);
+                    info = CollectChildren (t07Host);
+                }
+                check (info.host != nullptr && info.linkEdit != nullptr, "T07: native UI host and link EDIT created");
+                if (info.host && info.linkEdit)
+                {
+                    PumpFor (120);
+                    // 1) Preview-only response: resolve fails with the VIP/preview message.
+                    SetWindowTextW (info.linkEdit, L"https://music.163.com/song?id=7901");
+                    const size_t t07Start = readLog ().size ();
+                    SendMessageW (info.host, kMsgLinkEnter, 0, 0);
+                    const bool settled = t07WaitLog (t07Start, "event=fetchResult ok=0", 6000);
+                    check (settled, "T07: preview-only resolve reports a failure");
+                    const std::string trialLog = t07LogSince (t07Start);
+                    const std::string trialResult = LastLineFor (trialLog, "event=fetchResult ok=0");
+                    check (trialResult.find ("kind=vip") != std::string::npos &&
+                               trialResult.find ("category=vip-trial") != std::string::npos &&
+                               trialResult.find ("detail=freeTrial") != std::string::npos,
+                           "T07: failure log records kind=vip category=vip-trial detail=freeTrial");
+                    check (trialResult.find ("t07-secret-cookie") == std::string::npos,
+                           "T07: failure log never contains the login cookie value");
+                    const std::string trialBanner = LastLineFor (trialLog, "event=banner");
+                    check (trialBanner.find ("试听") != std::string::npos &&
+                               trialBanner.find ("黑胶 VIP") != std::string::npos,
+                           "T07: preview banner explains the VIP preview limitation");
+                    check (trialLog.find ("event=fetchResult ok=1") == std::string::npos,
+                           "T07: preview clip is never reported as a completed resolve");
+                    check (trialLog.find ("event=copy-file") == std::string::npos &&
+                               trialLog.find ("event=drag-start") == std::string::npos,
+                           "T07: preview resolve does not copy or drag");
+                    bool previewRequested = false;
+                    for (const auto& req : t07Server.Requests ())
+                        if (req.target.compare (0, 16, "/t07/preview.mp3") == 0)
+                            previewRequested = true;
+                    check (! previewRequested, "T07: preview clip URL is never downloaded");
+                    std::error_code t07Ec;
+                    int t07CacheFiles = 0;
+                    for (std::filesystem::directory_iterator it (sandbox.cacheDir / L"7901", t07Ec), end;
+                         ! t07Ec && it != end; it.increment (t07Ec))
+                        if (it->is_regular_file (t07Ec))
+                            ++t07CacheFiles;
+                    check (t07CacheFiles == 0, "T07: no audio cache file is written for a preview-only track");
+
+                    // Drop zone stays inert: clicking it neither copies a file nor starts a drag.
+                    const size_t clickStart = readLog ().size ();
+                    const LPARAM dropPoint = MAKELPARAM (392, 393);
+                    SendMessageW (info.host, WM_LBUTTONDOWN, MK_LBUTTON, dropPoint);
+                    SendMessageW (info.host, WM_LBUTTONUP, 0, dropPoint);
+                    PumpFor (100);
+                    const std::string clickLog = t07LogSince (clickStart);
+                    check (clickLog.find ("event=copy-file") == std::string::npos &&
+                               clickLog.find ("event=drag-start") == std::string::npos,
+                           "T07: drop zone is inert after a preview-only failure");
+                    bool clipHasPreview = false;
+                    if (IsClipboardFormatAvailable (CF_HDROP) && OpenClipboard (nullptr))
+                    {
+                        if (HDROP drop = static_cast<HDROP> (GetClipboardData (CF_HDROP)))
+                        {
+                            const UINT count = DragQueryFileW (drop, 0xFFFFFFFF, nullptr, 0);
+                            for (UINT i = 0; i < count; ++i)
+                            {
+                                wchar_t buf[MAX_PATH * 4] {};
+                                if (DragQueryFileW (drop, i, buf, static_cast<UINT> (std::size (buf))) > 0 &&
+                                    std::wstring (buf).find (L"7901") != std::wstring::npos)
+                                    clipHasPreview = true;
+                            }
+                        }
+                        CloseClipboard ();
+                    }
+                    check (! clipHasPreview, "T07: preview clip is not exposed through the clipboard");
+
+                    // 2) Root-level -462: readable Chinese reason; the log keeps code and no cookie.
+                    const size_t riskStart = readLog ().size ();
+                    SendMessageW (info.host, kMsgLinkEnter, 0, 0);
+                    const bool riskSettled = t07WaitLog (riskStart, "event=fetchResult ok=0", 6000);
+                    check (riskSettled, "T07: -462 resolve reports a failure");
+                    const std::string riskLog = t07LogSince (riskStart);
+                    const std::string riskResult = LastLineFor (riskLog, "event=fetchResult ok=0");
+                    check (riskResult.find ("kind=api") != std::string::npos &&
+                               riskResult.find ("category=api-code") != std::string::npos &&
+                               riskResult.find ("detail=code=-462") != std::string::npos,
+                           "T07: -462 failure log records category=api-code detail=code=-462");
+                    check (riskResult.find ("t07-secret-cookie") == std::string::npos,
+                           "T07: -462 failure log never contains the login cookie value");
+                    const std::string riskBanner = LastLineFor (riskLog, "event=banner");
+                    check (riskBanner.find ("风控") != std::string::npos &&
+                               riskBanner.find ("风控测试拦截") != std::string::npos,
+                           "T07: -462 banner carries the readable risk-control reason");
+                    check (riskLog.find ("event=copy-file") == std::string::npos &&
+                               riskLog.find ("event=drag-start") == std::string::npos,
+                           "T07: -462 failure does not copy or drag");
+                    SetWindowTextW (info.linkEdit, L"");
+                    PumpFor (40);
+                }
+            }
+            if (t07View)
+            {
+                t07View->removed ();
+                t07View->release ();
+                t07View = nullptr;
+            }
+            PumpFor (120);
+            if (t07Ctrl)
+            {
+                t07Ctrl->release ();
+                t07Ctrl = nullptr;
+            }
+            if (t07Comp)
+            {
+                t07Comp->terminate ();
+                t07Comp->release ();
+                t07Comp = nullptr;
+            }
+            if (t07Host)
+            {
+                DestroyWindow (t07Host);
+                t07Host = nullptr;
+            }
+            WriteTextFile (t07Cfg, t07CfgBefore);
+            setApiBaseT07 (hadPrevApiT07 ? prevApiT07Value : std::wstring ());
+            t07Server.Stop ();
+        }
+    }
+
     check (view->removed () == kResultOk, "view->removed()");
     view->release ();
     PumpFor (250);
