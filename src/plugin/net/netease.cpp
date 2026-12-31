@@ -388,6 +388,11 @@ bool ParseUrlInfo (const Json::Value& root, UrlInfo& out)
         out.md5 = Text::ToWide (v->str ());
     if (const auto* v = item->find ("code"))
         out.code = static_cast<int> (v->integer ());
+    out.message = JsonText (*item, "message");
+    if (out.message.empty ())
+        out.message = JsonText (*item, "msg");
+    if (out.message.empty ())
+        out.message = ServerMessage (root);
     if (const auto* v = item->find ("freeTrialInfo"))
         out.freeTrial = HasTrialMarker (*v);
     if (! out.freeTrial)
@@ -465,7 +470,10 @@ void ClassifyTransportFailure (const Http::Result& r, const Http::Result& r2, co
         SetDiag (diag, L"cancel", stagePart);
         return;
     }
-    const int status = r.status >= 400 ? r.status : (r2.status >= 400 ? r2.status : 0);
+    // Any non-200 response that failed counts as an HTTP failure (including 3xx without Location).
+    const int statusA = (r.status != 0 && r.status != 200) ? r.status : 0;
+    const int statusB = (r2.status != 0 && r2.status != 200) ? r2.status : 0;
+    const int status = statusA != 0 ? statusA : statusB;
     if (status != 0)
     {
         SetDiag (diag, L"http", stagePart + L",http=" + std::to_wstring (status));
@@ -498,7 +506,9 @@ bool ParsePlayerUrlBody (const std::string& body, UrlInfo& out, bool& businessEr
     int code = 200;
     if (const auto* v = root.find ("code"))
         code = static_cast<int> (v->integer (200));
-    if (code != 200 && code != 0)
+    // Only 200 is a success code; 0 is not a valid "missing code" sentinel (an absent code already
+    // defaults to 200), so a root-level 0 is a business rejection like any other non-200 code.
+    if (code != 200)
     {
         out = UrlInfo ();
         out.rootCode = code;
@@ -509,11 +519,38 @@ bool ParsePlayerUrlBody (const std::string& body, UrlInfo& out, bool& businessEr
     return ParseUrlInfo (root, out);
 }
 
+// Extracts a non-200 root business code from an error response body (HTTP 4xx/5xx can still carry
+// a JSON business rejection such as {"code":-462,"message":"..."}). Returns false when the body
+// is not JSON or carries no non-200 code.
+bool ParseBusinessErrorBody (const std::string& body, UrlInfo& out)
+{
+    if (body.empty ())
+        return false;
+    Json::Value root;
+    if (! Json::Parse (body, root))
+        return false;
+    const Json::Value* v = root.find ("code");
+    if (! v)
+        return false;
+    const int code = static_cast<int> (v->integer (200));
+    if (code == 200)
+        return false;
+    out = UrlInfo ();
+    out.rootCode = code;
+    out.message = ServerMessage (root);
+    return true;
+}
+
 } // namespace
 
 std::wstring ApiErrorText (int code, const std::wstring& serverMessage)
 {
-    return RiskControlText (code, serverMessage);
+    if (code == -462)
+        return RiskControlText (code, serverMessage);
+    std::wstring text = L"无法获取音频地址（code " + std::to_wstring (code) + L"）";
+    if (! serverMessage.empty ())
+        text += L"：" + serverMessage;
+    return text;
 }
 
 bool ParseSongUrl (const std::wstring& url, int64_t& songId)
@@ -735,6 +772,10 @@ bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::
 
     UrlInfo businessErrorInfo;
     bool haveBusinessError = false;
+    auto recordBusiness = [&] (const UrlInfo& info) {
+        businessErrorInfo = info;
+        haveBusinessError = true;
+    };
 
     Http::Result r = Http::PostForm (ApiBase () + L"/weapi/song/enhance/player/url", ApiHeaders (config),
                                      Weapi::EncryptRequest (payload), 1u << 20, cancel);
@@ -754,10 +795,14 @@ bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::
             return true;
         }
         if (businessError)
-        {
-            businessErrorInfo = info;
-            haveBusinessError = true;
-        }
+            recordBusiness (info);
+    }
+    else
+    {
+        // A non-200 HTTP response can still carry a JSON business rejection (e.g. -462).
+        UrlInfo info;
+        if (ParseBusinessErrorBody (r.body, info))
+            recordBusiness (info);
     }
 
     if (cancel && cancel->Cancelled ())
@@ -785,18 +830,23 @@ bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::
             return true;
         }
         if (businessError)
-        {
-            businessErrorInfo = info;
-            haveBusinessError = true;
-        }
+            recordBusiness (info);
+    }
+    else
+    {
+        UrlInfo info;
+        if (ParseBusinessErrorBody (r2.body, info))
+            recordBusiness (info);
     }
 
     if (haveBusinessError)
     {
-        // Root-level business rejection (e.g. -462 risk control): hand the code and the server
-        // message to the caller so it can show a readable reason.
+        // Root-level business rejection (e.g. -462 risk control or code 0): return the code and the
+        // readable Chinese reason; the transport contract is a failed call, not a playable URL.
         out = businessErrorInfo;
-        return true;
+        error = ApiErrorText (out.rootCode, out.message);
+        SetDiag (diag, L"api-code", L"code=" + std::to_wstring (out.rootCode));
+        return false;
     }
     error = r.error.empty () ? L"获取音频地址失败（接口返回为空）" : (L"获取音频地址失败：" + r.error);
     if (! r2.ok && ! r2.error.empty ())

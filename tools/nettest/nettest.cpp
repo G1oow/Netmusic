@@ -1046,8 +1046,27 @@ int CmdFetchTest ()
     urlSeq.push_back (jsonResp (urlBody (7003, "/t07/audio320.mp3", 320000, "mp3", body320.size (), md5_320)));
     urlSeq.push_back (jsonResp (urlBody (7004, "/t07/audio320.mp3", 320000, "mp3", body320.size () + 7, md5_320)));
     urlSeq.push_back (jsonResp (urlBody (7001, "/t07/audio128.mp3", 128000, "mp3", body128.size (), md5_128)));
+    // 13-14: the remaining 128k hits/re-downloads; 15: root-level code 0; 16: HTTP 403 with a JSON
+    // business body; 17: item-level error code with a server message.
+    const std::string codeZeroBody =
+        "{\"code\":0,\"message\":\"零码测试\",\"data\":[{\"id\":7001,\"url\":\"" + baseUrlUtf8 +
+        "/t07/audio320.mp3\",\"br\":320000,\"type\":\"mp3\",\"size\":" + std::to_string (body320.size ()) +
+        ",\"md5\":\"" + md5_320 + "\",\"code\":200}]}";
+    const std::string itemErrorBody =
+        "{\"code\":200,\"data\":[{\"id\":7001,\"url\":\"\",\"br\":0,\"type\":\"\",\"size\":0,"
+        "\"md5\":\"\",\"code\":404,\"message\":\"版权方限制\"}]}";
+    urlSeq.push_back (jsonResp (urlBody (7001, "/t07/audio128.mp3", 128000, "mp3", body128.size (), md5_128)));
+    urlSeq.push_back (jsonResp (urlBody (7001, "/t07/audio128.mp3", 128000, "mp3", body128.size (), md5_128)));
+    urlSeq.push_back (jsonResp (codeZeroBody));
+    {
+        TestHttp::Response forbidden = jsonResp (riskBody);
+        forbidden.status = 403;
+        urlSeq.push_back (forbidden);
+    }
+    urlSeq.push_back (jsonResp (itemErrorBody));
     api.RouteSequence ("/weapi/song/enhance/player/url", urlSeq);
-    api.RouteSequence ("/api/song/enhance/player/url", {jsonResp (riskBody)});
+    api.RouteSequence ("/api/song/enhance/player/url",
+                       {jsonResp (riskBody), jsonResp (codeZeroBody), jsonResp (riskBody)});
     api.RouteSequence ("/weapi/v3/song/detail", {jsonResp (detailBody)});
     api.RouteSequence ("/api/song/detail", {jsonResp (detailBody)});
     api.RouteSequence ("/t07/audio128.mp3", {audioResp (body128)});
@@ -1273,6 +1292,35 @@ int CmdFetchTest ()
                 r.qualityNote.find (L"已获取 128k MP3") != std::wstring::npos &&
                     r.qualityNote.find (L"服务端未下发无损") != std::wstring::npos &&
                     r.qualityNote.find (L"320k") == std::wstring::npos);
+    }
+
+    // 15) Root-level code 0 is not a success code: it is surfaced as a business rejection.
+    {
+        const Fetch::Result r = run (7001, L"exhigh");
+        TCheck (ok, L"t07-root-zero-fail", ! r.ok && r.errorKind == L"api");
+        TCheck (ok, L"t07-root-zero-category", r.errorCategory == L"api-code" && r.errorDetail == L"code=0");
+        TCheck (ok, L"t07-root-zero-message",
+                r.message.find (L"code 0") != std::wstring::npos && r.message.find (L"零码测试") != std::wstring::npos);
+    }
+
+    // 16) A non-200 HTTP response that still carries a JSON business code is honored.
+    {
+        const Fetch::Result r = run (7001, L"exhigh");
+        TCheck (ok, L"t07-http403-business-fail", ! r.ok && r.errorKind == L"api");
+        TCheck (ok, L"t07-http403-business-category",
+                r.errorCategory == L"api-code" && r.errorDetail == L"code=-462");
+        TCheck (ok, L"t07-http403-business-message",
+                r.message.find (L"风控") != std::wstring::npos && r.message.find (L"风控测试拦截") != std::wstring::npos);
+    }
+
+    // 17) Item-level error codes keep the server message.
+    {
+        const Fetch::Result r = run (7001, L"exhigh");
+        TCheck (ok, L"t07-item-error-fail", ! r.ok && r.errorKind == L"api");
+        TCheck (ok, L"t07-item-error-category", r.errorCategory == L"api-code" && r.errorDetail == L"code=404");
+        TCheck (ok, L"t07-item-error-message",
+                r.message.find (L"code 404") != std::wstring::npos &&
+                    r.message.find (L"版权方限制") != std::wstring::npos);
     }
 
     api.Stop ();

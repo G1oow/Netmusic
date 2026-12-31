@@ -2053,11 +2053,15 @@ int main ()
             const std::wstring prevApiT03Value =
                 hadPrevApiT03 ? std::wstring (prevApiT03, prevApiT03Len) : std::wstring ();
 
-            // Pre-create the cached audio so the post-cancel resolve succeeds without a download.
+            // Pre-create the T07-format cached audio (quality-tagged name + companion metadata) so
+            // the post-cancel resolve is a genuine cache hit without a download.
             const std::filesystem::path t03Audio =
-                sandbox.cacheDir / L"778899" / L"T03 Artist - T03 Cancel Song.mp3";
+                sandbox.cacheDir / L"778899" / L"T03 Artist - T03 Cancel Song [128k].mp3";
             std::filesystem::create_directories (t03Audio.parent_path (), ec);
             WriteTextFile (t03Audio, std::string (12, 'A'));
+            WriteTextFile (std::filesystem::path (t03Audio.wstring () + L".meta.txt"),
+                           std::string ("version=1\next=mp3\nquality=128k\nbr=128000\nsize=12\n"
+                                        "md5=02737e4e8c87d7466b623c1f844fdd71\n"));
 
             if (seqOk && hangOk)
             {
@@ -2593,19 +2597,32 @@ int main ()
                 return resp;
             };
             const std::string detailBody =
-                "{\"songs\":[{\"id\":7901,\"name\":\"T07 Preview Song\",\"ar\":[{\"name\":\"T07 Artist\"}],"
+                "{\"songs\":[{\"id\":7901,\"name\":\"T07 Song\",\"ar\":[{\"name\":\"T07 Artist\"}],"
                 "\"al\":{\"name\":\"T07 Album\",\"picUrl\":\"\"},\"dt\":180000,\"fee\":1}],\"code\":200}";
+            const std::string playBody (512, 'P');
             const std::string trialBody (256, 'T');
+            const std::string serverBase = WideToUtf8 (t07Server.BaseUrl ());
+            auto urlBody = [&] (const std::string& path, const std::string& md5, size_t size,
+                                const std::string& extra = std::string ()) {
+                return "{\"code\":200,\"data\":[{\"id\":7901,\"url\":\"" + serverBase + path +
+                       "\",\"br\":320000,\"type\":\"mp3\",\"size\":" + std::to_string (size) +
+                       ",\"md5\":\"" + md5 + "\",\"code\":200" + extra + "}]}";
+            };
+            const std::string playableUrlBody = urlBody ("/t07/play.mp3", "", playBody.size ());
             const std::string trialUrlBody =
-                "{\"code\":200,\"data\":[{\"id\":7901,\"url\":\"" + WideToUtf8 (t07Server.BaseUrl ()) +
-                "/t07/preview.mp3\",\"br\":320000,\"type\":\"mp3\",\"size\":256,\"md5\":\"\","
-                "\"freeTrialInfo\":{\"start\":0,\"end\":30},\"code\":200}]}";
+                urlBody ("/t07/preview.mp3", "", trialBody.size (), ",\"freeTrialInfo\":{\"start\":0,\"end\":30}");
+            const std::string badMd5UrlBody = urlBody ("/t07/play.mp3", std::string (32, '0'), playBody.size ());
             const std::string riskBody = "{\"code\":-462,\"message\":\"风控测试拦截\"}";
             t07Server.RouteSequence ("/weapi/v3/song/detail", {jsonResp (detailBody)});
             t07Server.RouteSequence ("/api/song/detail", {jsonResp (detailBody)});
             t07Server.RouteSequence ("/weapi/song/enhance/player/url",
-                                     {jsonResp (trialUrlBody), jsonResp (riskBody)});
+                                     {jsonResp (playableUrlBody), jsonResp (trialUrlBody), jsonResp (riskBody),
+                                      jsonResp (badMd5UrlBody)});
             t07Server.RouteSequence ("/api/song/enhance/player/url", {jsonResp (riskBody)});
+            TestHttp::Response playAudio;
+            playAudio.contentType = "audio/mpeg";
+            playAudio.body = playBody;
+            t07Server.RouteSequence ("/t07/play.mp3", {playAudio});
             TestHttp::Response previewAudio;
             previewAudio.contentType = "audio/mpeg";
             previewAudio.body = trialBody;
@@ -2668,29 +2685,74 @@ int main ()
                 if (info.host && info.linkEdit)
                 {
                     PumpFor (120);
-                    // 1) Preview-only response: resolve fails with the VIP/preview message.
+                    auto redacted = [] (const std::string& line) {
+                        return line.find ("t07-secret-cookie") == std::string::npos &&
+                               line.find ("t07-csrf") == std::string::npos;
+                    };
+                    auto readClipboardHdropPaths = [] () {
+                        std::vector<std::wstring> paths;
+                        if (IsClipboardFormatAvailable (CF_HDROP) && OpenClipboard (nullptr))
+                        {
+                            if (HDROP drop = static_cast<HDROP> (GetClipboardData (CF_HDROP)))
+                            {
+                                const UINT count = DragQueryFileW (drop, 0xFFFFFFFF, nullptr, 0);
+                                for (UINT i = 0; i < count; ++i)
+                                {
+                                    wchar_t buf[MAX_PATH * 4] {};
+                                    if (DragQueryFileW (drop, i, buf, static_cast<UINT> (std::size (buf))) > 0)
+                                        paths.emplace_back (buf);
+                                }
+                            }
+                            CloseClipboard ();
+                        }
+                        return paths;
+                    };
+                    const LPARAM dropPoint = MAKELPARAM (392, 393);
+
+                    // 1) A playable track resolves and the drop-zone click point is proven to lie
+                    //    inside the active drop zone (positive control): clicking copies the file.
                     SetWindowTextW (info.linkEdit, L"https://music.163.com/song?id=7901");
-                    const size_t t07Start = readLog ().size ();
+                    const size_t playStart = readLog ().size ();
                     SendMessageW (info.host, kMsgLinkEnter, 0, 0);
-                    const bool settled = t07WaitLog (t07Start, "event=fetchResult ok=0", 6000);
+                    const bool playSettled = t07WaitLog (playStart, "event=fetchResult ok=1", 8000);
+                    check (playSettled, "T07: playable track resolves against the local API");
+                    const std::string playLog = t07LogSince (playStart);
+                    check (playLog.find ("event=fetchResult ok=1 cached=0 quality=320k") != std::string::npos,
+                           "T07: resolve log records the delivered quality tier (320k)");
+                    const std::filesystem::path cachedPlay =
+                        sandbox.cacheDir / L"7901" / L"T07 Artist - T07 Song [320k].mp3";
+                    std::error_code playEc;
+                    const bool cachedOk = std::filesystem::is_regular_file (cachedPlay, playEc) &&
+                                          std::filesystem::file_size (cachedPlay, playEc) == playBody.size ();
+                    check (cachedOk, "T07: cached audio uses the quality-tagged file name");
+                    const size_t clickStart = readLog ().size ();
+                    SendMessageW (info.host, WM_LBUTTONDOWN, MK_LBUTTON, dropPoint);
+                    SendMessageW (info.host, WM_LBUTTONUP, 0, dropPoint);
+                    PumpFor (100);
+                    check (t07LogSince (clickStart).find ("event=copy-file ok=1") != std::string::npos,
+                           "T07: drop-zone click copies the cached track (positive control)");
+
+                    // 2) Preview-only response for the same song: VIP failure, the clip is never
+                    //    downloaded, no new cache file, and the previously active drop zone is cleared.
+                    const size_t trialStart = readLog ().size ();
+                    SendMessageW (info.host, kMsgLinkEnter, 0, 0);
+                    const bool settled = t07WaitLog (trialStart, "event=fetchResult ok=0", 6000);
                     check (settled, "T07: preview-only resolve reports a failure");
-                    const std::string trialLog = t07LogSince (t07Start);
+                    const std::string trialLog = t07LogSince (trialStart);
                     const std::string trialResult = LastLineFor (trialLog, "event=fetchResult ok=0");
                     check (trialResult.find ("kind=vip") != std::string::npos &&
                                trialResult.find ("category=vip-trial") != std::string::npos &&
                                trialResult.find ("detail=freeTrial") != std::string::npos,
                            "T07: failure log records kind=vip category=vip-trial detail=freeTrial");
-                    check (trialResult.find ("t07-secret-cookie") == std::string::npos,
-                           "T07: failure log never contains the login cookie value");
+                    check (redacted (trialResult), "T07: failure log never contains cookie or csrf values");
+                    check (trialLog.find ("event=track-cleared reason=vip") != std::string::npos,
+                           "T07: preview failure clears the previously active track");
                     const std::string trialBanner = LastLineFor (trialLog, "event=banner");
                     check (trialBanner.find ("试听") != std::string::npos &&
                                trialBanner.find ("黑胶 VIP") != std::string::npos,
                            "T07: preview banner explains the VIP preview limitation");
                     check (trialLog.find ("event=fetchResult ok=1") == std::string::npos,
                            "T07: preview clip is never reported as a completed resolve");
-                    check (trialLog.find ("event=copy-file") == std::string::npos &&
-                               trialLog.find ("event=drag-start") == std::string::npos,
-                           "T07: preview resolve does not copy or drag");
                     bool previewRequested = false;
                     for (const auto& req : t07Server.Requests ())
                         if (req.target.compare (0, 16, "/t07/preview.mp3") == 0)
@@ -2702,37 +2764,27 @@ int main ()
                          ! t07Ec && it != end; it.increment (t07Ec))
                         if (it->is_regular_file (t07Ec))
                             ++t07CacheFiles;
-                    check (t07CacheFiles == 0, "T07: no audio cache file is written for a preview-only track");
-
-                    // Drop zone stays inert: clicking it neither copies a file nor starts a drag.
-                    const size_t clickStart = readLog ().size ();
-                    const LPARAM dropPoint = MAKELPARAM (392, 393);
+                    check (t07CacheFiles == 2, "T07: no new cache file is written for the preview-only resolve");
+                    check (ReadFileBytes (cachedPlay) == playBody,
+                           "T07: preview failure leaves the previously cached audio untouched");
+                    const size_t inertStart = readLog ().size ();
                     SendMessageW (info.host, WM_LBUTTONDOWN, MK_LBUTTON, dropPoint);
                     SendMessageW (info.host, WM_LBUTTONUP, 0, dropPoint);
                     PumpFor (100);
-                    const std::string clickLog = t07LogSince (clickStart);
-                    check (clickLog.find ("event=copy-file") == std::string::npos &&
-                               clickLog.find ("event=drag-start") == std::string::npos,
+                    const std::string inertLog = t07LogSince (inertStart);
+                    check (inertLog.find ("event=copy-file") == std::string::npos &&
+                               inertLog.find ("event=drag-start") == std::string::npos,
                            "T07: drop zone is inert after a preview-only failure");
-                    bool clipHasPreview = false;
-                    if (IsClipboardFormatAvailable (CF_HDROP) && OpenClipboard (nullptr))
-                    {
-                        if (HDROP drop = static_cast<HDROP> (GetClipboardData (CF_HDROP)))
-                        {
-                            const UINT count = DragQueryFileW (drop, 0xFFFFFFFF, nullptr, 0);
-                            for (UINT i = 0; i < count; ++i)
-                            {
-                                wchar_t buf[MAX_PATH * 4] {};
-                                if (DragQueryFileW (drop, i, buf, static_cast<UINT> (std::size (buf))) > 0 &&
-                                    std::wstring (buf).find (L"7901") != std::wstring::npos)
-                                    clipHasPreview = true;
-                            }
-                        }
-                        CloseClipboard ();
-                    }
-                    check (! clipHasPreview, "T07: preview clip is not exposed through the clipboard");
+                    const std::wstring expectedClip =
+                        std::filesystem::weakly_canonical (cachedPlay, t07Ec).wstring ();
+                    bool clipOnlyCached = true;
+                    for (const auto& path : readClipboardHdropPaths ())
+                        if (path.find (L"7901") != std::wstring::npos &&
+                            _wcsicmp (path.c_str (), expectedClip.c_str ()) != 0)
+                            clipOnlyCached = false;
+                    check (clipOnlyCached, "T07: clipboard still holds only the previously copied track");
 
-                    // 2) Root-level -462: readable Chinese reason; the log keeps code and no cookie.
+                    // 3) Root-level -462: readable Chinese reason; the log keeps code and no cookie.
                     const size_t riskStart = readLog ().size ();
                     SendMessageW (info.host, kMsgLinkEnter, 0, 0);
                     const bool riskSettled = t07WaitLog (riskStart, "event=fetchResult ok=0", 6000);
@@ -2743,8 +2795,7 @@ int main ()
                                riskResult.find ("category=api-code") != std::string::npos &&
                                riskResult.find ("detail=code=-462") != std::string::npos,
                            "T07: -462 failure log records category=api-code detail=code=-462");
-                    check (riskResult.find ("t07-secret-cookie") == std::string::npos,
-                           "T07: -462 failure log never contains the login cookie value");
+                    check (redacted (riskResult), "T07: -462 failure log never contains cookie or csrf values");
                     const std::string riskBanner = LastLineFor (riskLog, "event=banner");
                     check (riskBanner.find ("风控") != std::string::npos &&
                                riskBanner.find ("风控测试拦截") != std::string::npos,
@@ -2752,6 +2803,26 @@ int main ()
                     check (riskLog.find ("event=copy-file") == std::string::npos &&
                                riskLog.find ("event=drag-start") == std::string::npos,
                            "T07: -462 failure does not copy or drag");
+
+                    // 4) Wrong server MD5: download failure keeps the code in the log, leaks no
+                    //    cookie and leaves no ".part" fragment.
+                    const size_t md5Start = readLog ().size ();
+                    SendMessageW (info.host, kMsgLinkEnter, 0, 0);
+                    const bool md5Settled = t07WaitLog (md5Start, "event=fetchResult ok=0", 6000);
+                    check (md5Settled, "T07: wrong server MD5 reports a failure");
+                    const std::string md5Log = t07LogSince (md5Start);
+                    const std::string md5Result = LastLineFor (md5Log, "event=fetchResult ok=0");
+                    check (md5Result.find ("kind=download") != std::string::npos &&
+                               md5Result.find ("category=md5") != std::string::npos &&
+                               md5Result.find ("detail=md5=") != std::string::npos,
+                           "T07: MD5 failure log records category=md5 and the mismatch detail");
+                    check (redacted (md5Result), "T07: MD5 failure log never contains cookie or csrf values");
+                    int partFiles = 0;
+                    for (std::filesystem::directory_iterator it (sandbox.cacheDir / L"7901", t07Ec), end;
+                         ! t07Ec && it != end; it.increment (t07Ec))
+                        if (it->path ().filename ().wstring ().find (L".part") != std::wstring::npos)
+                            ++partFiles;
+                    check (partFiles == 0, "T07: failed MD5 download leaves no .part fragment");
                     SetWindowTextW (info.linkEdit, L"");
                     PumpFor (40);
                 }

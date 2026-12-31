@@ -672,6 +672,16 @@ bool ReadBody (HINTERNET req, size_t maxBytes, std::string& out, std::wstring& e
     return true;
 }
 
+bool IsMd5Hex (const std::wstring& s)
+{
+    if (s.size () != 32)
+        return false;
+    for (wchar_t c : s)
+        if (! ((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f')))
+            return false;
+    return true;
+}
+
 std::wstring HexLower (const uint8_t* bytes, size_t len)
 {
     static const wchar_t* digits = L"0123456789abcdef";
@@ -1024,10 +1034,15 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
         return fail (L"empty", L"size=0", L"下载结果为空");
     if (! expectedMd5.empty ())
     {
-        const std::wstring expected = Text::ToLower (expectedMd5);
+        // Same normalisation as the cache-hit check (trim + lower-case). Only a 32-char hex value
+        // is echoed into the diagnostic detail so a malformed server md5 cannot break the log line.
+        const std::wstring expected = Text::ToLower (Text::Trim (expectedMd5));
         if (expected != res.md5)
-            return fail (L"md5", L"md5=" + expected + L"/" + res.md5,
-                         L"MD5 校验失败：期望 " + expected + L"，实际 " + res.md5);
+        {
+            const std::wstring shown = IsMd5Hex (expected) ? expected : std::wstring (L"invalid");
+            return fail (L"md5", L"md5=" + shown + L"/" + res.md5,
+                         L"MD5 校验失败：期望 " + shown + L"，实际 " + res.md5);
+        }
     }
     if (! MoveFileExW (partPath.c_str (), destPath.c_str (), MOVEFILE_REPLACE_EXISTING))
     {

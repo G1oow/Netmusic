@@ -2790,6 +2790,9 @@ struct NativeUi::Impl
     void OnFetchStage (const std::wstring& stageName);
     void OnFetchProgress (uint64_t gotBytes, uint64_t totalBytes);
     void OnFetchResult (Fetch::Result&& result);
+    // Drops the currently resolved track (used when a VIP/preview-limited resolve fails, so the
+    // drop zone cannot stay active for audio the current request was not allowed to play).
+    void ClearTrack ();
     void StartCover ();
     void OnWorker (WorkerMsg* msg);
 
@@ -3454,6 +3457,37 @@ void NativeUi::Impl::OnFetchProgress (uint64_t gotBytes, uint64_t totalBytes)
     InvalidateUi ();
 }
 
+void NativeUi::Impl::ClearTrack ()
+{
+    hasTrack = false;
+    trFilePath.clear ();
+    trTitle.clear ();
+    trArtists.clear ();
+    trAlbum.clear ();
+    trCoverUrl.clear ();
+    trQualityNote.clear ();
+    trType.clear ();
+    trDurationMs = 0;
+    trFileSize = 0;
+    trUrlSize = 0;
+    trBr = 0;
+    trCached = false;
+    trDowngraded = false;
+    // Drop any in-flight analysis/cover work of the cleared track so its late result is ignored.
+    beatCancel = true;
+    JoinThread (beatThread);
+    beatCancel = false;
+    beatToken++;
+    beatTokenLatest = beatToken;
+    beatState = BeatState::None;
+    beatBpm = 0.0;
+    beatBpmInt = 0;
+    beatKey.clear ();
+    beatError.clear ();
+    StartCover (); // empty cover URL: resets the bitmap, bumps the token and joins the thread
+    SyncDropTimer ();
+}
+
 void NativeUi::Impl::OnFetchResult (Fetch::Result&& r)
 {
     busy = false;
@@ -3511,6 +3545,13 @@ void NativeUi::Impl::OnFetchResult (Fetch::Result&& r)
     {
         ShowBanner (1, text.empty () ? L"该曲目需要黑胶 VIP 登录态，请在设置中粘贴包含 MUSIC_U 的 Cookie 后重试。" : text);
         footerStatus = L"需要黑胶 VIP 登录态";
+        // A VIP/preview-limited resolve (e.g. non-empty freeTrialInfo) must never leave an older
+        // track active in the drop zone as if it belonged to the failed request.
+        if (hasTrack || ! trFilePath.empty ())
+        {
+            ClearTrack ();
+            Log (L"event=track-cleared reason=vip");
+        }
     }
     else if (kind == L"busy")
     {

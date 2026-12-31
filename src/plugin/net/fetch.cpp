@@ -134,7 +134,7 @@ CacheMeta ReadMeta (const std::filesystem::path& metaPath)
         const std::string value = line.substr (eq + 1);
         if (key == "version")
         {
-            const std::wstring w = Text::ToWide (value);
+            const std::wstring w = Text::Trim (Text::ToWide (value));
             hasVersion = IsDigits (w);
             version = hasVersion ? std::atoi (value.c_str ()) : 0;
         }
@@ -214,10 +214,11 @@ bool WriteAudioMeta (const std::filesystem::path& audioPath, const std::wstring&
     CacheMeta meta;
     meta.ext = LowerTrim (ext);
     meta.quality = tag;
-    meta.br = br;
+    meta.br = br > 0 ? br : 0; // ReadMeta only accepts non-negative digits
     meta.size = size;
     meta.md5 = LowerTrim (md5);
-    meta.valid = ! meta.ext.empty () && ! meta.quality.empty () && meta.size > 0 && IsMd5Hex (meta.md5);
+    meta.valid = ! meta.ext.empty () && ! meta.quality.empty () && meta.br >= 0 && meta.size > 0 &&
+                 IsMd5Hex (meta.md5);
     return WriteMeta (MetaPathFor (audioPath), meta);
 }
 
@@ -384,6 +385,10 @@ Result Run (const std::wstring& shareText, const Config& config, const Callbacks
     {
         if (Cancelled (cb))
             return fail (L"cancel", L"cancel", L"stage=url", L"已取消");
+        // Root-level business rejections (e.g. -462 risk control or code 0) carry a readable
+        // Chinese reason and are reported as API failures rather than generic network errors.
+        if (diag.category == L"api-code")
+            return fail (L"api", L"api-code", diag.detail, err);
         return fail (L"network", diag.category.empty () ? std::wstring (L"network") : diag.category, diag.detail, err);
     }
     res.url = urlInfo;
@@ -392,16 +397,6 @@ Result Run (const std::wstring& shareText, const Config& config, const Callbacks
 
     const bool hasCookie = ! config.cookie.empty ();
 
-    // Root-level business rejection (e.g. -462 risk control): surface the readable reason.
-    if (urlInfo.rootCode != 200 && urlInfo.rootCode != 0)
-    {
-        std::wstring text = Netease::ApiErrorText (urlInfo.rootCode, urlInfo.message);
-        if (text.empty ())
-            text = L"无法获取音频地址（code " + std::to_wstring (urlInfo.rootCode) + L"）";
-        else if (urlInfo.rootCode != -462)
-            text = L"无法获取音频地址（code " + std::to_wstring (urlInfo.rootCode) + L"）：" + text;
-        return fail (L"api", L"api-code", L"code=" + std::to_wstring (urlInfo.rootCode), text);
-    }
     // Non-empty freeTrialInfo: the account may only play a preview clip. Never cache it, never
     // report a completed resolve and never activate the drop zone.
     if (urlInfo.freeTrial)
@@ -419,13 +414,10 @@ Result Run (const std::wstring& shareText, const Config& config, const Callbacks
                                    : L"该曲目需要黑胶 VIP 登录态（code -110）。请在设置中粘贴包含 MUSIC_U 的 Cookie 后重试。");
         }
         if (urlInfo.code == 200 || urlInfo.code == 0)
-            return fail (L"api", L"api-empty", L"code=200", L"服务端未返回音频地址（可能无版权或已下架）");
-        std::wstring text = Netease::ApiErrorText (urlInfo.code, urlInfo.message);
-        if (text.empty ())
-            text = L"无法获取音频地址（code " + std::to_wstring (urlInfo.code) + L"）";
-        else if (urlInfo.code != -462)
-            text = L"无法获取音频地址（code " + std::to_wstring (urlInfo.code) + L"）：" + text;
-        return fail (L"api", L"api-code", L"code=" + std::to_wstring (urlInfo.code), text);
+            return fail (L"api", L"api-empty", L"code=" + std::to_wstring (urlInfo.code),
+                         L"服务端未返回音频地址（可能无版权或已下架）");
+        return fail (L"api", L"api-code", L"code=" + std::to_wstring (urlInfo.code),
+                     Netease::ApiErrorText (urlInfo.code, urlInfo.message));
     }
 
     const std::wstring ext = ExtFromType (urlInfo);

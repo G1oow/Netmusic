@@ -77,8 +77,9 @@ bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring&
 bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::wstring& error,
                const Http::CancelToken* cancel = nullptr, ApiDiagnostic* diag = nullptr);
 
-// Human-readable text for a business-level API rejection code: -462 becomes a risk-control
-// explanation with a retry hint; other codes pass the server message through unchanged.
+// Human-readable text for a player/url business-level rejection code: -462 becomes a
+// risk-control explanation with a retry hint; other codes include the code and pass the server
+// message through unchanged.
 std::wstring ApiErrorText (int code, const std::wstring& serverMessage);
 
 // --- QR login (legacy plaintext /api/login/qrcode/*) -------------------------
