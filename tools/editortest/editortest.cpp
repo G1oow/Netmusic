@@ -4,6 +4,7 @@
 // drag data object.
 #include "pluginterfaces/base/fplatform.h"
 #include "pluginterfaces/base/funknown.h"
+#include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/base/ipluginbase.h"
 #include "pluginterfaces/gui/iplugview.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
@@ -74,6 +75,7 @@ constexpr UINT kMsgHookKeyTest = WM_APP + 0x78;     // test hook: run thread WH_
 constexpr UINT kMsgMainFrameTest = WM_APP + 0x79;     // test hook: main-window render-target frame (T12)
 constexpr UINT kMsgMainCoverSampleTest = WM_APP + 0x7A; // test hook: main-target cover pixel readback (T12)
 constexpr UINT kMsgRenderFailTest = WM_APP + 0x7B;     // test hook: EndDraw failure recovery path (T12)
+constexpr UINT kMsgProjectStateInfo = WM_APP + 0x7D; // test hook: log project/UI restore state (T13)
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -465,6 +467,80 @@ long long NumberFieldOf (const std::string& line, const std::string& key)
         return -1;
     return std::atoll (value.c_str ());
 }
+
+class TestMemStream final : public IBStream
+{
+public:
+    std::vector<uint8_t> bytes;
+    size_t pos = 0;
+    size_t maxWriteBytes = static_cast<size_t> (-1);
+    int refs = 1;
+
+    TestMemStream () = default;
+    explicit TestMemStream (const std::vector<uint8_t>& b) : bytes (b) {}
+    tresult PLUGIN_API queryInterface (const TUID iid, void** obj) override
+    {
+        if (! obj)
+            return kInvalidArgument;
+        if (std::memcmp (iid, FUnknown::iid, 16) == 0 || std::memcmp (iid, IBStream::iid, 16) == 0)
+        {
+            *obj = static_cast<IBStream*> (this);
+            addRef ();
+            return kResultOk;
+        }
+        *obj = nullptr;
+        return kNoInterface;
+    }
+    uint32 PLUGIN_API addRef () override { return static_cast<uint32> (++refs); }
+    uint32 PLUGIN_API release () override { return static_cast<uint32> (--refs); }
+    tresult PLUGIN_API read (void* buffer, int32 numBytes, int32* numBytesRead) override
+    {
+        if (! buffer || numBytes < 0)
+            return kInvalidArgument;
+        const size_t avail = pos < bytes.size () ? bytes.size () - pos : 0;
+        const size_t n = std::min (static_cast<size_t> (numBytes), avail);
+        if (n > 0)
+            std::memcpy (buffer, bytes.data () + pos, n);
+        pos += n;
+        if (numBytesRead)
+            *numBytesRead = static_cast<int32> (n);
+        return kResultOk; // short reads still report kResultOk
+    }
+    tresult PLUGIN_API write (void* buffer, int32 numBytes, int32* numBytesWritten) override
+    {
+        if (! buffer || numBytes < 0)
+            return kInvalidArgument;
+        const size_t allowed =
+            maxWriteBytes > pos ? std::min (maxWriteBytes - pos, static_cast<size_t> (numBytes)) : size_t (0);
+        if (pos + allowed > bytes.size ())
+            bytes.resize (pos + allowed);
+        if (allowed > 0)
+            std::memcpy (bytes.data () + pos, buffer, allowed);
+        pos += allowed;
+        if (numBytesWritten)
+            *numBytesWritten = static_cast<int32> (allowed);
+        return kResultOk;
+    }
+    tresult PLUGIN_API seek (int64 p, int32 mode, int64* result) override
+    {
+        int64 next = mode == kIBSeekSet ? p : (mode == kIBSeekCur ? static_cast<int64> (pos) + p
+                                                                 : static_cast<int64> (bytes.size ()) + p);
+        if (next < 0)
+            return kResultFalse;
+        pos = static_cast<size_t> (next);
+        if (result)
+            *result = next;
+        return kResultOk;
+    }
+    tresult PLUGIN_API tell (int64* p) override
+    {
+        if (! p)
+            return kInvalidArgument;
+        *p = static_cast<int64> (pos);
+        return kResultOk;
+    }
+};
+
 
 struct ChildInfo
 {
@@ -5065,6 +5141,453 @@ int main ()
     comp->terminate ();
     comp->release ();
 
+    // ---- T13: VST3 project state persistence & UI restore (with/without cached audio) ----
+    {
+        std::printf ("[editortest] T13 project state checks\n");
+        auto hexOf = [&] (const std::wstring& w) {
+            const std::string u8 = WideToUtf8 (w);
+            static const char* d = "0123456789abcdef";
+            std::string out;
+            for (unsigned char c : u8)
+            {
+                out.push_back (d[c >> 4]);
+                out.push_back (d[c & 0xF]);
+            }
+            return out;
+        };
+        auto bytesContainAscii = [] (const std::vector<uint8_t>& b, const std::string& needle) {
+            return std::search (b.begin (), b.end (), needle.begin (), needle.end ()) != b.end ();
+        };
+        auto bytesContainUtf16 = [] (const std::vector<uint8_t>& b, const std::wstring& needle) {
+            std::vector<uint8_t> pat;
+            for (wchar_t ch : needle)
+            {
+                pat.push_back (static_cast<uint8_t> (ch & 0xFF));
+                pat.push_back (static_cast<uint8_t> ((ch >> 8) & 0xFF));
+            }
+            return std::search (b.begin (), b.end (), pat.begin (), pat.end ()) != pat.end ();
+        };
+        auto noSecretsInState = [&] (const std::vector<uint8_t>& b) {
+            struct Pat { std::string label; std::vector<uint8_t> pat; };
+            auto asciiPat = [] (const std::string& s) { return std::vector<uint8_t> (s.begin (), s.end ()); };
+            auto widePat = [] (const std::wstring& w) {
+                std::vector<uint8_t> p;
+                for (wchar_t ch : w)
+                {
+                    p.push_back (static_cast<uint8_t> (ch & 0xFF));
+                    p.push_back (static_cast<uint8_t> ((ch >> 8) & 0xFF));
+                }
+                return p;
+            };
+            const Pat pats[] = {
+                {"ascii MUSIC_U", asciiPat ("MUSIC" "_U")}, {"ascii Cookie", asciiPat ("Cookie")},
+                {"ascii cookie", asciiPat ("cookie")}, {"utf16 MUSIC_U", widePat (L"MUSIC" L"_U")},
+                {"utf16 Cookie", widePat (L"Cookie")}, {"utf16 cookie", widePat (L"cookie")},
+                {"ascii sentinel", asciiPat ("t13-secret-cookie-sentinel")},
+                {"utf16 sentinel", widePat (L"t13-secret-cookie-sentinel")},
+            };
+            for (const auto& p : pats)
+            {
+                const auto it = std::search (b.begin (), b.end (), p.pat.begin (), p.pat.end ());
+                if (it != b.end ())
+                {
+                    std::printf ("    T13 secret-pattern hit: %s at byte %zu\n", p.label.c_str (),
+                                 static_cast<size_t> (it - b.begin ()));
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto stateWithoutSecretsLabel = [&] (const char* suffix) {
+            return std::string ("T13: serialized bytes contain no MUSIC_U/Cookie substrings ") + suffix;
+        };
+
+        TestHttp::Server t13Server;
+        check (t13Server.Start (), "T13: local API server started");
+        const std::filesystem::path wavPath = sandbox.dataDir / L"t13-120bpm-source.wav";
+        const bool wavWritten = TestWav::Write (wavPath, 120.0, 0, false, 8.0);
+        check (wavWritten, "T13: synthetic 120 BPM WAV fixture generated");
+        const std::string wavBytes = ReadFileBytes (wavPath);
+        check (! wavBytes.empty (), "T13: WAV fixture bytes readable");
+
+        const std::string detailBody =
+            "{\"songs\":[{\"id\":1313,\"name\":\"T13 Restore Song\",\"ar\":[{\"name\":\"T13 Artist\"}],"
+            "\"al\":{\"name\":\"T13 Album\",\"picUrl\":\"\"},\"dt\":180000,\"fee\":0}],\"code\":200}";
+        const std::string serverBase = WideToUtf8 (t13Server.BaseUrl ());
+        const std::string urlBody =
+            "{\"code\":200,\"data\":[{\"id\":1313,\"url\":\"" + serverBase + "/t13/audio.wav\","
+            "\"br\":320000,\"type\":\"wav\",\"size\":" + std::to_string (wavBytes.size ()) +
+            ",\"md5\":\"\",\"code\":200}]}";
+        TestHttp::Response detailResp, urlResp, audioResp;
+        detailResp.body = detailBody;
+        urlResp.body = urlBody;
+        audioResp.contentType = "audio/wav";
+        audioResp.body = wavBytes;
+        t13Server.Route ("/weapi/v3/song/detail", detailResp);
+        t13Server.Route ("/api/song/detail", detailResp);
+        t13Server.Route ("/weapi/song/enhance/player/url", urlResp);
+        t13Server.Route ("/api/song/enhance/player/url", urlResp);
+        t13Server.Route ("/t13/audio.wav", audioResp);
+
+        const std::filesystem::path t13CfgPath = sandbox.dataDir / L"config.json";
+        const std::string t13CfgBefore = ReadFileBytes (t13CfgPath);
+        const std::string t13Font = ReadConfigJsonString (t13CfgPath, "font");
+        const std::wstring t13Cookie = std::wstring (L"MUSIC" L"_U") + L"=t13-secret-cookie-sentinel-7788; __csrf=t13-csrf-7788";
+        const std::string t13CfgJson = std::string ("{\n  \"cookie\": \"") + WideToUtf8 (t13Cookie) +
+            "\",\n  \"quality\": \"lossless\",\n  \"font\": \"" + t13Font + "\",\n  \"zoom\": 100\n}\n";
+        WriteTextFile (t13CfgPath, t13CfgJson);
+        wchar_t prevApiT13[2048] {};
+        const DWORD prevApiT13Len = GetEnvironmentVariableW (L"NETMUSIC_API_BASE", prevApiT13, 2048);
+        const bool hadPrevApiT13 = prevApiT13Len > 0 && prevApiT13Len < 2048;
+        const std::wstring prevApiT13Value =
+            hadPrevApiT13 ? std::wstring (prevApiT13, prevApiT13Len) : std::wstring ();
+        SetEnvironmentVariableW (L"NETMUSIC_API_BASE", t13Server.BaseUrl ().c_str ());
+
+        struct T13Ed
+        {
+            HWND host = nullptr;
+            HWND native = nullptr;
+            HWND link = nullptr;
+            IComponent* comp = nullptr;
+            IEditController* ctrl = nullptr;
+            IPlugView* view = nullptr;
+        };
+        auto makeComp = [&] (T13Ed& e) -> bool {
+            if (factory->createInstance (audioUid, IComponent::iid, reinterpret_cast<void**> (&e.comp)) !=
+                    kResultOk ||
+                ! e.comp)
+                return false;
+            if (e.comp->initialize (nullptr) != kResultOk)
+                return false;
+            e.comp->queryInterface (IEditController::iid, reinterpret_cast<void**> (&e.ctrl));
+            return e.ctrl != nullptr;
+        };
+        auto attachView = [&] (T13Ed& e, const wchar_t* title) -> bool {
+            e.host = CreateWindowExW (0, L"NetmusicEditorTestHost", title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+                                      CW_USEDEFAULT, 800, 600, nullptr, nullptr, GetModuleHandleW (nullptr), nullptr);
+            if (! e.host || ! e.ctrl)
+                return false;
+            e.view = e.ctrl->createView ("editor");
+            if (! e.view || e.view->attached (e.host, kPlatformTypeHWND) != kResultOk)
+                return false;
+            ChildInfo info {};
+            for (int i = 0; i < 60 && ! info.host; ++i)
+            {
+                PumpFor (30);
+                info = CollectChildren (e.host);
+            }
+            e.native = info.host;
+            e.link = info.linkEdit;
+            PumpFor (80);
+            return e.native != nullptr;
+        };
+        auto openEd = [&] (T13Ed& e, const wchar_t* title) -> bool {
+            return makeComp (e) && attachView (e, title);
+        };
+        auto closeEd = [&] (T13Ed& e) {
+            if (e.view)
+            {
+                e.view->removed ();
+                e.view->release ();
+                e.view = nullptr;
+            }
+            PumpFor (80);
+            if (e.ctrl)
+            {
+                e.ctrl->release ();
+                e.ctrl = nullptr;
+            }
+            if (e.comp)
+            {
+                e.comp->terminate ();
+                e.comp->release ();
+                e.comp = nullptr;
+            }
+            if (e.host)
+            {
+                DestroyWindow (e.host);
+                e.host = nullptr;
+            }
+            e.native = nullptr;
+            e.link = nullptr;
+            PumpFor (40);
+        };
+        auto infoLine = [&] (HWND native) {
+            const size_t before = readLog ().size ();
+            SendMessageW (native, kMsgProjectStateInfo, 0, 0);
+            const std::string full = readLog ();
+            return LastLineFor (full.size () > before ? full.substr (before) : std::string (),
+                                "event=project-state-info");
+        };
+        auto dropCenter = [&] (const std::string& info) -> DWORD {
+            const std::string d = FieldOf (info, "drop=");
+            int l = 0, t = 0, r = 0, b = 0;
+            if (std::sscanf (d.c_str (), "%d,%d,%d,%d", &l, &t, &r, &b) != 4)
+                return MAKELPARAM (0, 0);
+            return MAKELPARAM ((l + r) / 2, (t + b) / 2);
+        };
+        auto clickDrop = [&] (HWND native, const std::string& info) {
+            const DWORD pt = dropCenter (info);
+            SendMessageW (native, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+            SendMessageW (native, WM_LBUTTONUP, 0, pt);
+            PumpFor (120);
+        };
+        auto clickDropRectValid = [&] (const std::string& info) {
+            int l = 0, t = 0, r = 0, b = 0;
+            const std::string d = FieldOf (info, "drop=");
+            return std::sscanf (d.c_str (), "%d,%d,%d,%d", &l, &t, &r, &b) == 4 && r > l + 10 && b > t + 10;
+        };
+
+        T13Ed a;
+        const bool openedA = openEd (a, L"Netmusic T13 A");
+        check (openedA && a.link != nullptr, "T13: source editor A created and attached");
+        if (openedA && a.link)
+        {
+            SetWindowTextW (a.link, L"https://music.163.com/song?id=1313");
+            const size_t aStart = readLog ().size ();
+            SendMessageW (a.native, kMsgLinkEnter, 0, 0);
+            const bool fetchOk = PumpUntil (
+                [&] () { return readLog ().find ("event=fetchResult ok=1", aStart) != std::string::npos; },
+                15000);
+            check (fetchOk, "T13: source track resolves and downloads through local API");
+            const bool analysisOk = PumpUntil (
+                [&] () { return readLog ().find ("event=analysis ok=1", aStart) != std::string::npos; },
+                60000);
+            check (analysisOk, "T13: beat analysis completes on the parsed track before export");
+            PumpFor (100);
+
+            const std::string infoA = infoLine (a.native);
+            check (NumberFieldOf (infoA, "hasTrack=") == 1 && NumberFieldOf (infoA, "cacheReady=") == 1 &&
+                       NumberFieldOf (infoA, "dropOk=") == 1 &&
+                       FieldOf (infoA, "titleHex=") == hexOf (L"T13 Restore Song") &&
+                       FieldOf (infoA, "artistsHex=") == hexOf (L"T13 Artist") &&
+                       FieldOf (infoA, "albumHex=") == hexOf (L"T13 Album") &&
+                       FieldOf (infoA, "typeHex=") == hexOf (L"wav") &&
+                       NumberFieldOf (infoA, "br=") == 320000 && NumberFieldOf (infoA, "dur=") == 180000 &&
+                       NumberFieldOf (infoA, "size=") == static_cast<long long> (wavBytes.size ()),
+                   "T13: parsed track card and audio metadata present before export");
+            check (NumberFieldOf (infoA, "beatState=") == 2 && NumberFieldOf (infoA, "tonic=") >= 0 &&
+                       NumberFieldOf (infoA, "tonic=") <= 11 && FieldOf (infoA, "bpm=") != "0.0000" &&
+                       ! FieldOf (infoA, "keyHex=").empty (),
+                   "T13: beat BPM/key analysis-completed fields present before export");
+
+            TestMemStream exported;
+            const tresult getR = a.comp->getState (&exported);
+            check (getR == kResultOk && exported.bytes.size () > 60 &&
+                       exported.bytes[0] == 'N' && exported.bytes[1] == 'M',
+                   "T13: getState exports versioned magic+version header");
+            check (noSecretsInState (exported.bytes),
+                   stateWithoutSecretsLabel ("(despite configured MUSIC_U login state)").c_str ());
+            TestMemStream exportedViaCtrl;
+            check (a.ctrl->getState (&exportedViaCtrl) == kResultOk &&
+                       exportedViaCtrl.bytes == exported.bytes,
+                   "T13: controller getState and component getState produce identical streams");
+
+            // B: restore into an already-open new instance via IComponent::setState.
+            T13Ed b;
+            check (openEd (b, L"Netmusic T13 B"), "T13: target editor B created before setState");
+            if (b.native)
+            {
+                const std::string beforeInfoB = infoLine (b.native);
+                check (NumberFieldOf (beforeInfoB, "hasTrack=") == 0,
+                       "T13: new instance B starts with no track before state restore");
+                const size_t reqBefore = t13Server.Requests ().size ();
+                const size_t logBeforeB = readLog ().size ();
+                TestMemStream inB (exported.bytes);
+                check (b.comp->setState (&inB) == kResultOk,
+                       "T13: setState returns kResultOk for valid track state stream");
+                const bool restoredB = PumpUntil (
+                    [&] () {
+                        const std::string l = readLog ();
+                        return l.size () > logBeforeB &&
+                               l.find ("event=state-restore ok=1 cache=1", logBeforeB) != std::string::npos;
+                    },
+                    3000);
+                PumpFor (100);
+                check (restoredB, "T13: open UI safely notified and applied restored state");
+                const std::string infoB = infoLine (b.native);
+                check (NumberFieldOf (infoB, "hasTrack=") == 1 && NumberFieldOf (infoB, "cacheReady=") == 1 &&
+                           NumberFieldOf (infoB, "cached=") == 1 && NumberFieldOf (infoB, "dropOk=") == 1,
+                       "T13: restored card and drop zone active when cache file exists");
+                check (FieldOf (infoB, "titleHex=") == FieldOf (infoA, "titleHex=") &&
+                           FieldOf (infoB, "artistsHex=") == FieldOf (infoA, "artistsHex=") &&
+                           FieldOf (infoB, "albumHex=") == FieldOf (infoA, "albumHex=") &&
+                           FieldOf (infoB, "typeHex=") == FieldOf (infoA, "typeHex=") &&
+                           FieldOf (infoB, "br=") == FieldOf (infoA, "br=") &&
+                           FieldOf (infoB, "dur=") == FieldOf (infoA, "dur=") &&
+                           FieldOf (infoB, "size=") == FieldOf (infoA, "size=") &&
+                           FieldOf (infoB, "downgraded=") == FieldOf (infoA, "downgraded=") &&
+                           FieldOf (infoB, "noteHex=") == FieldOf (infoA, "noteHex="),
+                       "T13: restored metadata (title/artists/album/ext/br/duration/size/note/downgrade) matches");
+                check (NumberFieldOf (infoB, "beatState=") == 2 &&
+                           FieldOf (infoB, "bpm=") == FieldOf (infoA, "bpm=") &&
+                           FieldOf (infoB, "tonic=") == FieldOf (infoA, "tonic=") &&
+                           FieldOf (infoB, "minor=") == FieldOf (infoA, "minor=") &&
+                           FieldOf (infoB, "keyHex=") == FieldOf (infoA, "keyHex="),
+                       "T13: restored beat BPM/key values and completion state match source");
+                TestMemStream reExported;
+                check (b.comp->getState (&reExported) == kResultOk && reExported.bytes == exported.bytes,
+                       "T13: re-exported state after restore is byte-identical (full metadata round-trip)");
+
+                const std::string tailB = readLog ().substr (logBeforeB);
+                check (t13Server.Requests ().size () == reqBefore &&
+                           tailB.find ("event=analysis-start") == std::string::npos &&
+                           tailB.find ("event=resolve-start") == std::string::npos,
+                       "T13: restore triggers neither re-download nor forced re-analysis");
+
+                const size_t rectStart = readLog ().size ();
+                SendMessageW (b.native, kMsgPage, 1, 0);
+                PumpFor (80);
+                SendMessageW (b.native, kMsgLayoutRects, 0, 0);
+                const std::string rectLog = readLog ().substr (rectStart);
+                const std::string rectsLine = LastLineFor (rectLog, "event=layout-rects");
+                const double srcBpm = std::atof (FieldOf (infoA, "bpm=").c_str ());
+                wchar_t oneDec[32];
+                std::swprintf (oneDec, 32, L"%.1f", srcBpm);
+                check (FieldOf (rectsLine, "bpmDisplay=") == WideToUtf8 (oneDec) &&
+                           tailB.find ("event=analysis-start") == std::string::npos,
+                       "T13: beat page renders restored BPM without starting analysis");
+                SendMessageW (b.native, kMsgPage, 0, 0);
+                PumpFor (60);
+                const std::string infoBPage0 = infoLine (b.native);
+                const size_t clickLogStart = readLog ().size ();
+                clickDrop (b.native, infoBPage0);
+                check (clickDropRectValid (infoBPage0) &&
+                           readLog ().find ("event=copy-file ok=1", clickLogStart) != std::string::npos,
+                       "T13: restored drop zone click copies cached audio (drag/copy enabled)");
+            }
+            closeEd (b);
+
+            // C: host restores component state via IEditController::setComponentState BEFORE opening UI.
+            T13Ed c;
+            check (makeComp (c), "T13: controller-path instance C component created");
+            if (c.ctrl)
+            {
+                TestMemStream inC (exported.bytes);
+                check (c.ctrl->setComponentState (&inC) == kResultOk,
+                       "T13: IEditController::setComponentState accepts state before view exists");
+            }
+            check (attachView (c, L"Netmusic T13 C"), "T13: editor C view attaches after pre-UI restore");
+            if (c.native)
+            {
+                const std::string infoC = infoLine (c.native);
+                check (NumberFieldOf (infoC, "hasTrack=") == 1 &&
+                           NumberFieldOf (infoC, "cacheReady=") == 1 &&
+                           NumberFieldOf (infoC, "dropOk=") == 1 &&
+                           NumberFieldOf (infoC, "beatState=") == 2 &&
+                           FieldOf (infoC, "titleHex=") == FieldOf (infoA, "titleHex=") &&
+                           FieldOf (infoC, "bpm=") == FieldOf (infoA, "bpm="),
+                       "T13: state restored before view creation appears on attach (card + beat + drag)");
+            }
+            closeEd (c);
+            closeEd (a);
+
+            // Clear the isolated cache directory and restore again: metadata stays, drag disabled.
+            std::error_code rmEc;
+            std::filesystem::remove_all (sandbox.cacheDir, rmEc);
+            std::filesystem::create_directories (sandbox.cacheDir, rmEc);
+            size_t remainingCacheItems = 0;
+            for (std::filesystem::directory_iterator it (sandbox.cacheDir, rmEc), end;
+                 ! rmEc && it != end; it.increment (rmEc))
+                ++remainingCacheItems;
+            check (remainingCacheItems == 0, "T13: isolated cache directory emptied for cache-loss case");
+
+            T13Ed d;
+            check (openEd (d, L"Netmusic T13 D"), "T13: fresh instance D opened after cache clear");
+            if (d.native)
+            {
+                const size_t reqBeforeD = t13Server.Requests ().size ();
+                TestMemStream inD (exported.bytes);
+                check (d.comp->setState (&inD) == kResultOk,
+                       "T13: state import still succeeds when cached audio file is gone");
+                PumpFor (250);
+                const size_t dInfoLogStart = readLog ().size ();
+                const std::string infoD = infoLine (d.native);
+                const std::string dInfoTail = readLog ().substr (dInfoLogStart);
+                check (NumberFieldOf (infoD, "hasTrack=") == 1 && NumberFieldOf (infoD, "cacheReady=") == 0 &&
+                           NumberFieldOf (infoD, "cached=") == 0 && NumberFieldOf (infoD, "dropOk=") == 0,
+                       "T13: cache-deleted restore keeps track card but disables drop/drag readiness");
+                check (FieldOf (infoD, "titleHex=") == FieldOf (infoA, "titleHex=") &&
+                           FieldOf (infoD, "artistsHex=") == FieldOf (infoA, "artistsHex=") &&
+                           FieldOf (infoD, "albumHex=") == FieldOf (infoA, "albumHex=") &&
+                           FieldOf (infoD, "br=") == FieldOf (infoA, "br=") &&
+                           FieldOf (infoD, "dur=") == FieldOf (infoA, "dur="),
+                       "T13: cache-deleted restore still displays track metadata");
+                check (FieldOf (infoD, "footerHex=") == hexOf (L"缓存已清理，请重新解析") &&
+                           FieldOf (infoD, "bannerHex=") == hexOf (L"曲目缓存已清理，请重新解析该曲目后再拖拽"),
+                       "T13: cache-deleted restore prompts cache cleaned and re-parse required");
+                check (dInfoTail.find ("event=drag-rejected reason=cache-missing") != std::string::npos,
+                       "T13: drag validator explicitly rejects drag for missing cache");
+
+                const size_t clickDStart = readLog ().size ();
+                clickDrop (d.native, infoD);
+                const std::string afterClickD = readLog ().substr (clickDStart);
+                check (afterClickD.find ("event=drag-start") == std::string::npos &&
+                           afterClickD.find ("event=copy-file ok=1") == std::string::npos &&
+                           afterClickD.find ("event=drag-end") == std::string::npos,
+                       "T13: clicking drop zone with deleted cache neither drags nor copies files");
+
+                const size_t beatDStart = readLog ().size ();
+                SendMessageW (d.native, kMsgPage, 1, 0);
+                PumpFor (100);
+                SendMessageW (d.native, kMsgLayoutRects, 0, 0);
+                const std::string beatDTail = readLog ().substr (beatDStart);
+                check (beatDTail.find ("event=analysis-start") == std::string::npos &&
+                           FieldOf (LastLineFor (beatDTail, "event=layout-rects"), "bpmDisplay=") == "--" &&
+                           t13Server.Requests ().size () == reqBeforeD,
+                       "T13: missing-cache beat page shows -- and never auto-reanalyzes or re-downloads");
+                TestMemStream exportedMissing;
+                check (d.comp->getState (&exportedMissing) == kResultOk &&
+                           noSecretsInState (exportedMissing.bytes),
+                       "T13: state re-exported after cache loss also contains no Cookie/MUSIC_U");
+
+                // Bad / empty / truncated / version-mismatch streams must all fail cleanly and not clobber UI.
+                check (d.comp->setState (nullptr) == kInvalidArgument &&
+                           d.comp->getState (nullptr) != kResultOk,
+                       "T13: null state stream returns explicit kInvalidArgument");
+                TestMemStream zeroStream;
+                check (d.comp->setState (&zeroStream) == kResultFalse,
+                       "T13: empty stream returns explicit kResultFalse");
+                const size_t fullSize = exported.bytes.size ();
+                const size_t cuts[] = {1, 4, 16, 51, 52, 60, fullSize / 2, fullSize - 1};
+                int failedCuts = 0;
+                for (size_t cut : cuts)
+                {
+                    std::vector<uint8_t> sub (exported.bytes.begin (),
+                                              exported.bytes.begin () + std::min (cut, fullSize));
+                    TestMemStream ms (sub);
+                    if (d.comp->setState (&ms) != kResultOk)
+                        ++failedCuts;
+                }
+                check (failedCuts == 8, "T13: all 8 truncated stream lengths return failure codes");
+                std::vector<uint8_t> wrongVer = exported.bytes;
+                wrongVer[4] = 99;
+                TestMemStream wrongVerMs (wrongVer);
+                check (d.comp->setState (&wrongVerMs) == kResultFalse,
+                       "T13: state version mismatch returns explicit kResultFalse");
+                TestMemStream shortWrite;
+                shortWrite.maxWriteBytes = 12;
+                check (d.comp->getState (&shortWrite) != kResultOk,
+                       "T13: getState propagates short stream write as failure");
+                TestMemStream truncCtrl (std::vector<uint8_t> (exported.bytes.begin (),
+                                                             exported.bytes.begin () + 40));
+                check (d.ctrl->setComponentState (&truncCtrl) != kResultOk,
+                       "T13: controller setComponentState also rejects truncated stream");
+                PumpFor (100);
+                const std::string infoDAfter = infoLine (d.native);
+                check (FieldOf (infoDAfter, "titleHex=") == FieldOf (infoD, "titleHex=") &&
+                           FieldOf (infoDAfter, "hasTrack=") == FieldOf (infoD, "hasTrack=") &&
+                           FieldOf (infoDAfter, "cacheReady=") == FieldOf (infoD, "cacheReady="),
+                       "T13: rejected state streams leave existing UI state unchanged");
+            }
+            closeEd (d);
+        }
+        SetEnvironmentVariableW (L"NETMUSIC_API_BASE",
+                                 hadPrevApiT13 ? prevApiT13Value.c_str () : nullptr);
+        WriteTextFile (t13CfgPath, t13CfgBefore);
+        t13Server.Stop ();
+    }
+
     // Production-mode gate: without NETMUSIC_EDITOR_TEST the test-only window messages must be
     // ignored (config untouched, no UI state change, malformed payloads rejected safely).
     {
@@ -5131,6 +5654,8 @@ int main ()
                 const LRESULT prodT12c = SendMessageW (prodChildren.host, kMsgRenderFailTest, 2, 0);
                 check (prodT12a == 0 && prodT12b == 0 && prodT12c == 0,
                        "production-gate: T12 main-frame/pixel/fail hooks are ignored outside test mode");
+                check (SendMessageW (prodChildren.host, kMsgProjectStateInfo, 0, 0) == 0,
+                       "production-gate: T13 project state info hook returns 0 outside test mode");
                 {
                     HWND prodLink = GetDlgItem (prodChildren.host, 101);
                     if (prodLink)
@@ -5191,6 +5716,9 @@ int main ()
                            prodTail.find ("event=render-fail-test") == std::string::npos &&
                            prodTail.find ("event=main-frame") == std::string::npos,
                        "production-gate: T12 hooks produce no side-effect logs outside test mode");
+                check (prodTail.find ("event=project-state-info") == std::string::npos &&
+                           prodTail.find ("event=state-restore") == std::string::npos,
+                       "production-gate: T13 project state info hook produces no logs outside test mode");
                 check (prodTail.find ("event=font-test") == std::string::npos,
                        "production-gate: font test hook is ignored");
                 check (SendMessageW (prodChildren.host, kMsgMsgStats, 0, 0) == 0,

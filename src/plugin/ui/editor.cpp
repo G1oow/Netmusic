@@ -25,7 +25,7 @@ std::wstring Hex (unsigned long value)
 
 } // namespace
 
-EditorView::EditorView ()
+EditorView::EditorView (std::shared_ptr<ProjectStateStore> projectState) : projectState_ (std::move (projectState))
 {
     wchar_t buf[4096];
     const DWORD n = GetEnvironmentVariableW (L"NETMUSIC_BRIDGE_LOG", buf, static_cast<DWORD> (sizeof buf / sizeof buf[0]));
@@ -100,7 +100,7 @@ Steinberg::tresult PLUGIN_API EditorView::attached (void* parent, Steinberg::FID
     rect = {0, 0, width, height};
 
     ui_.reset (new NativeUi ([this] (const std::wstring& line) { Log (line); },
-                             [this] () { OnNativeDestroyed (); }));
+                             [this] () { OnNativeDestroyed (); }, projectState_));
     if (! ui_->Create (parentHwnd, width, height))
     {
         Log (L"event=native-error attached-failed");

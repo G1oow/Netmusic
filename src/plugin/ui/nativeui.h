@@ -12,11 +12,14 @@
 
 namespace Netmusic {
 
+class ProjectStateStore;
+
 class NativeUi
 {
 public:
     explicit NativeUi (std::function<void (const std::wstring&)> logger,
-                       std::function<void ()> onDestroyed = {});
+                       std::function<void ()> onDestroyed = {},
+                       std::shared_ptr<ProjectStateStore> projectStore = nullptr);
     ~NativeUi ();
 
     NativeUi (const NativeUi&) = delete;

@@ -9,6 +9,7 @@
 #include "qrcode.h"
 #include "runtime.h"
 #include "text.h"
+#include "projectstate.h"
 
 #include <objbase.h>
 #include <mmsystem.h>
@@ -1463,6 +1464,8 @@ struct NativeUi::Impl
     HBRUSH brushSel = nullptr;
     std::function<void (const std::wstring&)> log;
     std::function<void ()> onDestroyed;
+    std::shared_ptr<ProjectStateStore> projectStore;
+    HWND uiNotifyHwnd = nullptr;
     // Teardown state: core cleanup runs exactly once whichever path drives it (Destroy,
     // WM_NCDESTROY cascade, or the deferred completion after an OLE drag modal loop).
     bool destroying_ = false;
@@ -1525,6 +1528,8 @@ struct NativeUi::Impl
     int trBr = 0;
     bool trCached = false;
     bool trDowngraded = false;
+    bool trCacheReady = false; // cached file verified present/non-empty; gates drop zone and BPM display
+    int64_t trSongId = 0;
 
     bool bannerVisible = false;
     int bannerLevel = 0; // 0 error, 1 warn, 2 info
@@ -1572,6 +1577,8 @@ struct NativeUi::Impl
     int page = 0; // 0 = 解析 (parse), 1 = 节拍 (beat)
     BeatState beatState = BeatState::None;
     double beatBpm = 0.0;
+    int beatTonic = -1;
+    bool beatMinor = false;
     int beatBpmInt = 0;
     bool beatBpmFromModel = false;
     bool beatKeyFromModel = false;
@@ -1682,8 +1689,9 @@ struct NativeUi::Impl
     D2D1_RECT_F rClearCacheBtn {};
     D2D1_RECT_F rSaveStatus {};
 
-    explicit Impl (std::function<void (const std::wstring&)> logger, std::function<void ()> destroyedCb = {})
-        : log (std::move (logger)), onDestroyed (std::move (destroyedCb))
+    explicit Impl (std::function<void (const std::wstring&)> logger, std::function<void ()> destroyedCb = {},
+                   std::shared_ptr<ProjectStateStore> store = nullptr)
+        : log (std::move (logger)), onDestroyed (std::move (destroyedCb)), projectStore (std::move (store))
     {
         cookieHint = L"用于获取无损 FLAC（需黑胶 VIP）。可粘贴完整 Cookie、MUSIC_U=... 或裸 token。以明文保存在本机 .runtime\\config.json，不会上传。";
         qualityHint = L"无 VIP 时自动降级为 320k MP3；始终保留网易云原格式，不转 WAV。";
@@ -2173,7 +2181,7 @@ struct NativeUi::Impl
     // every 16 ms just to scroll stripes that are not on screen.
     bool DropAnimShouldRun () const
     {
-        if (! hwnd || page != 0 || ! hasTrack || trFilePath.empty ())
+        if (! hwnd || page != 0 || ! hasTrack || ! trCacheReady || trFilePath.empty ())
             return false;
         if (animating || drawerAnim > 0.001f)
             return false;
@@ -2195,7 +2203,7 @@ struct NativeUi::Impl
             dropAnimActive = false;
             if (hwnd)
                 KillTimer (hwnd, kTimerDropAnim);
-            const bool trackReady = hasTrack && ! trFilePath.empty ();
+            const bool trackReady = hasTrack && trCacheReady && ! trFilePath.empty ();
             const bool drawerCovering = animating || drawerAnim > 0.001f;
             Log (std::wstring (L"event=drop-anim active=0 page=") + std::to_wstring (page) + L" hasTrack=" +
                  (trackReady ? L"1" : L"0") + L" drawer=" + (drawerCovering ? L"1" : L"0"));
@@ -3276,12 +3284,13 @@ struct NativeUi::Impl
                 beatState == BeatState::Done)
                 return WBeatCopy;
             if (rBeatRetryBtn.right > rBeatRetryBtn.left && InRect (rBeatRetryBtn, x, y) && hasTrack &&
-                ! trFilePath.empty () && beatState != BeatState::Running)
+                trCacheReady && ! trFilePath.empty () && beatState != BeatState::Running)
                 return WBeatRetry;
         }
         if (bannerVisible && InRect (rBannerClose, x, y))
             return WBannerClose;
-        if (page == 0 && hasTrack && ! trFilePath.empty () && ! dragging && InRect (rDropZone, x, y))
+        if (page == 0 && trCacheReady && hasTrack && ! trFilePath.empty () && ! dragging &&
+            InRect (rDropZone, x, y))
             return WDrop;
         return WNone;
     }
@@ -3320,9 +3329,13 @@ struct NativeUi::Impl
     void OnFetchResult (Fetch::Result&& result);
     // Drops the currently resolved track (used when a VIP/preview-limited resolve fails, so the
     // drop zone cannot stay active for audio the current request was not allowed to play).
-    void ClearTrack ();
+    void ClearTrack (bool notifyStore = true);
     void StartCover ();
     void OnWorker (WorkerMsg* msg);
+    void SyncProjectStateToStore ();
+    void ApplyProjectStateToUi (const ProjectState& s);
+    void ApplyProjectStateFromStore ();
+    void LogProjectStateInfo ();
 
     void OpenSettings ();
     void CloseSettings ();
@@ -3571,6 +3584,13 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
         Log (L"event=config-corrupt backup=" + config.corruptBackup);
         ShowBanner (0, config.loadNote.empty () ? std::wstring (L"配置文件损坏，已使用默认设置") : config.loadNote);
     }
+    if (projectStore)
+    {
+        uiNotifyHwnd = hwnd;
+        projectStore->RegisterUi (hwnd);
+        if (projectStore->HasData ())
+            ApplyProjectStateToUi (projectStore->Snapshot ());
+    }
     InvalidateRect (hwnd, nullptr, FALSE);
     return true;
 }
@@ -3630,6 +3650,11 @@ void NativeUi::Impl::ShutdownCore (bool destroyWindow)
     if (coreShutdownDone_)
         return;
     coreShutdownDone_ = true;
+    if (projectStore && uiNotifyHwnd)
+    {
+        projectStore->UnregisterUi (uiNotifyHwnd);
+        uiNotifyHwnd = nullptr;
+    }
     const HWND oldWindow = hwnd;
     const bool hadWindow = oldWindow != nullptr && IsWindow (oldWindow) != FALSE;
 
@@ -3932,7 +3957,7 @@ void NativeUi::Impl::OnFetchProgress (uint64_t gotBytes, uint64_t totalBytes)
     InvalidateUi ();
 }
 
-void NativeUi::Impl::ClearTrack ()
+void NativeUi::Impl::ClearTrack (bool notifyStore)
 {
     hasTrack = false;
     trFilePath.clear ();
@@ -3948,10 +3973,14 @@ void NativeUi::Impl::ClearTrack ()
     trBr = 0;
     trCached = false;
     trDowngraded = false;
+    trCacheReady = false;
+    trSongId = 0;
     // Drop any in-flight analysis/cover work of the cleared track so its late result is ignored.
     CancelAnalysisAndReset ();
     StartCover (); // empty cover URL: resets the bitmap, bumps the token and joins the thread
     SyncDropTimer ();
+    if (notifyStore && projectStore)
+        projectStore->StoreFromUi (ProjectState ());
 }
 
 void NativeUi::Impl::OnFetchResult (Fetch::Result&& r)
@@ -3979,6 +4008,8 @@ void NativeUi::Impl::OnFetchResult (Fetch::Result&& r)
     {
         HideBanner ();
         hasTrack = true;
+        trCacheReady = true;
+        trSongId = r.track.id;
         trFilePath = r.filePath;
         trFileSize = r.fileSize;
         trCached = r.cached;
@@ -3998,6 +4029,7 @@ void NativeUi::Impl::OnFetchResult (Fetch::Result&& r)
         SyncDropTimer ();
         StartCover ();
         StartAnalysis (false);
+        SyncProjectStateToStore ();
         InvalidateUi ();
         return;
     }
@@ -4044,6 +4076,218 @@ void NativeUi::Impl::OnFetchResult (Fetch::Result&& r)
         footerStatus = prefix;
     }
     InvalidateUi ();
+}
+
+void NativeUi::Impl::SyncProjectStateToStore ()
+{
+    if (! projectStore)
+        return;
+    ProjectState s;
+    s.hasTrack = hasTrack;
+    s.songId = trSongId;
+    if (! trFilePath.empty ())
+    {
+        std::error_code ec;
+        const Path rel = std::filesystem::relative (Path (trFilePath), Runtime::CacheDir (), ec);
+        if (! ec && ! rel.empty ())
+        {
+            const std::wstring generic = rel.generic_wstring ();
+            if (IsSafeCacheRelPath (generic))
+                s.cacheRelPath = generic;
+        }
+    }
+    if (s.hasTrack && s.cacheRelPath.empty ())
+        s.cacheRelPath = projectStore->Snapshot ().cacheRelPath; // cache file deleted: keep last known path
+    s.title = trTitle;
+    s.artists = trArtists;
+    s.album = trAlbum;
+    s.ext = trType;
+    s.br = trBr;
+    s.qualityTag = Fetch::QualityTag (trType, trBr);
+    s.durationMs = trDurationMs;
+    s.fileSize = trFileSize;
+    s.qualityNote = trQualityNote;
+    s.downgraded = trDowngraded;
+    s.analysisDone = beatState == BeatState::Done && hasTrack && trCacheReady && beatTonic >= 0 &&
+                     std::isfinite (beatBpm) && beatBpm > 0.0 && beatBpm < 1000.0;
+    s.bpm = s.analysisDone ? beatBpm : 0.0;
+    s.tonic = s.analysisDone ? beatTonic : -1;
+    s.minor = s.analysisDone && beatMinor;
+    s.bpmFromModel = s.analysisDone && beatBpmFromModel;
+    s.keyFromModel = s.analysisDone && beatKeyFromModel;
+    projectStore->StoreFromUi (s);
+}
+
+void NativeUi::Impl::ApplyProjectStateToUi (const ProjectState& s)
+{
+    if (coreShutdownDone_ || destroyed_)
+        return;
+    // Stop and join any in-flight resolve so a late result from before the restore cannot
+    // overwrite the restored track. Join happens only on the UI thread, never audio thread.
+    if (busy || worker.joinable ())
+    {
+        if (resolveCancel)
+            resolveCancel->Cancel ();
+        JoinThread (worker, L"resolve");
+        busy = false;
+        cancelPending = false;
+        indeterminate = false;
+        workerDone = true;
+        stage.clear ();
+        got = 0;
+        total = 0;
+        if (hwnd)
+            KillTimer (hwnd, kTimerProgress);
+    }
+    ++resolveToken; // also invalidate any queued worker messages of an earlier token
+    ClearTrack (false); // cancels analysis/cover threads, resets drop zone and beat fields
+
+    hasTrack = s.hasTrack;
+    trSongId = s.songId;
+    if (! s.hasTrack)
+    {
+        HideBanner ();
+        footerStatus = L"就绪";
+        layoutDirty = true;
+        EnsureLayout ();
+        UpdateChildren ();
+        SyncDropTimer ();
+        if (hwnd)
+            InvalidateRect (hwnd, nullptr, FALSE);
+        Log (L"event=state-restore ok=1 cache=0 hasTrack=0");
+        return;
+    }
+
+    trTitle = s.title;
+    trArtists = s.artists;
+    trAlbum = s.album;
+    trType = s.ext;
+    trBr = s.br;
+    trDurationMs = s.durationMs;
+    trFileSize = s.fileSize;
+    trUrlSize = s.fileSize > static_cast<uint64_t> (0x7FFFFFFFFFFFFFFFull)
+                    ? 0x7FFFFFFFFFFFFFFFull
+                    : static_cast<int64_t> (s.fileSize);
+    trDowngraded = s.downgraded;
+    trQualityNote = s.qualityNote;
+    if (trType.empty ())
+    {
+        trType = Path (s.cacheRelPath).extension ().wstring ();
+        if (! trType.empty () && trType[0] == L'.')
+            trType.erase (0, 1);
+        trType = Text::ToLower (trType);
+    }
+
+    std::wstring fullPath;
+    const bool safePath = ResolveProjectCachePath (s.cacheRelPath, fullPath);
+    trFilePath = safePath ? fullPath : std::wstring ();
+    std::error_code ec;
+    uint64_t actualSize = 0;
+    bool cacheOk = safePath && ! fullPath.empty ();
+    if (cacheOk)
+    {
+        cacheOk = std::filesystem::is_regular_file (Path (fullPath), ec) && ! ec;
+        ec.clear ();
+        if (cacheOk)
+            actualSize = std::filesystem::file_size (Path (fullPath), ec);
+        cacheOk = cacheOk && ! ec && actualSize > 0;
+    }
+
+    if (cacheOk)
+    {
+        trCacheReady = true;
+        trCached = true;
+        if (trFileSize == 0)
+        {
+            trFileSize = actualSize;
+            trUrlSize = static_cast<int64_t> (std::min<uint64_t> (actualSize, 0x7FFFFFFFFFFFFFFFull));
+        }
+        footerStatus = L"已恢复工程曲目 · 可将音频拖入 FL Studio";
+        HideBanner ();
+        if (s.analysisDone)
+        {
+            beatState = BeatState::Done;
+            beatBpm = s.bpm;
+            beatBpmInt = static_cast<int> (std::lround (s.bpm));
+            beatTonic = s.tonic;
+            beatMinor = s.minor;
+            beatKey = Analysis::KeyName (s.tonic, s.minor);
+            beatBpmFromModel = s.bpmFromModel;
+            beatKeyFromModel = s.keyFromModel;
+            beatError.clear ();
+        }
+        Log (L"event=state-restore ok=1 cache=1 hasTrack=1 songId=" + std::to_wstring (s.songId) +
+             L" bpm=" + std::to_wstring (beatBpm) + L" tonic=" + std::to_wstring (beatTonic));
+    }
+    else
+    {
+        // Cache was deleted: show metadata, prompt re-parse and disable all drag/re-analysis paths.
+        trCacheReady = false;
+        trCached = false;
+        beatState = BeatState::Failed;
+        beatError = L"缓存已清理，请重新解析";
+        footerStatus = L"缓存已清理，请重新解析";
+        ShowBanner (1, L"曲目缓存已清理，请重新解析该曲目后再拖拽");
+        Log (L"event=state-restore ok=1 cache=0 hasTrack=1 songId=" + std::to_wstring (s.songId));
+    }
+    layoutDirty = true;
+    EnsureLayout ();
+    UpdateChildren ();
+    SyncDropTimer ();
+    if (hwnd)
+        InvalidateRect (hwnd, nullptr, FALSE);
+}
+
+void NativeUi::Impl::ApplyProjectStateFromStore ()
+{
+    if (projectStore)
+        ApplyProjectStateToUi (projectStore->Snapshot ());
+}
+
+void NativeUi::Impl::LogProjectStateInfo ()
+{
+    auto hexW = [] (const std::wstring& w) {
+        const std::string u8 = Text::ToUtf8 (w);
+        static const char kDigits[] = "0123456789abcdef";
+        std::string hex;
+        hex.reserve (u8.size () * 2);
+        for (unsigned char c : u8)
+        {
+            hex.push_back (kDigits[c >> 4]);
+            hex.push_back (kDigits[c & 0xF]);
+        }
+        std::wstring out;
+        out.reserve (hex.size ());
+        for (char c : hex)
+            out.push_back (static_cast<wchar_t> (c));
+        return out;
+    };
+    EnsureLayout ();
+    std::wstring checkPath;
+    const bool dropOk = ValidateDropFile (checkPath); // also exercises the real drag validator
+    wchar_t bpmBuf[32];
+    std::swprintf (bpmBuf, 32, L"%.4f", beatBpm);
+    wchar_t rectBuf[160];
+    std::swprintf (rectBuf, 160, L"%d,%d,%d,%d", static_cast<int> (std::lround (rDropZone.left * scale)),
+                   static_cast<int> (std::lround (rDropZone.top * scale)),
+                   static_cast<int> (std::lround (rDropZone.right * scale)),
+                   static_cast<int> (std::lround (rDropZone.bottom * scale)));
+    std::wstring line = L"event=project-state-info hasTrack=" + std::to_wstring (hasTrack ? 1 : 0) +
+        L" cacheReady=" + std::to_wstring (trCacheReady ? 1 : 0) +
+        L" cached=" + std::to_wstring (trCached ? 1 : 0) +
+        L" dropOk=" + std::to_wstring (dropOk ? 1 : 0) +
+        L" songId=" + std::to_wstring (trSongId) + L" br=" + std::to_wstring (trBr) +
+        L" dur=" + std::to_wstring (trDurationMs) + L" size=" + std::to_wstring (trFileSize) +
+        L" downgraded=" + std::to_wstring (trDowngraded ? 1 : 0) +
+        L" beatState=" + std::to_wstring (static_cast<int> (beatState)) +
+        L" bpm=" + bpmBuf + L" tonic=" + std::to_wstring (beatTonic) +
+        L" minor=" + std::to_wstring (beatMinor ? 1 : 0) + L" page=" + std::to_wstring (page) +
+        L" typeHex=" + hexW (trType) + L" titleHex=" + hexW (trTitle) +
+        L" artistsHex=" + hexW (trArtists) + L" albumHex=" + hexW (trAlbum) +
+        L" noteHex=" + hexW (trQualityNote) + L" keyHex=" + hexW (beatKey) +
+        L" footerHex=" + hexW (footerStatus) + L" bannerHex=" + hexW (bannerVisible ? bannerText : L"") +
+        L" drop=" + rectBuf + L" filePathHex=" + hexW (trFilePath);
+    Log (line);
 }
 
 void NativeUi::Impl::StartCover ()
@@ -4163,6 +4407,8 @@ void NativeUi::Impl::OnWorker (WorkerMsg* msg)
             beatState = validResult ? BeatState::Done : BeatState::Failed;
             beatBpm = validResult ? msg->bpm : 0.0;
             beatBpmInt = validResult ? msg->bpmInt : 0;
+            beatTonic = validResult ? msg->tonic : -1;
+            beatMinor = validResult && msg->minor;
             beatKey = validResult ? msg->keyName : std::wstring ();
             beatError = validResult ? std::wstring ()
                                     : (msg->analysisOk ? std::wstring (L"分析结果无效") : msg->analysisError);
@@ -4182,6 +4428,8 @@ void NativeUi::Impl::OnWorker (WorkerMsg* msg)
             else
                 std::swprintf (buf, 400, L"event=analysis ok=0 error=%ls", beatError.c_str ());
             Log (buf);
+            if (validResult)
+                SyncProjectStateToStore ();
             InvalidateUi (); // BPM / key widths feed ComputeLayout: refresh on result
         }
         break;
@@ -4192,8 +4440,8 @@ std::wstring NativeUi::Impl::BpmText () const
 {
     // Both the on-screen readout and the clipboard copy go through here: only a finite, positive
     // (and formattable) BPM is ever rendered as a one-decimal number.
-    if (beatState != BeatState::Done || ! hasTrack || trFilePath.empty () || ! std::isfinite (beatBpm) ||
-        beatBpm <= 0.0 || beatBpm >= 1000.0)
+    if (beatState != BeatState::Done || ! hasTrack || ! trCacheReady || trFilePath.empty () ||
+        ! std::isfinite (beatBpm) || beatBpm <= 0.0 || beatBpm >= 1000.0)
         return {};
     wchar_t buf[32];
     std::swprintf (buf, 32, L"%.1f", beatBpm);
@@ -4234,7 +4482,7 @@ void NativeUi::Impl::SwitchPage (int newPage)
     if (page == 1)
     {
         LogBeatPage ();
-        if (hasTrack && ! trFilePath.empty () && beatState == BeatState::None)
+        if (hasTrack && trCacheReady && ! trFilePath.empty () && beatState == BeatState::None)
             StartAnalysis (false);
     }
 }
@@ -4251,6 +4499,8 @@ void NativeUi::Impl::CancelAnalysisAndReset ()
     beatState = BeatState::None;
     beatBpm = 0.0;
     beatBpmInt = 0;
+    beatTonic = -1;
+    beatMinor = false;
     beatBpmFromModel = false;
     beatKeyFromModel = false;
     beatKey.clear ();
@@ -4262,6 +4512,15 @@ void NativeUi::Impl::StartAnalysis (bool force)
     if (! hasTrack || trFilePath.empty ())
     {
         CancelAnalysisAndReset ();
+        if (hwnd)
+            InvalidateRect (hwnd, nullptr, FALSE);
+        return;
+    }
+    if (! trCacheReady)
+    {
+        CancelAnalysisAndReset ();
+        beatState = BeatState::Failed;
+        beatError = L"缓存已清理，请重新解析";
         if (hwnd)
             InvalidateRect (hwnd, nullptr, FALSE);
         return;
@@ -4952,6 +5211,7 @@ void NativeUi::Impl::ClearCacheAction ()
     {
         CancelAnalysisAndReset ();
         trFilePath.clear ();
+        trCacheReady = false;
         trCached = false;
         trDowngraded = false;
         trFileSize = 0;
@@ -4961,6 +5221,8 @@ void NativeUi::Impl::ClearCacheAction ()
     }
     SyncDropTimer ();
     InvalidateUi ();
+    if (projectStore)
+        SyncProjectStateToStore ();
 }
 
 // Applies the merged on-disk config returned by Config::SaveFields (T04): fields written by other
@@ -5144,9 +5406,18 @@ bool NativeUi::Impl::ValidateDropFile (std::wstring& outPath)
     outPath.clear ();
     if (! hasTrack || trFilePath.empty ())
         return false;
+    if (! trCacheReady)
+    {
+        Log (L"event=drag-rejected reason=cache-missing");
+        ShowBanner (1, L"曲目缓存已清理，请重新解析该曲目后再拖拽");
+        footerStatus = L"缓存已清理，请重新解析";
+        InvalidateUi ();
+        return false;
+    }
     std::error_code ec;
     const Path path (trFilePath);
-    if (! std::filesystem::exists (path, ec) || ! std::filesystem::is_regular_file (path, ec))
+    if (! std::filesystem::exists (path, ec) || ! std::filesystem::is_regular_file (path, ec) ||
+        std::filesystem::file_size (path, ec) == 0)
     {
         Log (L"event=drag-rejected reason=missing");
         ShowBanner (0, L"音频文件不存在，请先解析并下载曲目");
@@ -6301,6 +6572,7 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (wp)
             {
                 self->hasTrack = true;
+                self->trCacheReady = true;
                 self->trFilePath = (Runtime::CacheDir () / L"186016" / L"周杰伦 - 晴天.flac").wstring ();
                 self->trTitle = L"晴天";
                 self->trArtists = L"周杰伦";
@@ -6321,6 +6593,7 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             {
                 self->hasTrack = false;
                 self->trFilePath.clear ();
+                self->trCacheReady = false;
                 self->footerStatus = L"就绪";
             }
             self->SyncDropTimer ();
@@ -6341,6 +6614,7 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (wp)
         {
             self->hasTrack = true;
+            self->trCacheReady = true;
             self->trFilePath = lp ? reinterpret_cast<const wchar_t*> (lp) : std::wstring ();
             self->trTitle = L"节拍测试曲目";
             self->trArtists = L"editortest";
@@ -6358,6 +6632,7 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         else
         {
             self->hasTrack = false;
+            self->trCacheReady = false;
             self->trFilePath.clear ();
             self->footerStatus = L"就绪";
         }
@@ -6518,6 +6793,14 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
                    L" cacheReleased=" + (cacheReleased ? L"1" : L"0"));
         return (targetReleased && cacheReleased) ? 1 : 0;
     }
+    case kMsgProjectState: // production internal: shared project state replaced via setState
+        if (self->projectStore && ! self->coreShutdownDone_ && ! self->destroyed_)
+            self->ApplyProjectStateFromStore ();
+        return 0;
+    case kMsgProjectStateInfo: // test hook: log restored/current track, beat and drop-gate state (T13)
+        if (Runtime::TestMode ())
+            self->LogProjectStateInfo ();
+        return 0;
     default:
         break;
     }
@@ -6956,7 +7239,7 @@ void NativeUi::Impl::RenderCard (ID2D1RenderTarget* rt)
 
 void NativeUi::Impl::RenderDropZone (ID2D1RenderTarget* rt)
 {
-    const bool enabled = hasTrack && ! trFilePath.empty ();
+    const bool enabled = trCacheReady && hasTrack && ! trFilePath.empty ();
     const bool hovered = hover == WDrop && enabled;
     const bool copiedFlash = copiedUntilSec > 0.0 && NowSeconds () < copiedUntilSec;
     const float cx = (rDropZone.left + rDropZone.right) * 0.5f;
@@ -6973,10 +7256,10 @@ void NativeUi::Impl::RenderDropZone (ID2D1RenderTarget* rt)
         const float titleH = 20.f;
         const float subH = 18.f;
         const float top = cy - (titleH + 4.f + subH) * 0.5f;
-        DrawUiText (gfx, rt, L"拖拽区  //  STANDBY",
+        DrawUiText (gfx, rt, hasTrack ? L"拖拽区  //  CACHE CLEARED" : L"拖拽区  //  STANDBY",
                     D2D1_RECT_F {rDropZone.left + 16.f, top, rDropZone.right - 16.f, top + titleH},
                     gfx.Format (12.f, 700, 4 | 8 | 32), Pal::TextSecondary);
-        DrawUiText (gfx, rt, L"解析成功后激活黑白斜纹拖拽区，按住拖入 FL Studio 轨道或单击复制音频文件",
+        DrawUiText (gfx, rt, hasTrack ? L"缓存已清理，请重新解析该曲目后恢复拖拽" : L"解析成功后激活黑白斜纹拖拽区，按住拖入 FL Studio 轨道或单击复制音频文件",
                     D2D1_RECT_F {rDropZone.left + 16.f, top + titleH + 4.f, rDropZone.right - 16.f, top + titleH + 4.f + subH},
                     gfx.Format (11.f, 400, 2 | 4 | 8), Pal::TextTertiary);
         return;
@@ -7049,7 +7332,7 @@ void NativeUi::Impl::RenderFooter (ID2D1RenderTarget* rt)
     FillRect (rt, D2D1_RECT_F {0.f, rFooter.top, W, rFooter.top + 1.f}, Pal::Border);
     const float ledY = (rFooter.top + rFooter.bottom) * 0.5f;
     const D2D1_COLOR_F ledC =
-        busy ? Pal::Accent : ((hasTrack && ! trFilePath.empty ()) ? Pal::Success : Pal::TextTertiary);
+        busy ? Pal::Accent : ((hasTrack && trCacheReady && ! trFilePath.empty ()) ? Pal::Success : Pal::TextTertiary);
     FillRect (rt, D2D1_RECT_F {16.f, ledY - 2.5f, 21.f, ledY + 2.5f}, ledC);
     D2D1_RECT_F sr = rFooterStatus;
     sr.right = rFooterDir.left - 12.f;
@@ -7319,7 +7602,12 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
 
     std::wstring statusText;
     D2D1_COLOR_F statusColor = Pal::TextTertiary;
-    if (! hasTrack || trFilePath.empty ())
+    if (hasTrack && ! trCacheReady)
+    {
+        statusText = L"缓存已清理 · 请重新解析该曲目后再分析";
+        statusColor = Pal::TextTertiary;
+    }
+    else if (! hasTrack || trFilePath.empty ())
     {
         statusText = L"尚未解析曲目 · 先在「解析」页粘贴分享链接";
     }
@@ -7370,7 +7658,7 @@ void NativeUi::Impl::RenderBeat (ID2D1RenderTarget* rt)
     DrawUiText (gfx, rt, copied ? L"已复制 BPM" : L"复制 BPM", cr, gfx.Format (12.5f, 700, 4 | 8),
                 ! copyEnabled ? Hex (0x8F6865) : Pal::OnAccent);
 
-    const bool retryEnabled = hasTrack && ! trFilePath.empty () && beatState != BeatState::Running;
+    const bool retryEnabled = trCacheReady && hasTrack && ! trFilePath.empty () && beatState != BeatState::Running;
     const bool retryHovered = retryEnabled && hover == WBeatRetry;
     const bool retryPressed = retryEnabled && active == WBeatRetry;
     D2D1_RECT_F rr = rBeatRetryBtn;
@@ -7438,8 +7726,9 @@ void NativeUi::Impl::WriteSnapshot ()
     Log (std::wstring (L"event=snapshot ok=") + (ok ? L"1" : L"0") + L" path=" + snapshotPath);
 }
 
-NativeUi::NativeUi (std::function<void (const std::wstring&)> logger, std::function<void ()> onDestroyed)
-    : impl_ (new Impl (std::move (logger), std::move (onDestroyed)))
+NativeUi::NativeUi (std::function<void (const std::wstring&)> logger, std::function<void ()> onDestroyed,
+                    std::shared_ptr<ProjectStateStore> projectStore)
+    : impl_ (new Impl (std::move (logger), std::move (onDestroyed), std::move (projectStore)))
 {
 }
 

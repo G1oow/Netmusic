@@ -14,6 +14,7 @@
 namespace Netmusic {
 
 class NativeUi;
+class ProjectStateStore;
 
 class EditorView final : public Steinberg::CPluginView
 {
@@ -23,7 +24,7 @@ public:
     static constexpr int kDefaultWidth = 760;
     static constexpr int kDefaultHeight = 560;
 
-    EditorView ();
+    explicit EditorView (std::shared_ptr<ProjectStateStore> projectState = nullptr);
     ~EditorView () override;
 
     //--- from IPlugView (via CPluginView) ---------------------------------------
@@ -47,6 +48,7 @@ private:
     bool selfRefHeld_ = false; // keeps this view alive across a deferred OLE drag teardown
     int lastWidth_ = -1;
     int lastHeight_ = -1;
+    std::shared_ptr<ProjectStateStore> projectState_;
     // Declared last so a deferred teardown still sees logPath_ while shutting down.
     std::unique_ptr<NativeUi> ui_;
 };

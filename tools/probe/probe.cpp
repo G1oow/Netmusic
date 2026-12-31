@@ -2,16 +2,22 @@
 // plugin factory, class info, instantiation and the main interfaces.
 #include "pluginterfaces/base/fplatform.h"
 #include "pluginterfaces/base/funknown.h"
+#include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/base/ipluginbase.h"
 #include "pluginterfaces/gui/iplugview.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
+#include "pluginterfaces/vst/vstspeaker.h"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
@@ -26,7 +32,7 @@ int gFailures = 0;
 
 void check (bool ok, const char* what)
 {
-    if (!ok)
+    if (! ok)
     {
         ++gFailures;
         std::printf ("  FAIL  %s\n", what);
@@ -43,6 +49,370 @@ void printUid (const TUID uid)
         std::printf ("%02X", static_cast<unsigned char> (uid[i]));
 }
 
+// Minimal in-memory IBStream. Deliberately reports kResultOk on short reads/short writes so tests
+// prove the plugin checks numBytesRead/numBytesWritten rather than trusting the tresult alone.
+class MemStream final : public IBStream
+{
+public:
+    std::vector<uint8_t> bytes;
+    size_t pos = 0;
+    size_t maxWriteBytes = static_cast<size_t> (-1);
+    bool failWrite = false;
+    int64_t failReadAt = -1;
+    int refs = 1;
+
+    MemStream () = default;
+    explicit MemStream (const std::vector<uint8_t>& b) : bytes (b) {}
+
+    tresult PLUGIN_API queryInterface (const TUID iid, void** obj) override
+    {
+        if (! obj)
+            return kInvalidArgument;
+        if (std::memcmp (iid, FUnknown::iid, 16) == 0 || std::memcmp (iid, IBStream::iid, 16) == 0)
+        {
+            *obj = static_cast<IBStream*> (this);
+            addRef ();
+            return kResultOk;
+        }
+        *obj = nullptr;
+        return kNoInterface;
+    }
+    uint32 PLUGIN_API addRef () override { return static_cast<uint32> (++refs); }
+    uint32 PLUGIN_API release () override { return static_cast<uint32> (--refs); }
+    tresult PLUGIN_API read (void* buffer, int32 numBytes, int32* numBytesRead) override
+    {
+        if (! buffer || numBytes < 0)
+            return kInvalidArgument;
+        if (failReadAt >= 0 && static_cast<int64_t> (pos) >= failReadAt)
+        {
+            if (numBytesRead)
+                *numBytesRead = 0;
+            return kResultFalse;
+        }
+        const size_t avail = pos < bytes.size () ? bytes.size () - pos : 0;
+        const size_t n = std::min (static_cast<size_t> (numBytes), avail);
+        if (n > 0)
+            std::memcpy (buffer, bytes.data () + pos, n);
+        pos += n;
+        if (numBytesRead)
+            *numBytesRead = static_cast<int32> (n);
+        return kResultOk;
+    }
+    tresult PLUGIN_API write (void* buffer, int32 numBytes, int32* numBytesWritten) override
+    {
+        if (! buffer || numBytes < 0)
+            return kInvalidArgument;
+        if (failWrite)
+        {
+            if (numBytesWritten)
+                *numBytesWritten = 0;
+            return kResultFalse;
+        }
+        const size_t allowed =
+            maxWriteBytes > pos ? std::min (maxWriteBytes - pos, static_cast<size_t> (numBytes)) : size_t (0);
+        const size_t endPos = pos + allowed;
+        if (endPos > bytes.size ())
+            bytes.resize (endPos);
+        if (allowed > 0)
+            std::memcpy (bytes.data () + pos, buffer, allowed);
+        pos += allowed;
+        if (numBytesWritten)
+            *numBytesWritten = static_cast<int32> (allowed);
+        return kResultOk;
+    }
+    tresult PLUGIN_API seek (int64 p, int32 mode, int64* result) override
+    {
+        int64 next = 0;
+        if (mode == kIBSeekSet)
+            next = p;
+        else if (mode == kIBSeekCur)
+            next = static_cast<int64> (pos) + p;
+        else if (mode == kIBSeekEnd)
+            next = static_cast<int64> (bytes.size ()) + p;
+        else
+            return kInvalidArgument;
+        if (next < 0)
+            return kResultFalse;
+        pos = static_cast<size_t> (next);
+        if (result)
+            *result = next;
+        return kResultOk;
+    }
+    tresult PLUGIN_API tell (int64* p) override
+    {
+        if (! p)
+            return kInvalidArgument;
+        *p = static_cast<int64> (pos);
+        return kResultOk;
+    }
+};
+
+template <typename T>
+void RunAudioPrecision (IComponent* comp, IAudioProcessor* proc, bool is64)
+{
+    const int32 sampleType = is64 ? kSample64 : kSample32;
+    const char* tag = is64 ? "64-bit" : "32-bit";
+    ProcessSetup setup {};
+    setup.processMode = kRealtime;
+    setup.symbolicSampleSize = sampleType;
+    setup.maxSamplesPerBlock = 512;
+    setup.sampleRate = 48000;
+    if (proc->setupProcessing (setup) != kResultOk)
+    {
+        check (false, "T13: setupProcessing failed");
+        return;
+    }
+    constexpr int N = 257; // deliberately non-power-of-two for full-sample comparison
+    constexpr int CAP = N + 16;
+    const T sentinel = static_cast<T> (777.25);
+    T inA[CAP], inB[CAP], outA[CAP], outB[CAP];
+
+    struct Scenario
+    {
+        const char* label;
+        int kind; // 0 normal, 1 numInputs=0/null arr, 2 numInputs=0/non-null, 3 null data.inputs,
+                  // 4 null in.channelBuffers, 5 null in[1], 6 null out[1], 7 in.numChannels=1,
+                  // 8 input bus deactivated, 9 in-place
+        uint64 inSilence;
+    };
+    const Scenario scenarios[] = {
+        {"passthrough out-of-place", 0, 0},
+        {"passthrough in-place aliased", 9, 0},
+        {"no input bus (null array)", 1, 0},
+        {"no input bus (numInputs=0)", 2, 0},
+        {"null data.inputs pointer", 3, 0},
+        {"null input channelBuffers array", 4, 0},
+        {"null channel 1 input pointer", 5, 0},
+        {"null channel 1 output pointer", 6, 0},
+        {"input channels fewer than output", 7, 0},
+        {"input bus deactivated", 8, 0},
+        {"all-silent input with non-zero buffers", 0, 3},
+        {"partial-silent input ch0", 0, 1},
+        {"partial-silent input ch1", 0, 2},
+        {"partial-silent ch0 in-place", 9, 1},
+    };
+    for (const auto& sc : scenarios)
+    {
+        for (int i = 0; i < CAP; ++i)
+        {
+            inA[i] = static_cast<T> (0.25 + i * 0.013);
+            inB[i] = static_cast<T> (-0.5 - i * 0.017);
+            outA[i] = outB[i] = sentinel;
+        }
+        std::vector<T> origInA (inA, inA + CAP), origInB (inB, inB + CAP);
+        T* inPtrs[2] = {inA, inB};
+        T* outPtrs[2] = {(sc.kind == 9) ? inA : outA, (sc.kind == 9) ? inB : outB};
+        if (sc.kind == 5)
+            inPtrs[1] = nullptr;
+        if (sc.kind == 6)
+            outPtrs[1] = nullptr;
+
+        T expA[N] {}, expB[N] {};
+        int expFlags = 0;
+        const int32 inNumCh = (sc.kind == 7) ? 1 : 2;
+        const bool busDataPresent =
+            (sc.kind != 1 && sc.kind != 2 && sc.kind != 3 && sc.kind != 4 && sc.kind != 8);
+        for (int c = 0; c < 2; ++c)
+        {
+            const bool dstNonNull = (c == 1) ? (sc.kind != 6) : true;
+            const bool hasSrc = busDataPresent && !(c == 1 && sc.kind == 5) && c < inNumCh &&
+                                ((sc.inSilence & (1ull << c)) == 0) && dstNonNull;
+            if (! hasSrc)
+                expFlags |= (1 << c);
+            for (int i = 0; i < N; ++i)
+            {
+                const T v = hasSrc ? (c == 0 ? origInA[i] : origInB[i]) : static_cast<T> (0);
+                if (c == 0)
+                    expA[i] = v;
+                else
+                    expB[i] = v;
+            }
+        }
+
+        AudioBusBuffers inBus {}, outBus {};
+        inBus.numChannels = inNumCh;
+        inBus.silenceFlags = sc.inSilence;
+        outBus.numChannels = 2;
+        outBus.silenceFlags = 0xFF; // pre-set opposite flags to prove impl overwrites them
+        if (is64)
+        {
+            inBus.channelBuffers64 = reinterpret_cast<double**> (inPtrs);
+            outBus.channelBuffers64 = reinterpret_cast<double**> (outPtrs);
+        }
+        else
+        {
+            inBus.channelBuffers32 = reinterpret_cast<float**> (inPtrs);
+            outBus.channelBuffers32 = reinterpret_cast<float**> (outPtrs);
+        }
+        if (sc.kind == 4)
+        {
+            if (is64)
+                inBus.channelBuffers64 = nullptr;
+            else
+                inBus.channelBuffers32 = nullptr;
+        }
+        ProcessData data {};
+        data.processMode = kRealtime;
+        data.symbolicSampleSize = sampleType;
+        data.numSamples = N;
+        data.numInputs = (sc.kind == 1 || sc.kind == 2) ? 0 : 1;
+        data.numOutputs = 1;
+        data.inputs = (sc.kind == 1 || sc.kind == 3) ? nullptr : &inBus;
+        data.outputs = &outBus;
+
+        if (sc.kind == 8)
+            comp->activateBus (kAudio, kInput, 0, false);
+        const tresult r = proc->process (data);
+        if (sc.kind == 8)
+            comp->activateBus (kAudio, kInput, 0, true);
+
+        bool ok = (r == kResultOk) && (outBus.silenceFlags == static_cast<uint64> (expFlags));
+        int mismatches = 0;
+        if (outPtrs[0])
+            for (int i = 0; i < N; ++i)
+                if (outPtrs[0][i] != expA[i])
+                    ++mismatches;
+        if (outPtrs[1])
+            for (int i = 0; i < N; ++i)
+                if (outPtrs[1][i] != expB[i])
+                    ++mismatches;
+        // Guard band beyond numSamples must remain untouched (and non-inplace inputs stay intact).
+        for (int i = N; i < CAP; ++i)
+        {
+            if (outA[i] != sentinel || outB[i] != sentinel)
+                ++mismatches;
+            if (inA[i] != origInA[i] || inB[i] != origInB[i])
+                ++mismatches;
+        }
+        if (mismatches > 0 || ! ok)
+        {
+            ok = false;
+            std::printf ("    T13 detail %s %s: mismatches=%d outFlags=0x%llX expFlags=0x%X hr=0x%X\n", tag,
+                         sc.label, mismatches, static_cast<unsigned long long> (outBus.silenceFlags),
+                         expFlags, static_cast<unsigned> (r));
+        }
+        check (ok, (std::string ("T13: ") + tag + " " + sc.label).c_str ());
+    }
+    comp->activateBus (kAudio, kInput, 0, true);
+}
+
+void RunT13Windowless (IComponent* comp, IAudioProcessor* proc, IEditController* ctrl)
+{
+    std::printf ("[probe] T13 audio/bus/state checks\n");
+    check (proc->canProcessSampleSize (kSample32) == kResultTrue &&
+               proc->canProcessSampleSize (kSample64) == kResultTrue &&
+               proc->canProcessSampleSize (99) != kResultTrue,
+           "T13: canProcessSampleSize accepts only 32/64-bit float");
+
+    SpeakerArrangement st = SpeakerArr::kStereo;
+    SpeakerArrangement mono = SpeakerArr::kMono;
+    SpeakerArrangement multi = SpeakerArr::k51;
+    SpeakerArrangement twoSt[2] = {SpeakerArr::kStereo, SpeakerArr::kStereo};
+    struct BadArr
+    {
+        SpeakerArrangement* in;
+        int32 nIn;
+        SpeakerArrangement* out;
+        int32 nOut;
+    };
+    const BadArr badCases[] = {
+        {nullptr, 0, nullptr, 0}, {&st, 0, &st, 1},      {&st, 1, &st, 0},
+        {&mono, 1, &st, 1},       {&st, 1, &mono, 1},    {&multi, 1, &multi, 1},
+        {twoSt, 2, twoSt, 2},     {nullptr, 1, &st, 1},  {&st, 1, nullptr, 1},
+        {&st, -1, &st, 1},
+    };
+    bool badAllFailed = true;
+    bool unchangedAfterBad = true;
+    auto isStereoBus = [&] (BusDirection dir) {
+        SpeakerArrangement arr {};
+        BusInfo bi {};
+        return proc->getBusArrangement (dir, 0, arr) == kResultTrue && arr == SpeakerArr::kStereo &&
+               comp->getBusInfo (kAudio, dir, 0, bi) == kResultOk && bi.channelCount == 2;
+    };
+    for (const auto& bc : badCases)
+    {
+        const tresult r = proc->setBusArrangements (bc.in, bc.nIn, bc.out, bc.nOut);
+        if (r == kResultOk || r == kResultTrue)
+            badAllFailed = false;
+        if (! isStereoBus (kInput) || ! isStereoBus (kOutput) ||
+            comp->getBusCount (kAudio, kInput) != 1 || comp->getBusCount (kAudio, kOutput) != 1)
+            unchangedAfterBad = false;
+    }
+    check (badAllFailed, "T13: non-stereo and 0-bus setBusArrangements all return failure");
+    check (unchangedAfterBad, "T13: rejected bus arrangements leave buses unchanged and queries consistent");
+    const tresult goodArr = proc->setBusArrangements (&st, 1, &st, 1);
+    check ((goodArr == kResultOk || goodArr == kResultTrue) && isStereoBus (kInput) && isStereoBus (kOutput),
+           "T13: stereo setBusArrangements accepted and getBusArrangement matches");
+
+    comp->setActive (true);
+    RunAudioPrecision<float> (comp, proc, false);
+    RunAudioPrecision<double> (comp, proc, true);
+    comp->setActive (false);
+
+    check (comp->setState (nullptr) != kResultOk && comp->getState (nullptr) != kResultOk,
+           "T13: setState(nullptr)/getState(nullptr) return failure codes");
+    MemStream exported;
+    check (comp->getState (&exported) == kResultOk && exported.bytes.size () >= 60,
+           "T13: windowless getState writes versioned record");
+    MemStream viaCtrl;
+    check (ctrl && ctrl->getState (&viaCtrl) == kResultOk && viaCtrl.bytes == exported.bytes,
+           "T13: IEditController::getState matches IComponent::getState bytes");
+
+    auto roundTrip = [&] (const std::vector<uint8_t>& b) {
+        MemStream ms (b);
+        return comp->setState (&ms);
+    };
+    check (roundTrip (exported.bytes) == kResultOk, "T13: valid exported state imports via IComponent::setState");
+    if (ctrl)
+    {
+        MemStream ms1 (exported.bytes);
+        check (ctrl->setComponentState (&ms1) == kResultOk,
+               "T13: IEditController::setComponentState imports state");
+        MemStream ms2 (exported.bytes);
+        check (ctrl->setState (&ms2) == kResultOk, "T13: IEditController::setState imports state");
+    }
+    MemStream emptyStream;
+    check (comp->setState (&emptyStream) != kResultOk, "T13: zero-byte empty stream rejected");
+
+    int truncRejected = 0, truncTotal = 0;
+    const size_t full = exported.bytes.size ();
+    const size_t cuts[] = {1, 3, 4, 7, 12, 20, 40, 51, 52, 55, full / 2, full - 1};
+    for (size_t c : cuts)
+        if (c < full)
+        {
+            ++truncTotal;
+            std::vector<uint8_t> sub (exported.bytes.begin (), exported.bytes.begin () + c);
+            if (roundTrip (sub) != kResultOk)
+                ++truncRejected;
+        }
+    check (truncRejected == truncTotal && truncTotal >= 10,
+           "T13: all truncated state streams rejected (short read with kResultOk also caught)");
+
+    auto mutated = [&] (size_t idx, uint8_t val) {
+        std::vector<uint8_t> b = exported.bytes;
+        b[idx] = val;
+        return b;
+    };
+    check (roundTrip (mutated (4, 99)) != kResultOk && roundTrip (mutated (0, 0xFF)) != kResultOk &&
+               roundTrip (mutated (8, 0x80)) != kResultOk && roundTrip (mutated (52, 0xFF)) != kResultOk,
+           "T13: wrong version/magic/reserved flags/oversize string length rejected");
+
+    MemStream writeLimited;
+    writeLimited.maxWriteBytes = 10;
+    check (comp->getState (&writeLimited) != kResultOk,
+           "T13: short write reported with kResultOk is still treated as failure");
+    MemStream writeFail;
+    writeFail.failWrite = true;
+    check (comp->getState (&writeFail) != kResultOk, "T13: failing stream write returns error");
+    MemStream readFail (exported.bytes);
+    readFail.failReadAt = 20;
+    check (comp->setState (&readFail) != kResultOk, "T13: failing stream read returns error");
+
+    MemStream afterAll;
+    check (comp->getState (&afterAll) == kResultOk && afterAll.bytes == exported.bytes,
+           "T13: failed state imports leave existing state unchanged");
+}
+
 } // namespace
 
 int main (int argc, char** argv)
@@ -51,7 +421,7 @@ int main (int argc, char** argv)
     std::printf ("[probe] loading %s\n", path);
 
     HMODULE mod = LoadLibraryA (path);
-    if (!mod)
+    if (! mod)
     {
         std::printf ("  FAIL  LoadLibrary error %lu\n", GetLastError ());
         return 1;
@@ -63,7 +433,7 @@ int main (int argc, char** argv)
     std::printf ("[probe] exports: InitDll=%p ExitDll=%p GetPluginFactory=%p\n",
                  reinterpret_cast<void*> (initDll), reinterpret_cast<void*> (exitDll),
                  reinterpret_cast<void*> (getFactory));
-    if (!initDll || !exitDll || !getFactory)
+    if (! initDll || ! exitDll || ! getFactory)
     {
         std::printf ("  FAIL  missing entry point(s)\n");
         return 2;
@@ -73,7 +443,7 @@ int main (int argc, char** argv)
 
     IPluginFactory* factory = getFactory ();
     check (factory != nullptr, "GetPluginFactory() != null");
-    if (!factory)
+    if (! factory)
         return 3;
 
     IPluginFactory2* factory2 = nullptr;
@@ -117,7 +487,7 @@ int main (int argc, char** argv)
         }
     }
     check (foundAudioClass, "found an audio effect class");
-    if (!foundAudioClass)
+    if (! foundAudioClass)
         return 4;
 
     // Fixed identity (AGENTS.md "身份信息（勿改）"): hosts cache plugins by UID and name.
@@ -138,7 +508,7 @@ int main (int argc, char** argv)
     std::printf ("[probe] createInstance(IComponent) hr=0x%X ptr=%p\n", static_cast<unsigned> (r),
                  static_cast<void*> (comp));
     check (r == kResultOk && comp != nullptr, "createInstance returned IComponent");
-    if (!comp)
+    if (! comp)
         return 5;
 
     r = comp->initialize (nullptr);
@@ -235,6 +605,7 @@ int main (int argc, char** argv)
         delete[] inBus.channelBuffers32;
         delete[] outBus.channelBuffers32;
         comp->setActive (false);
+        RunT13Windowless (comp, proc, ctrl);
         proc->release ();
     }
 

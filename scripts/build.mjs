@@ -113,6 +113,7 @@ const uiSources = ['fonts', 'drag', 'nativeui', 'editor'].map((n) =>
 
 const pluginSources = [
   path.join(repo, 'src', 'plugin', 'netmusic.cpp'),
+  path.join(repo, 'src', 'plugin', 'projectstate.cpp'),
   path.join(repo, 'src', 'plugin', 'netmusicentry.cpp'),
   ...uiSources,
   ...netSources,
