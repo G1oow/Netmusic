@@ -11,6 +11,8 @@ namespace Netmusic::Netease {
 namespace {
 
 constexpr const wchar_t* kPublicBase = L"https://music.163.com";
+// QR key fetch / status poll receive timeout (converged: closing the drawer must not wait 30 s).
+constexpr int kQrReceiveTimeoutMs = 10000;
 
 bool IsLoopbackBase (const std::wstring& url)
 {
@@ -294,7 +296,7 @@ std::wstring Track::ArtistsText () const
     return s;
 }
 
-ParseResult ParseShareText (const std::wstring& text)
+ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* cancel)
 {
     ParseResult res;
     const std::wstring trimmed = Text::Trim (text);
@@ -315,9 +317,14 @@ ParseResult ParseShareText (const std::wstring& text)
         }
         if (IsShortLink (url))
         {
+            if (cancel && cancel->Cancelled ())
+            {
+                res.error = L"已取消";
+                return res;
+            }
             const std::wstring headers = L"User-Agent: " + Http::UserAgent () + L"\r\nAccept: */*\r\n";
             std::wstring err;
-            const std::wstring finalUrl = Http::ResolveFinalUrl (url, headers, &err);
+            const std::wstring finalUrl = Http::ResolveFinalUrl (url, headers, &err, cancel);
             if (finalUrl.empty ())
             {
                 res.error = L"短链解析失败：" + (err.empty () ? url : err);
@@ -379,14 +386,20 @@ std::wstring ApiHeaders (const Config& config)
     return h;
 }
 
-bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring& error)
+bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring& error,
+                 const Http::CancelToken* cancel)
 {
     const std::wstring idText = std::to_wstring (songId);
     const std::string payload =
         "{\"ids\":[" + std::to_string (songId) + "],\"c\":" + Json::Quote ("[{\"id\":" + std::to_string (songId) + "}]") + "}";
 
     Http::Result r = Http::PostForm (ApiBase () + L"/weapi/v3/song/detail", ApiHeaders (config),
-                                     Weapi::EncryptRequest (payload), 2u << 20);
+                                     Weapi::EncryptRequest (payload), 2u << 20, cancel);
+    if (r.cancelled)
+    {
+        error = L"已取消";
+        return false;
+    }
     if (r.ok)
     {
         Json::Value root;
@@ -400,9 +413,19 @@ bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring&
     }
 
     // Legacy endpoint fallback.
+    if (cancel && cancel->Cancelled ())
+    {
+        error = L"已取消";
+        return false;
+    }
     Http::Result r2 = Http::Get (ApiBase () + L"/api/song/detail/?id=" + idText + L"&ids=%5B" + idText +
                                      L"%5D",
-                                 ApiHeaders (config), 2u << 20);
+                                 ApiHeaders (config), 2u << 20, true, cancel);
+    if (r2.cancelled)
+    {
+        error = L"已取消";
+        return false;
+    }
     if (r2.ok)
     {
         Json::Value root;
@@ -421,13 +444,19 @@ bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring&
     return false;
 }
 
-bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::wstring& error)
+bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::wstring& error,
+               const Http::CancelToken* cancel)
 {
     const std::wstring idText = std::to_wstring (songId);
     const std::string payload = "{\"ids\":[" + std::to_string (songId) + "],\"br\":" + std::to_string (br) + "}";
 
     Http::Result r = Http::PostForm (ApiBase () + L"/weapi/song/enhance/player/url", ApiHeaders (config),
-                                     Weapi::EncryptRequest (payload), 1u << 20);
+                                     Weapi::EncryptRequest (payload), 1u << 20, cancel);
+    if (r.cancelled)
+    {
+        error = L"已取消";
+        return false;
+    }
     if (r.ok)
     {
         Json::Value root;
@@ -435,9 +464,19 @@ bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::
             return true;
     }
 
+    if (cancel && cancel->Cancelled ())
+    {
+        error = L"已取消";
+        return false;
+    }
     Http::Result r2 = Http::Get (ApiBase () + L"/api/song/enhance/player/url?ids=%5B" + idText + L"%5D&br=" +
                                      std::to_wstring (br),
-                                 ApiHeaders (config), 1u << 20);
+                                 ApiHeaders (config), 1u << 20, true, cancel);
+    if (r2.cancelled)
+    {
+        error = L"已取消";
+        return false;
+    }
     if (r2.ok)
     {
         Json::Value root;
@@ -457,11 +496,17 @@ std::wstring QrLoginUrl (const std::wstring& unikey)
     return std::wstring (kPublicBase) + L"/login?codekey=" + Text::Trim (unikey);
 }
 
-QrKey FetchQrKey ()
+QrKey FetchQrKey (const Http::CancelToken* cancel)
 {
     QrKey out;
     Http::Result r = Http::PostForm (ApiBase () + L"/api/login/qrcode/unikey", QrHeaders (), "type=1",
-                                     64u << 10);
+                                     64u << 10, cancel, kQrReceiveTimeoutMs);
+    if (r.cancelled)
+    {
+        out.cancelled = true;
+        out.error = L"已取消";
+        return out;
+    }
     if (! r.ok)
     {
         out.error = L"请求二维码接口失败：" + (r.error.empty () ? std::wstring (L"网络异常") : r.error);
@@ -495,7 +540,7 @@ QrKey FetchQrKey ()
     return out;
 }
 
-QrCheck CheckQrLogin (const std::wstring& unikey)
+QrCheck CheckQrLogin (const std::wstring& unikey, const Http::CancelToken* cancel)
 {
     QrCheck out;
     if (Text::Trim (unikey).empty ())
@@ -505,7 +550,13 @@ QrCheck CheckQrLogin (const std::wstring& unikey)
     }
     const std::string formBody = "key=" + Weapi::EncodeURIComponent (Text::ToUtf8 (unikey)) + "&type=1";
     Http::Result r = Http::PostForm (ApiBase () + L"/api/login/qrcode/client/login", QrHeaders (),
-                                     formBody, 64u << 10);
+                                     formBody, 64u << 10, cancel, kQrReceiveTimeoutMs);
+    if (r.cancelled)
+    {
+        out.cancelled = true;
+        out.message = L"已取消";
+        return out;
+    }
     if (! r.ok)
     {
         out.message = L"请求登录状态失败：" + (r.error.empty () ? std::wstring (L"网络异常") : r.error);

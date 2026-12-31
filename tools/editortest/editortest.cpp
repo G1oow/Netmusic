@@ -60,6 +60,7 @@ constexpr UINT kMsgDragDeferBegin = WM_APP + 0x6D;
 constexpr UINT kMsgDragDeferFinish = WM_APP + 0x6E;
 constexpr UINT kMsgPostFailTest = WM_APP + 0x6F;
 constexpr UINT kMsgCoverTest = WM_APP + 0x70;
+constexpr UINT kMsgCancelTest = WM_APP + 0x71;
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -1931,6 +1932,315 @@ int main ()
                 DestroyWindow (dragHost);
         }
         std::filesystem::remove_all (faultDir, ec);
+
+        // ---- T03: request-level cancellation, converged timeouts, bounded teardown ----
+        {
+            auto jsonResponse = [] (const std::string& body) {
+                TestHttp::Response r;
+                r.status = 200;
+                r.body = body;
+                return r;
+            };
+            TestHttp::Response hangResp;
+            hangResp.hang = true;
+
+            const std::string detailBody =
+                "{\"songs\":[{\"id\":778899,\"name\":\"T03 Cancel Song\",\"ar\":[{\"name\":\"T03 Artist\"}],"
+                "\"al\":{\"name\":\"T03 Album\",\"picUrl\":\"\"},\"dt\":180000,\"fee\":0}],\"code\":200}";
+            const std::string keyBody = "{\"code\":200,\"unikey\":\"4aa71c2e-506e-45d6-8251-a93bbaf70277\"}";
+
+            // Server 1: first detail request hangs, the second succeeds; first QR poll hangs,
+            // the next one reports 801 (waiting).
+            TestHttp::Server seq;
+            const bool seqOk = seq.Start ();
+            check (seqOk, "T03: sequence API server started");
+            if (seqOk)
+            {
+                const std::string urlBody =
+                    "{\"code\":200,\"data\":[{\"id\":778899,\"url\":\"" + WideToUtf8 (seq.BaseUrl ()) +
+                    "/t03/audio.mp3\",\"br\":128000,\"type\":\"mp3\",\"size\":12,\"md5\":\"\","
+                    "\"code\":200}]}";
+                seq.RouteSequence ("/weapi/v3/song/detail", {hangResp, jsonResponse (detailBody)});
+                seq.RouteSequence ("/api/song/detail", {hangResp, jsonResponse (detailBody)});
+                seq.Route ("/weapi/song/enhance/player/url", jsonResponse (urlBody));
+                seq.Route ("/api/song/enhance/player/url", jsonResponse (urlBody));
+                seq.Route ("/api/login/qrcode/unikey", jsonResponse (keyBody));
+                TestHttp::Response waiting;
+                waiting.status = 200;
+                waiting.body = "{\"code\":801,\"message\":\"waiting\"}";
+                seq.RouteSequence ("/api/login/qrcode/client/login", {hangResp, waiting});
+                TestHttp::Response audio;
+                audio.contentType = "audio/mpeg";
+                audio.body = std::string (12, 'A');
+                seq.Route ("/t03/audio.mp3", audio);
+            }
+            // Server 2: every route hangs; used for editing-window teardown latency.
+            TestHttp::Server hang;
+            const bool hangOk = hang.Start ();
+            check (hangOk, "T03: hanging API server started");
+            if (hangOk)
+            {
+                hang.Route ("/weapi/v3/song/detail", hangResp);
+                hang.Route ("/api/song/detail", hangResp);
+                hang.Route ("/weapi/song/enhance/player/url", hangResp);
+                hang.Route ("/api/song/enhance/player/url", hangResp);
+                hang.Route ("/t03/cover.png", hangResp);
+                hang.Route ("/api/login/qrcode/unikey", jsonResponse (keyBody));
+                hang.Route ("/api/login/qrcode/client/login", hangResp);
+            }
+            auto setApiBase = [&] (const std::wstring& base) {
+                if (base.empty ())
+                    SetEnvironmentVariableW (L"NETMUSIC_API_BASE", nullptr);
+                else
+                    SetEnvironmentVariableW (L"NETMUSIC_API_BASE", base.c_str ());
+            };
+            auto requestCount = [] (TestHttp::Server& s, const std::string& prefix) {
+                size_t n = 0;
+                for (const auto& req : s.Requests ())
+                    if (req.target.compare (0, prefix.size (), prefix) == 0)
+                        ++n;
+                return n;
+            };
+            wchar_t prevApiT03[2048] {};
+            const DWORD prevApiT03Len = GetEnvironmentVariableW (L"NETMUSIC_API_BASE", prevApiT03, 2048);
+            const bool hadPrevApiT03 = prevApiT03Len > 0 && prevApiT03Len < 2048;
+            const std::wstring prevApiT03Value =
+                hadPrevApiT03 ? std::wstring (prevApiT03, prevApiT03Len) : std::wstring ();
+
+            // Pre-create the cached audio so the post-cancel resolve succeeds without a download.
+            const std::filesystem::path t03Audio =
+                sandbox.cacheDir / L"778899" / L"T03 Artist - T03 Cancel Song.mp3";
+            std::filesystem::create_directories (t03Audio.parent_path (), ec);
+            WriteTextFile (t03Audio, std::string (12, 'A'));
+
+            if (seqOk && hangOk)
+            {
+                setApiBase (seq.BaseUrl ());
+
+                // 1) Resolve hangs on the detail endpoint; cancelling settles quickly and a new
+                //    resolve afterwards completes (stale results are dropped by generation token).
+                SetWindowTextW (children.linkEdit, L"https://music.163.com/song?id=778899");
+                size_t c0 = readLog ().size ();
+                const size_t detailBefore = requestCount (seq, "/weapi/v3/song/detail");
+                SendMessageW (children.host, kMsgLinkEnter, 0, 0);
+                check (waitLog (c0, "event=resolve-start", 2000), "T03: resolve started against local API");
+                const bool detailReq = PumpUntil (
+                    [&] () { return requestCount (seq, "/weapi/v3/song/detail") > detailBefore; }, 4000);
+                check (detailReq, "T03: detail request reached the hanging route");
+                const ULONGLONG cancelT0 = GetTickCount64 ();
+                SendMessageW (children.host, kMsgCancelTest, 0, 0);
+                const bool settled = waitLog (c0, "event=fetchResult ok=0", 3000);
+                const ULONGLONG cancelMs = GetTickCount64 () - cancelT0;
+                check (settled, "T03: cancel settles while the detail request hangs");
+                check (cancelMs < 3000, "T03: cancel latency during a hung request is under 3 s");
+                std::printf ("[editortest] T03 cancel-resolve ms=%llu\n",
+                             static_cast<unsigned long long> (cancelMs));
+                check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
+                       "T03: no payload leak after cancelling resolve");
+
+                size_t c1 = readLog ().size ();
+                SendMessageW (children.host, kMsgLinkEnter, 0, 0);
+                check (waitLog (c1, "event=fetchResult ok=1", 5000),
+                       "T03: a new resolve completes after the hung request was cancelled");
+
+                // 2) QR polling hangs; closing the drawer only signals cancellation (UI stays
+                //    responsive), then a new QR attempt succeeds with the next poll response.
+                const size_t q0 = readLog ().size ();
+                SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+                PumpFor (350);
+                const size_t pollBefore = requestCount (seq, "/api/login/qrcode/client/login");
+                SendMessageW (children.host, kMsgQrStart, 0, 0);
+                check (waitLog (q0, "event=qr-key ok=1", 5000), "T03: QR key fetched from local API");
+                const bool pollReq = PumpUntil (
+                    [&] () { return requestCount (seq, "/api/login/qrcode/client/login") > pollBefore; }, 4000);
+                check (pollReq, "T03: QR poll reached the hanging route");
+                const ULONGLONG drawerT0 = GetTickCount64 ();
+                SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+                const ULONGLONG drawerMs = GetTickCount64 () - drawerT0;
+                check (drawerMs < 3000, "T03: closing the drawer during a hung QR poll is under 3 s");
+                std::printf ("[editortest] T03 close-drawer ms=%llu\n",
+                             static_cast<unsigned long long> (drawerMs));
+                check (logSince (q0).find ("event=qr-cancel") != std::string::npos,
+                       "T03: closing the drawer cancels the QR attempt");
+                PumpFor (300);
+                const size_t q1 = readLog ().size ();
+                SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+                PumpFor (350);
+                SendMessageW (children.host, kMsgQrStart, 0, 0);
+                check (waitLog (q1, "event=qr-key ok=1", 5000),
+                       "T03: a new QR attempt fetches a key after cancellation");
+                check (waitLog (q1, "event=qr-status code=801", 6000),
+                       "T03: the new QR attempt gets a poll result (old task result dropped)");
+                SendMessageW (children.host, kMsgQrTest, 0, 0);
+                SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+                PumpFor (450);
+
+                // 3) Editor teardown while HTTP work hangs stays under 3 s.
+                setApiBase (hang.BaseUrl ());
+                auto openHangHost = [&] (HWND& host, IComponent*& comp, IEditController*& ctrl,
+                                         IPlugView*& view, ChildInfo& info) -> bool {
+                    host = CreateWindowExW (0, L"NetmusicEditorTestHost", L"Netmusic T03 hang host",
+                                            WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600,
+                                            nullptr, nullptr, GetModuleHandleW (nullptr), nullptr);
+                    if (! host || ! openAuxView (host, comp, ctrl, view))
+                        return false;
+                    info = ChildInfo {};
+                    for (int i = 0; i < 60 && ! info.host; ++i)
+                    {
+                        PumpFor (30);
+                        info = CollectChildren (host);
+                    }
+                    return info.host != nullptr;
+                };
+                auto closeHangHost = [&] (HWND& host, IComponent*& comp, IEditController*& ctrl, IPlugView*& view) {
+                    if (view)
+                    {
+                        view->release ();
+                        view = nullptr;
+                    }
+                    if (ctrl)
+                    {
+                        ctrl->release ();
+                        ctrl = nullptr;
+                    }
+                    if (comp)
+                    {
+                        comp->terminate ();
+                        comp->release ();
+                        comp = nullptr;
+                    }
+                    if (host)
+                    {
+                        DestroyWindow (host);
+                        host = nullptr;
+                    }
+                };
+
+                // 3a) removed() while the detail request hangs.
+                {
+                    HWND h = nullptr;
+                    IComponent* hComp = nullptr;
+                    IEditController* hCtrl = nullptr;
+                    IPlugView* hView = nullptr;
+                    ChildInfo info {};
+                    const bool opened = openHangHost (h, hComp, hCtrl, hView, info);
+                    check (opened, "T03 hang host: editor view attached");
+                    if (opened)
+                    {
+                        const size_t h0 = readLog ().size ();
+                        const size_t detailBefore3 = requestCount (hang, "/weapi/v3/song/detail");
+                        if (info.linkEdit)
+                            SetWindowTextW (info.linkEdit, L"https://music.163.com/song?id=778899");
+                        SendMessageW (info.host, kMsgLinkEnter, 0, 0);
+                        check (waitLog (h0, "event=resolve-start", 2000), "T03 hang host: resolve started");
+                        const bool hungReq = PumpUntil (
+                            [&] () { return requestCount (hang, "/weapi/v3/song/detail") > detailBefore3; }, 4000);
+                        check (hungReq, "T03 hang host: hung detail request in flight");
+                        const ULONGLONG remT0 = GetTickCount64 ();
+                        const Steinberg::tresult rem = hView->removed ();
+                        const ULONGLONG remMs = GetTickCount64 () - remT0;
+                        check (rem == kResultOk, "T03 hang host: removed() returns ok during hung resolve");
+                        check (remMs < 3000, "T03 hang host: closing the editor during a hung resolve is under 3 s");
+                        std::printf ("[editortest] T03 close-editor ms=%llu\n",
+                                     static_cast<unsigned long long> (remMs));
+                        check (logSince (h0).find ("event=detached") != std::string::npos,
+                               "T03 hang host: teardown completed (detached logged)");
+                        check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
+                               "T03 hang host: no payload leak after closing during hung resolve");
+                    }
+                    closeHangHost (h, hComp, hCtrl, hView);
+                }
+
+                // 3b) cascade DestroyWindow while QR polling hangs.
+                {
+                    HWND h = nullptr;
+                    IComponent* hComp = nullptr;
+                    IEditController* hCtrl = nullptr;
+                    IPlugView* hView = nullptr;
+                    ChildInfo info {};
+                    const bool opened = openHangHost (h, hComp, hCtrl, hView, info);
+                    check (opened, "T03 QR hang host: editor view attached");
+                    if (opened)
+                    {
+                        const size_t h0 = readLog ().size ();
+                        SendMessageW (info.host, kMsgOpenSettings, 1, 0);
+                        PumpFor (350);
+                        const size_t pollBefore3 = requestCount (hang, "/api/login/qrcode/client/login");
+                        SendMessageW (info.host, kMsgQrStart, 0, 0);
+                        check (waitLog (h0, "event=qr-key ok=1", 5000), "T03 QR hang host: QR key fetched");
+                        const bool hungPoll = PumpUntil (
+                            [&] () { return requestCount (hang, "/api/login/qrcode/client/login") > pollBefore3; }, 4000);
+                        check (hungPoll, "T03 QR hang host: hung QR poll in flight");
+                        const ULONGLONG killT0 = GetTickCount64 ();
+                        DestroyWindow (h);
+                        h = nullptr;
+                        const ULONGLONG killMs = GetTickCount64 () - killT0;
+                        check (killMs < 3000, "T03 QR hang host: closing the editor during a hung QR poll is under 3 s");
+                        std::printf ("[editortest] T03 close-editor-qr ms=%llu\n",
+                                     static_cast<unsigned long long> (killMs));
+                        check (hView->removed () == kResultOk,
+                               "T03 QR hang host: removed() after cascade teardown returns ok");
+                        check (logSince (h0).find ("event=shutdown") != std::string::npos,
+                               "T03 QR hang host: shutdown completed");
+                    }
+                    closeHangHost (h, hComp, hCtrl, hView);
+                }
+
+                // 3c) cover download hangs: teardown still bounded by request cancellation.
+                {
+                    HWND h = nullptr;
+                    IComponent* hComp = nullptr;
+                    IEditController* hCtrl = nullptr;
+                    IPlugView* hView = nullptr;
+                    ChildInfo info {};
+                    const bool opened = openHangHost (h, hComp, hCtrl, hView, info);
+                    check (opened, "T03 cover hang host: editor view attached");
+                    if (opened)
+                    {
+                        const size_t h0 = readLog ().size ();
+                        const std::wstring coverUrl = hang.BaseUrl () + L"/t03/cover.png";
+                        const size_t coverBefore = requestCount (hang, "/t03/cover.png");
+                        SendMessageW (info.host, kMsgCoverTest, 0, reinterpret_cast<LPARAM> (coverUrl.c_str ()));
+                        const bool hungCover = PumpUntil (
+                            [&] () { return requestCount (hang, "/t03/cover.png") > coverBefore; }, 4000);
+                        check (hungCover, "T03 cover hang host: hung cover request in flight");
+                        const ULONGLONG remT0 = GetTickCount64 ();
+                        const Steinberg::tresult rem = hView->removed ();
+                        const ULONGLONG remMs = GetTickCount64 () - remT0;
+                        check (rem == kResultOk, "T03 cover hang host: removed() returns ok");
+                        check (remMs < 3000, "T03 cover hang host: closing the editor during a hung cover is under 3 s");
+                        std::printf ("[editortest] T03 close-editor-cover ms=%llu\n",
+                                     static_cast<unsigned long long> (remMs));
+                        check (logSince (h0).find ("event=detached") != std::string::npos,
+                               "T03 cover hang host: teardown completed");
+                    }
+                    closeHangHost (h, hComp, hCtrl, hView);
+                }
+                // 4) Stress: repeated start + cancel of hung requests must not crash or leak.
+                SetWindowTextW (children.linkEdit, L"https://music.163.com/song?id=778899");
+                for (int burst = 0; burst < 6; ++burst)
+                {
+                    const size_t s0 = readLog ().size ();
+                    SendMessageW (children.host, kMsgLinkEnter, 0, 0);
+                    PumpFor (15 + burst * 5);
+                    SendMessageW (children.host, kMsgCancelTest, 0, 0);
+                    PumpUntil (
+                        [&] () { return logSince (s0).find ("event=fetchResult") != std::string::npos; }, 4000);
+                }
+                PumpFor (150);
+                check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
+                       "T03: no payload leak after repeated cancel stress");
+                SetWindowTextW (children.linkEdit, L"");
+            }
+
+            if (hadPrevApiT03)
+                setApiBase (prevApiT03Value);
+            else
+                setApiBase (std::wstring ());
+            std::filesystem::remove_all (t03Audio.parent_path (), ec);
+            seq.Stop ();
+            hang.Stop ();
+        }
     }
 
     check (view->removed () == kResultOk, "view->removed()");

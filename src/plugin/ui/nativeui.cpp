@@ -21,7 +21,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -51,7 +53,7 @@ constexpr UINT kMsgZoom = WM_APP + 0x64;
 constexpr UINT kMsgLinkEnter = WM_APP + 0x65;
 constexpr UINT kMsgPage = WM_APP + 0x66;      // test hook: wp = page index (0 = parse, 1 = beat)
 constexpr UINT kMsgBeatTest = WM_APP + 0x67;  // test hook: wp=1 -> track from lp (audio path) + analyze
-constexpr UINT kMsgQr = WM_APP + 0x68;      // worker -> UI: QR login key/status payload (QrMsg*)
+constexpr UINT kMsgQr = WM_APP + 0x68;      // worker -> UI: QR wake-up (lp = 0) or test payload (QrMsg*)
 constexpr UINT kMsgQrTest = WM_APP + 0x69;  // test hook: wp = QR scenario (0..5), lp = optional text
 constexpr UINT kMsgFaultTest = WM_APP + 0x6A; // test hook: wp = site*10 + kind (1 std, 2 unknown); site 5 = UI dispatch
 constexpr UINT kMsgQrStart = WM_APP + 0x6B;   // test hook: start the real QR login thread
@@ -59,7 +61,8 @@ constexpr UINT kMsgMsgStats = WM_APP + 0x6C;  // test hook: live posted-message 
 constexpr UINT kMsgDragDeferBegin = WM_APP + 0x6D; // test hook: simulate an active OLE drag modal loop
 constexpr UINT kMsgDragDeferFinish = WM_APP + 0x6E; // test hook: finish the simulated drag and run deferred teardown
 constexpr UINT kMsgPostFailTest = WM_APP + 0x6F;   // test hook: force a worker/QR post failure (lp = target HWND, 0 = null)
-constexpr UINT kMsgCoverTest = WM_APP + 0x70;      // test hook: start the cover thread with a synthetic URL
+constexpr UINT kMsgCoverTest = WM_APP + 0x70;      // test hook: start the cover thread (lp = optional URL)
+constexpr UINT kMsgCancelTest = WM_APP + 0x71;     // test hook: trigger the cancel button action
 constexpr UINT_PTR kTimerDrawer = 1;
 constexpr UINT_PTR kTimerProgress = 2;
 constexpr UINT_PTR kTimerSync = 3;
@@ -1152,7 +1155,7 @@ enum class QrMsgKind
     Status,
 };
 
-// Worker-thread message for the QR login flow (posted with kMsgQr; deleted by the UI thread).
+// Message produced by the QR login thread (queued in its QrContext, consumed on the UI thread).
 struct QrMsg
 {
     QrMsgKind kind = QrMsgKind::Key;
@@ -1160,6 +1163,7 @@ struct QrMsg
     bool ok = false;
     std::wstring key;
     std::wstring error;
+    std::wstring exceptionKind; // non-empty when the thread caught an exception (std / unknown)
     Netease::QrCheck check;
 };
 
@@ -1208,6 +1212,80 @@ struct QrMsgDeleter
 };
 using WorkerMsgOwner = std::unique_ptr<WorkerMsg, WorkerMsgDeleter>;
 using QrMsgOwner = std::unique_ptr<QrMsg, QrMsgDeleter>;
+
+// Shared state of one QR login attempt. The worker thread only touches this context (plus a
+// raw HWND for wake-up posts), never the Impl, so it may safely outlive the UI while the UI
+// closes the drawer, starts a new attempt or is destroyed. Results are queued here and
+// drained on the UI thread; each message carries the attempt generation token.
+struct QrContext
+{
+    HWND target = nullptr;
+    uint64_t token = 0;
+    Http::CancelToken cancel;
+    std::mutex mutex;
+    std::condition_variable doneCv;
+    std::atomic<bool> finished {false};
+    std::vector<QrMsg*> pending;
+    std::thread thread;
+
+    ~QrContext ()
+    {
+        std::vector<QrMsg*> leftover;
+        {
+            std::lock_guard<std::mutex> lk (mutex);
+            leftover.swap (pending);
+        }
+        for (QrMsg* m : leftover)
+            FreeQrMsg (m);
+        if (thread.joinable ())
+            thread.detach ();
+    }
+
+    void Push (QrMsg* m)
+    {
+        if (! m)
+            return;
+        {
+            std::lock_guard<std::mutex> lk (mutex);
+            pending.push_back (m);
+        }
+        if (target)
+            PostMessageW (target, kMsgQr, 0, 0);
+    }
+
+    std::vector<QrMsg*> TakePending ()
+    {
+        std::vector<QrMsg*> out;
+        std::lock_guard<std::mutex> lk (mutex);
+        out.swap (pending);
+        return out;
+    }
+
+    void MarkFinished ()
+    {
+        finished.store (true);
+        doneCv.notify_all ();
+    }
+
+    // Waits for the worker to exit; abortToken lets a newer attempt bail out early.
+    bool WaitFinished (int timeoutMs, const Http::CancelToken* abortToken)
+    {
+        std::unique_lock<std::mutex> lk (mutex);
+        const auto deadline = std::chrono::steady_clock::now () + std::chrono::milliseconds (timeoutMs);
+        while (! finished.load ())
+        {
+            if (abortToken && abortToken->Cancelled ())
+                return false;
+            const auto now = std::chrono::steady_clock::now ();
+            if (now >= deadline)
+                break;
+            const auto left = deadline - now;
+            const auto slice = left < std::chrono::milliseconds (50) ? left : std::chrono::milliseconds (50);
+            doneCv.wait_for (lk, slice);
+        }
+        return finished.load ();
+    }
+};
 
 } // namespace
 
@@ -1271,7 +1349,7 @@ struct NativeUi::Impl
     // True while StartDrag's DoDragDrop modal loop is on the stack (may touch members after it
     // returns). Destroy()/removed() must defer until the drag finishes and writes state back.
     bool oleDragActive_ = false;
-    std::atomic<int> testFault_ {0}; // test-mode fault injection: site*10 + kind
+    static inline std::atomic<int> testFault_ {0}; // test-mode fault injection: site*10 + kind (shared with the QR thread)
     static inline Impl* testDragOwner = nullptr; // test hook only: active simulated drag owner
     UiGraphics gfx;
     ID2D1StrokeStyle* dashStyle = nullptr;
@@ -1298,7 +1376,9 @@ struct NativeUi::Impl
 
     std::wstring footerStatus = L"就绪";
     bool busy = false;
-    std::atomic<bool> cancelFlag {false};
+    std::shared_ptr<Http::CancelToken> resolveCancel;
+    uint64_t resolveToken = 0;
+    std::atomic<uint64_t> resolveTokenLatest {0};
     std::atomic<bool> workerDone {true};
     std::thread worker;
     std::wstring stage;
@@ -1351,6 +1431,7 @@ struct NativeUi::Impl
     uint64_t coverToken = 0;
     std::atomic<uint64_t> coverTokenLatest {0};
     std::thread coverThread;
+    std::shared_ptr<Http::CancelToken> coverCancel;
     std::vector<uint32_t> coverPixels;
     int coverW = 0;
     int coverH = 0;
@@ -1373,7 +1454,7 @@ struct NativeUi::Impl
     std::thread beatThread;
     std::atomic<bool> beatCancel {false};
     double copyBpmUntilSec = 0.0;
-    // QR login state (settings drawer): key request + 2s status polling run on qrThread.
+    // QR login state (settings drawer): key request + 2s status polling run in qrCtx's thread.
     QrState qrState = QrState::Idle;
     std::wstring qrKey;
     std::wstring qrStatus;
@@ -1382,8 +1463,7 @@ struct NativeUi::Impl
     QrCode::Matrix qrMatrix;
     uint64_t qrToken = 0;
     std::atomic<uint64_t> qrTokenLatest {0};
-    std::thread qrThread;
-    std::atomic<bool> qrCancel {false};
+    std::shared_ptr<QrContext> qrCtx; // current QR attempt; the worker holds its own reference
     int qrLoggedCode = 0;
 
     std::wstring cookieHint;
@@ -1636,7 +1716,8 @@ struct NativeUi::Impl
 
     // Test-mode fault injection (armed through kMsgFaultTest). Throws either a standard
     // exception (kind 1) or a non-std value (kind 2) so the thread entry try/catch is exercised.
-    void InjectTestFault (int site)
+    // Static so the QR worker (which holds no Impl pointer) can share the same injection state.
+    static void InjectTestFault (int site)
     {
         if (! Runtime::TestMode ())
             return;
@@ -1650,13 +1731,14 @@ struct NativeUi::Impl
         throw 90210;
     }
 
-    void ReportResolveException (HWND target, const wchar_t* kind) noexcept
+    void ReportResolveException (HWND target, uint64_t token, const wchar_t* kind) noexcept
     {
         try
         {
             Log (std::wstring (L"event=worker-exception site=resolve kind=") + kind);
             WorkerMsgOwner m (NewWorkerMsg ());
             m->kind = WKind::Result;
+            m->token = token;
             m->result.ok = false;
             m->result.errorKind = L"worker";
             m->result.message = L"后台任务发生异常，请重试或查看日志。";
@@ -1698,35 +1780,6 @@ struct NativeUi::Impl
             m->analysisOk = false;
             m->analysisError = L"节拍分析发生异常，请重试。";
             PostWorkerMsg (target, m.release ());
-        }
-        catch (...)
-        {
-        }
-    }
-
-    void ReportQrException (HWND target, uint64_t token, bool keyPhaseDone, const wchar_t* kind) noexcept
-    {
-        try
-        {
-            Log (std::wstring (L"event=worker-exception site=qr kind=") + kind);
-            if (qrTokenLatest.load () != token)
-                return;
-            QrMsgOwner m (NewQrMsg ());
-            m->token = token;
-            if (! keyPhaseDone)
-            {
-                m->kind = QrMsgKind::Key;
-                m->ok = false;
-                m->error = L"获取二维码时发生异常，请重试或改用粘贴 Cookie。";
-            }
-            else
-            {
-                m->kind = QrMsgKind::Status;
-                m->check.status = Netease::QrStatus::Error;
-                m->check.code = -1;
-                m->check.message = L"扫码登录时发生异常，请重试或改用粘贴 Cookie。";
-            }
-            PostQrMsg (target, m.release ());
         }
         catch (...)
         {
@@ -2636,6 +2689,7 @@ struct NativeUi::Impl
     void HideBanner ();
 
     void StartResolve ();
+    void CancelResolve ();
     void PasteLinkAction ();
     void FocusEditAt (HWND ctl, const D2D1_RECT_F& editRect, float x, float y);
     void OnFetchStage (const std::wstring& stageName);
@@ -2665,7 +2719,9 @@ struct NativeUi::Impl
     std::wstring BpmText () const;
     void LogBeatPage ();
     void StartQrLogin ();
-    void StopQrThread ();
+    void StopQrThread (bool waitForExit);
+    static void RunQrThread (std::shared_ptr<QrContext> ctx, std::weak_ptr<QrContext> previous);
+    void DrainQrPending ();
     void ResetQrState ();
     void OnQrMessage (QrMsg* msg);
     void ApplyQrConfirmed (const std::wstring& rawCookie);
@@ -2994,17 +3050,24 @@ void NativeUi::Impl::ShutdownCore (bool destroyWindow)
     const HWND oldWindow = hwnd;
     const bool hadWindow = oldWindow != nullptr && IsWindow (oldWindow) != FALSE;
 
-    // 1. Cancel all background work and unregister the keyboard hook first.
-    cancelFlag = true;
+    // 1. Cancel all background work and unregister the keyboard hook first. HTTP tasks are
+    //    interrupted at the transport level (their blocked WinHTTP handle is closed by the
+    //    cancel token), so the joins below stay bounded.
+    CancelResolve ();
+    if (resolveCancel)
+        resolveCancel->Cancel ();
+    if (coverCancel)
+        coverCancel->Cancel ();
     beatCancel = true;
-    qrCancel = true;
     UninstallKeyboardHook ();
 
     // 2. Join every background thread unconditionally (QR included, even when hwnd is gone).
-    JoinThread (worker);
-    JoinThread (coverThread);
-    JoinThread (beatThread);
-    StopQrThread ();
+    //    The QR thread drops its UI coupling (shared context only) and is detached if it still
+    //    has not exited after the bounded wait.
+    JoinThread (worker, L"resolve");
+    JoinThread (coverThread, L"cover");
+    JoinThread (beatThread, L"beat");
+    StopQrThread (true);
 
     // 3. Window-bound cleanup only while the window handle is still valid; a null handle must
     // never reach KillTimer / window-filtered PeekMessage (that would hit the host's queue).
@@ -3185,35 +3248,43 @@ void NativeUi::Impl::StartResolve ()
     total = 0;
     indeterminate = true;
     cancelPending = false;
-    cancelFlag = false;
+    if (resolveCancel)
+        resolveCancel->Cancel ();
+    ++resolveToken;
+    const uint64_t token = resolveToken;
+    resolveTokenLatest = token;
+    auto cancel = std::make_shared<Http::CancelToken> ();
+    resolveCancel = cancel;
     workerDone = false;
     footerStatus = L"解析中…";
-    JoinThread (worker);
+    JoinThread (worker, L"resolve");
     const Config cfg = config;
     const HWND target = hwnd;
     Log (L"event=resolve-start");
     if (hwnd)
         SetTimer (hwnd, kTimerProgress, 33, nullptr);
-    worker = std::thread ([this, text, cfg, target] () {
+    worker = std::thread ([this, text, cfg, target, token, cancel] () {
         try
         {
             InjectTestFault (1);
             int lastPercent = -2;
             Fetch::Callbacks cb;
-            cb.cancel = &cancelFlag;
-            cb.onStage = [this, target] (const std::wstring& stageName) {
+            cb.cancel = cancel.get ();
+            cb.onStage = [this, target, token] (const std::wstring& stageName) {
                 WorkerMsgOwner m (NewWorkerMsg ());
                 m->kind = WKind::Stage;
+                m->token = token;
                 m->stage = stageName;
                 PostWorkerMsg (target, m.release ());
             };
-            cb.onProgress = [this, target, lastPercent] (uint64_t g, uint64_t t) mutable {
+            cb.onProgress = [this, target, token, lastPercent] (uint64_t g, uint64_t t) mutable {
                 const int pct = t > 0 ? static_cast<int> ((g * 100) / t) : -1;
                 if (pct == lastPercent)
                     return;
                 lastPercent = pct;
                 WorkerMsgOwner m (NewWorkerMsg ());
                 m->kind = WKind::Progress;
+                m->token = token;
                 m->got = g;
                 m->total = t;
                 PostWorkerMsg (target, m.release ());
@@ -3221,19 +3292,30 @@ void NativeUi::Impl::StartResolve ()
             Fetch::Result result = Fetch::Run (text, cfg, cb);
             WorkerMsgOwner m (NewWorkerMsg ());
             m->kind = WKind::Result;
+            m->token = token;
             m->result = std::move (result);
             PostWorkerMsg (target, m.release ());
         }
         catch (const std::exception&)
         {
-            ReportResolveException (target, L"std");
+            ReportResolveException (target, token, L"std");
         }
         catch (...)
         {
-            ReportResolveException (target, L"unknown");
+            ReportResolveException (target, token, L"unknown");
         }
         workerDone = true;
     });
+    InvalidateUi ();
+}
+
+void NativeUi::Impl::CancelResolve ()
+{
+    if (! busy || cancelPending)
+        return;
+    if (resolveCancel)
+        resolveCancel->Cancel ();
+    cancelPending = true;
     InvalidateUi ();
 }
 
@@ -3350,19 +3432,28 @@ void NativeUi::Impl::StartCover ()
     coverToken++;
     const uint64_t token = coverToken;
     coverTokenLatest = token;
-    JoinThread (coverThread);
+    if (coverCancel)
+        coverCancel->Cancel ();
+    JoinThread (coverThread, L"cover");
     if (coverUrl.empty ())
+    {
+        coverCancel.reset ();
         return;
+    }
+    auto cancel = std::make_shared<Http::CancelToken> ();
+    coverCancel = cancel;
     const std::wstring url = coverUrl;
     const HWND target = hwnd;
-    coverThread = std::thread ([this, url, token, target] () {
+    coverThread = std::thread ([this, url, token, target, cancel] () {
         try
         {
             InjectTestFault (3);
             std::vector<uint32_t> pixels;
             int w = 0, h = 0;
             bool ok = false;
-            Http::Result res = Http::Get (url, L"", 8u * 1024u * 1024u, true);
+            Http::Result res = Http::Get (url, L"", 8u * 1024u * 1024u, true, cancel.get ());
+            if (res.cancelled || cancel->Cancelled ())
+                return;
             if (res.ok && ! res.body.empty ())
                 ok = DecodeImageBytes (res.body, pixels, w, h);
             if (coverTokenLatest.load () != token)
@@ -3397,13 +3488,17 @@ void NativeUi::Impl::OnWorker (WorkerMsg* msg)
     switch (msg->kind)
     {
     case WKind::Stage:
-        OnFetchStage (msg->stage);
+        if (msg->token == resolveToken)
+            OnFetchStage (msg->stage);
         break;
     case WKind::Progress:
-        OnFetchProgress (msg->got, msg->total);
+        if (msg->token == resolveToken)
+            OnFetchProgress (msg->got, msg->total);
         break;
     case WKind::Result:
     {
+        if (msg->token != resolveToken)
+            break; // stale result of a cancelled attempt: never overwrite the current state
         Fetch::Result r = std::move (msg->result);
         OnFetchResult (std::move (r));
         break;
@@ -3645,19 +3740,126 @@ void NativeUi::Impl::ResetQrState ()
     qrLoggedCode = 0;
 }
 
-void NativeUi::Impl::StopQrThread ()
+void NativeUi::Impl::StopQrThread (bool waitForExit)
 {
-    qrCancel = true;
+    std::shared_ptr<QrContext> ctx = std::move (qrCtx);
+    qrCtx.reset ();
     qrToken++;
     qrTokenLatest = qrToken;
-    JoinThread (qrThread);
+    if (! ctx)
+        return;
+    ctx->cancel.Cancel ();
+    if (ctx->finished.load ())
+    {
+        if (ctx->thread.joinable ())
+            ctx->thread.join ();
+        return;
+    }
+    if (waitForExit)
+        ctx->WaitFinished (1500, nullptr);
+    if (ctx->finished.load ())
+    {
+        if (ctx->thread.joinable ())
+            ctx->thread.join ();
+        return;
+    }
+    // The worker only touches its shared context and a raw HWND, so it finishes on its own
+    // after the UI has already moved on; detaching keeps teardown off the UI thread.
+    if (ctx->thread.joinable ())
+        ctx->thread.detach ();
+}
+
+void NativeUi::Impl::RunQrThread (std::shared_ptr<QrContext> ctx, std::weak_ptr<QrContext> previous)
+{
+    bool keyPhaseDone = false;
+    struct FinishGuard
+    {
+        QrContext* ctx;
+        ~FinishGuard () { ctx->MarkFinished (); }
+    } finishGuard {ctx.get ()};
+    auto pushKeyError = [&ctx] (const wchar_t* message, const wchar_t* exceptionKind) {
+        QrMsgOwner m (NewQrMsg ());
+        m->kind = QrMsgKind::Key;
+        m->token = ctx->token;
+        m->ok = false;
+        m->error = message;
+        m->exceptionKind = exceptionKind;
+        ctx->Push (m.release ());
+    };
+    auto pushPollError = [&ctx] (const wchar_t* message, const wchar_t* exceptionKind) {
+        QrMsgOwner m (NewQrMsg ());
+        m->kind = QrMsgKind::Status;
+        m->token = ctx->token;
+        m->check.status = Netease::QrStatus::Error;
+        m->check.code = -1;
+        m->check.message = message;
+        m->exceptionKind = exceptionKind;
+        ctx->Push (m.release ());
+    };
+    try
+    {
+        // A previous attempt may still be winding down: wait for it here in the background
+        // instead of blocking the UI thread when a new QR login starts.
+        if (auto prev = previous.lock ())
+            prev->WaitFinished (3000, &ctx->cancel);
+        if (ctx->cancel.Cancelled ())
+            return;
+        InjectTestFault (4);
+        const Netease::QrKey key = Netease::FetchQrKey (&ctx->cancel);
+        if (key.cancelled || ctx->cancel.Cancelled ())
+            return;
+        {
+            QrMsgOwner first (NewQrMsg ());
+            first->kind = QrMsgKind::Key;
+            first->token = ctx->token;
+            first->ok = key.ok;
+            first->key = key.key;
+            first->error = key.error;
+            ctx->Push (first.release ());
+        }
+        if (! key.ok)
+            return;
+        keyPhaseDone = true;
+        InjectTestFault (6); // test-mode: throw in the polling phase
+        const std::wstring unikey = key.key;
+        while (! ctx->cancel.WaitCancelled (2000))
+        {
+            Netease::QrCheck check = Netease::CheckQrLogin (unikey, &ctx->cancel);
+            if (check.cancelled || ctx->cancel.Cancelled ())
+                return;
+            const Netease::QrStatus pollState = check.status;
+            QrMsgOwner status (NewQrMsg ());
+            status->kind = QrMsgKind::Status;
+            status->token = ctx->token;
+            status->check = std::move (check);
+            ctx->Push (status.release ());
+            if (pollState == Netease::QrStatus::Confirmed || pollState == Netease::QrStatus::Expired ||
+                pollState == Netease::QrStatus::Error)
+                return;
+        }
+    }
+    catch (const std::exception&)
+    {
+        if (keyPhaseDone)
+            pushPollError (L"扫码登录时发生异常，请重试或改用粘贴 Cookie。", L"std");
+        else
+            pushKeyError (L"获取二维码时发生异常，请重试或改用粘贴 Cookie。", L"std");
+    }
+    catch (...)
+    {
+        if (keyPhaseDone)
+            pushPollError (L"扫码登录时发生异常，请重试或改用粘贴 Cookie。", L"unknown");
+        else
+            pushKeyError (L"获取二维码时发生异常，请重试或改用粘贴 Cookie。", L"unknown");
+    }
 }
 
 void NativeUi::Impl::StartQrLogin ()
 {
     if (! settingsOpen || qrState == QrState::Loading || ! hwnd)
         return;
-    StopQrThread ();
+    std::weak_ptr<QrContext> previous = qrCtx;
+    StopQrThread (false);
     qrToken++;
     const uint64_t token = qrToken;
     qrTokenLatest = token;
@@ -3674,60 +3876,28 @@ void NativeUi::Impl::StartQrLogin ()
     if (hwnd)
         InvalidateRect (hwnd, nullptr, FALSE);
     Log (L"event=qr-start");
-    const HWND target = hwnd;
-    qrCancel = false;
-    qrThread = std::thread ([this, token, target] () {
-        bool keyPhaseDone = false;
-        try
-        {
-            InjectTestFault (4);
-            const Netease::QrKey key = Netease::FetchQrKey ();
-            if (qrTokenLatest.load () != token)
-                return;
-            QrMsgOwner first (NewQrMsg ());
-            first->kind = QrMsgKind::Key;
-            first->token = token;
-            first->ok = key.ok;
-            first->key = key.key;
-            first->error = key.error;
-            PostQrMsg (target, first.release ());
-            if (! key.ok)
-                return;
-            keyPhaseDone = true;
-            InjectTestFault (6); // test-mode: throw in the polling phase
-            const std::wstring unikey = key.key;
-            while (! qrCancel.load () && qrTokenLatest.load () == token)
-            {
-                // Sleep in 100 ms slices so closing the drawer or destroying the UI returns promptly.
-                for (int i = 0; i < 20; ++i)
-                {
-                    if (qrCancel.load () || qrTokenLatest.load () != token)
-                        return;
-                    Sleep (100);
-                }
-                Netease::QrCheck check = Netease::CheckQrLogin (unikey);
-                if (qrTokenLatest.load () != token)
-                    return;
-                const Netease::QrStatus pollState = check.status;
-                QrMsgOwner status (NewQrMsg ());
-                status->kind = QrMsgKind::Status;
-                status->token = token;
-                status->check = std::move (check);
-                PostQrMsg (target, status.release ());
-                if (pollState == Netease::QrStatus::Confirmed || pollState == Netease::QrStatus::Expired ||
-                    pollState == Netease::QrStatus::Error)
-                    return;
-            }
-        }
-        catch (const std::exception&)
-        {
-            ReportQrException (target, token, keyPhaseDone, L"std");
-        }
-        catch (...)
-        {
-            ReportQrException (target, token, keyPhaseDone, L"unknown");
-        }
-    });
+    auto ctx = std::make_shared<QrContext> ();
+    ctx->target = hwnd;
+    ctx->token = token;
+    qrCtx = ctx;
+    ctx->thread = std::thread ([ctx, previous] () { RunQrThread (ctx, previous); });
+}
+
+void NativeUi::Impl::DrainQrPending ()
+{
+    std::shared_ptr<QrContext> ctx = qrCtx;
+    if (! ctx)
+        return;
+    const std::vector<QrMsg*> batch = ctx->TakePending ();
+    for (QrMsg* raw : batch)
+    {
+        QrMsgOwner owner (raw);
+        if (raw->token != qrToken)
+            continue; // stale result of an older attempt
+        if (! raw->exceptionKind.empty ())
+            Log (std::wstring (L"event=worker-exception site=qr kind=") + raw->exceptionKind);
+        OnQrMessage (owner.get ());
+    }
 }
 
 void NativeUi::Impl::ApplyQrConfirmed (const std::wstring& rawCookie)
@@ -3893,7 +4063,7 @@ void NativeUi::Impl::ApplyQrTestHook (int scenario, const wchar_t* text)
 {
     // Deterministic test hook: renders QR drawer states and applies a fake confirmed cookie
     // without touching the network; editortest restores config.json afterwards.
-    StopQrThread ();
+    StopQrThread (false);
     const std::wstring arg = text ? std::wstring (text) : std::wstring ();
     saveStatus.clear ();
     saveStatusKind = 0;
@@ -3995,9 +4165,11 @@ void NativeUi::Impl::CloseSettings ()
     settingsOpen = false;
     CollapseCombo (comboQuality);
     CollapseCombo (comboFont);
-    if (qrState != QrState::Idle || qrThread.joinable ())
+    if (qrState != QrState::Idle || qrCtx)
     {
-        StopQrThread ();
+        // Only signals cancellation and hands the worker its shared context; never joins on
+        // the UI thread, so closing the drawer stays instant on a hung QR poll.
+        StopQrThread (false);
         ResetQrState ();
         Log (L"event=qr-cancel");
     }
@@ -4412,12 +4584,7 @@ void NativeUi::Impl::OnLButtonUp (float x, float y)
         InvalidateUi ();
         break;
     case WCancel:
-        if (busy && ! cancelPending)
-        {
-            cancelFlag = true;
-            cancelPending = true;
-            InvalidateUi ();
-        }
+        CancelResolve ();
         break;
     case WBannerClose:
         HideBanner ();
@@ -5134,7 +5301,13 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
     }
     case kMsgQr:
     {
-        if (! lp || ! self->TakeLiveMsg (self->liveQrMsgs, reinterpret_cast<const void*> (lp)))
+        if (! lp)
+        {
+            self->DrainQrPending (); // wake-up from the QR worker's shared context
+            return 0;
+        }
+        // Legacy/test payload path: only pointers registered by PostQrMsg are accepted.
+        if (! self->TakeLiveMsg (self->liveQrMsgs, reinterpret_cast<const void*> (lp)))
             return 0;
         QrMsgOwner owner (reinterpret_cast<QrMsg*> (lp));
         self->OnQrMessage (owner.get ());
@@ -5286,11 +5459,16 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         self->PostWorkerMsg (reinterpret_cast<HWND> (lp), NewWorkerMsg ());
         self->PostQrMsg (reinterpret_cast<HWND> (lp), NewQrMsg ());
         return 0;
-    case kMsgCoverTest: // test hook: start the cover worker (fault injection can throw first)
+    case kMsgCoverTest: // test hook: start the cover worker (lp = optional URL; fault injection can throw first)
         if (! Runtime::TestMode ())
             return 0;
-        self->trCoverUrl = L"http://127.0.0.1:9/editortest-cover.png";
+        self->trCoverUrl = lp ? reinterpret_cast<const wchar_t*> (lp)
+                              : L"http://127.0.0.1:9/editortest-cover.png";
         self->StartCover ();
+        return 0;
+    case kMsgCancelTest: // test hook: trigger the same cancel action as the cancel button
+        if (Runtime::TestMode ())
+            self->CancelResolve ();
         return 0;
     default:
         break;

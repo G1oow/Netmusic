@@ -10,7 +10,7 @@ namespace {
 
 bool Cancelled (const Callbacks& cb)
 {
-    return cb.cancel && cb.cancel->load ();
+    return cb.cancel && cb.cancel->Cancelled ();
 }
 
 std::wstring ExtFromType (const Netease::UrlInfo& url)
@@ -100,9 +100,9 @@ Result Run (const std::wstring& shareText, const Config& config, const Callbacks
 
     if (cb.onStage)
         cb.onStage (L"parse");
-    const Netease::ParseResult parsed = Netease::ParseShareText (shareText);
+    const Netease::ParseResult parsed = Netease::ParseShareText (shareText, cb.cancel);
     if (! parsed.ok)
-        return fail (L"parse", parsed.error);
+        return Cancelled (cb) ? fail (L"cancel", L"已取消") : fail (L"parse", parsed.error);
     if (Cancelled (cb))
         return fail (L"cancel", L"已取消");
 
@@ -110,8 +110,8 @@ Result Run (const std::wstring& shareText, const Config& config, const Callbacks
         cb.onStage (L"detail");
     Netease::Track track;
     std::wstring err;
-    if (! Netease::FetchTrack (parsed.songId, config, track, err))
-        return fail (L"network", err);
+    if (! Netease::FetchTrack (parsed.songId, config, track, err, cb.cancel))
+        return Cancelled (cb) ? fail (L"cancel", L"已取消") : fail (L"network", err);
     res.track = track;
     if (Cancelled (cb))
         return fail (L"cancel", L"已取消");
@@ -120,8 +120,8 @@ Result Run (const std::wstring& shareText, const Config& config, const Callbacks
         cb.onStage (L"url");
     const int br = QualityToBr (config.quality);
     Netease::UrlInfo urlInfo;
-    if (! Netease::FetchUrl (parsed.songId, config, br, urlInfo, err))
-        return fail (L"network", err);
+    if (! Netease::FetchUrl (parsed.songId, config, br, urlInfo, err, cb.cancel))
+        return Cancelled (cb) ? fail (L"cancel", L"已取消") : fail (L"network", err);
     res.url = urlInfo;
     if (! urlInfo.hasUrl)
     {

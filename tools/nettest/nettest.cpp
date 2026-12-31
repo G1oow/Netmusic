@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Netmusic;
@@ -629,13 +630,190 @@ int CmdEnvTest ()
     return ok ? 0 : 1;
 }
 
+int CmdCancelTest ()
+{
+    bool ok = true;
+    TestHttp::Server server;
+    TCheck (ok, L"cancel-listen", server.Start ());
+    if (! ok)
+        return 1;
+    TestHttp::Response hang;
+    hang.hang = true;
+    server.Route ("/hang", hang);
+    TestHttp::Response fast;
+    fast.body = "{\"ok\":true}";
+    fast.delayMs = 5;
+    server.Route ("/fast", fast);
+    TestHttp::Response audio;
+    audio.contentType = "audio/mpeg";
+    audio.body = std::string (64, 'B');
+    server.Route ("/audio", audio);
+
+    // 1) A pre-cancelled token fails fast without touching the network.
+    {
+        Http::CancelToken pre;
+        pre.Cancel ();
+        const Http::Result r = Http::Get (server.BaseUrl () + L"/hang", L"", 4096, true, &pre);
+        TCheck (ok, L"cancel-pre-get", r.cancelled && ! r.ok && r.error == L"已取消");
+        TCheck (ok, L"cancel-pre-no-request", server.Requests ().empty ());
+    }
+
+    auto waitRequests = [&server] (size_t before) {
+        const ULONGLONG start = GetTickCount64 ();
+        while (server.Requests ().size () <= before && GetTickCount64 () - start < 4000)
+            Sleep (10);
+        return server.Requests ().size () > before;
+    };
+
+    // 2) Cancel aborts a blocked GET / PostForm (10 s receive timeout) / Download promptly.
+    {
+        const size_t before = server.Requests ().size ();
+        Http::CancelToken token;
+        bool cancelled = false;
+        bool resultOk = true;
+        std::wstring err;
+        std::thread worker ([&] () {
+            const Http::Result r = Http::Get (server.BaseUrl () + L"/hang", L"", 4096, true, &token);
+            cancelled = r.cancelled;
+            resultOk = r.ok;
+            err = r.error;
+        });
+        const bool reached = waitRequests (before);
+        const ULONGLONG t0 = GetTickCount64 ();
+        token.Cancel ();
+        worker.join ();
+        const ULONGLONG ms = GetTickCount64 () - t0;
+        TCheck (ok, L"cancel-get-reached", reached);
+        TCheck (ok, L"cancel-get-cancelled", cancelled && ! resultOk && err == L"已取消");
+        TCheck (ok, L"cancel-get-latency", ms < 2000);
+    }
+    {
+        const size_t before = server.Requests ().size ();
+        Http::CancelToken token;
+        bool cancelled = false;
+        bool resultOk = true;
+        std::thread worker ([&] () {
+            const Http::Result r =
+                Http::PostForm (server.BaseUrl () + L"/hang", L"", "type=1", 4096, &token, 10000);
+            cancelled = r.cancelled;
+            resultOk = r.ok;
+        });
+        const bool reached = waitRequests (before);
+        const ULONGLONG t0 = GetTickCount64 ();
+        token.Cancel ();
+        worker.join ();
+        const ULONGLONG ms = GetTickCount64 () - t0;
+        TCheck (ok, L"cancel-post-reached", reached);
+        TCheck (ok, L"cancel-post-cancelled", cancelled && ! resultOk);
+        TCheck (ok, L"cancel-post-latency", ms < 2000);
+    }
+    {
+        wchar_t tmp[1024] = {};
+        const DWORD n = GetTempPathW (1024, tmp);
+        const std::wstring dest = std::wstring (tmp, n) + L"netmusic-cancel-" +
+                                  std::to_wstring (GetCurrentProcessId ()) + L".mp3";
+        DeleteFileW (dest.c_str ());
+        const size_t before = server.Requests ().size ();
+        Http::CancelToken token;
+        bool cancelled = false;
+        bool resultOk = true;
+        std::thread worker ([&] () {
+            const Http::DownloadResult r = Http::Download (server.BaseUrl () + L"/hang", L"", dest, L"", {}, &token);
+            cancelled = r.cancelled;
+            resultOk = r.ok;
+        });
+        const bool reached = waitRequests (before);
+        const ULONGLONG t0 = GetTickCount64 ();
+        token.Cancel ();
+        worker.join ();
+        const ULONGLONG ms = GetTickCount64 () - t0;
+        TCheck (ok, L"cancel-download-reached", reached);
+        TCheck (ok, L"cancel-download-cancelled", cancelled && ! resultOk);
+        TCheck (ok, L"cancel-download-latency", ms < 2000);
+        TCheck (ok, L"cancel-download-no-part", GetFileAttributesW ((dest + L".part").c_str ()) ==
+                                                    INVALID_FILE_ATTRIBUTES);
+    }
+
+    // 3) WaitCancelled wakes promptly when Cancel() runs on another thread.
+    {
+        Http::CancelToken token;
+        std::thread canceller ([&token] () {
+            Sleep (60);
+            token.Cancel ();
+        });
+        const ULONGLONG t0 = GetTickCount64 ();
+        const bool woken = token.WaitCancelled (5000);
+        const ULONGLONG ms = GetTickCount64 () - t0;
+        canceller.join ();
+        TCheck (ok, L"cancel-wait-wakes", woken && ms < 1000);
+    }
+
+    // 4) Race: Cancel() concurrent with request completion must never double-close a handle.
+    bool raceOk = true;
+    for (int i = 0; i < 16; ++i)
+    {
+        Http::CancelToken token;
+        bool resultOk = false;
+        bool cancelled = false;
+        std::thread worker ([&] () {
+            const Http::Result r = Http::Get (server.BaseUrl () + L"/fast", L"", 4096, true, &token);
+            resultOk = r.ok;
+            cancelled = r.cancelled;
+        });
+        if (i % 4 == 1)
+            Sleep (1);
+        else if (i % 4 == 2)
+            Sleep (4);
+        else if (i % 4 == 3)
+            Sleep (9);
+        token.Cancel ();
+        worker.join ();
+        if (! resultOk && ! cancelled)
+            raceOk = false;
+    }
+    TCheck (ok, L"cancel-race-completion", raceOk);
+
+    // 5) Stress: repeated hung requests cancelled at varying points stay bounded and crash-free.
+    bool stressOk = true;
+    for (int i = 0; i < 20; ++i)
+    {
+        const size_t before = server.Requests ().size ();
+        Http::CancelToken token;
+        bool cancelled = false;
+        bool resultOk = false;
+        std::thread worker ([&] () {
+            const Http::Result r = Http::Get (server.BaseUrl () + L"/hang", L"", 4096, true, &token);
+            cancelled = r.cancelled;
+            resultOk = r.ok;
+        });
+        const ULONGLONG waitStart = GetTickCount64 ();
+        while (server.Requests ().size () <= before && GetTickCount64 () - waitStart < 4000)
+            Sleep (2);
+        if (i % 3 == 1)
+            Sleep (3);
+        else if (i % 3 == 2)
+            Sleep (12);
+        const ULONGLONG t0 = GetTickCount64 ();
+        token.Cancel ();
+        worker.join ();
+        if (! cancelled || resultOk || GetTickCount64 () - t0 >= 2000)
+            stressOk = false;
+    }
+    TCheck (ok, L"cancel-stress-loop", stressOk);
+
+    server.Stop ();
+    Print (L"canceltest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
 int CmdSelfTest ()
 {
     const int crypto = CmdCryptoTest ();
     const int parse = CmdParseTest ();
     const int http = CmdHttpTest ();
+    const int cancel = CmdCancelTest ();
     const int env = CmdEnvTest ();
-    const bool ok = crypto == 0 && parse == 0 && http == 0 && env == 0;
+    const bool ok = crypto == 0 && parse == 0 && http == 0 && cancel == 0 && env == 0;
     Print (L"selftest", ok ? L"ok" : L"FAIL");
     return ok ? 0 : 1;
 }

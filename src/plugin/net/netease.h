@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "http.h"
 #include "runtime.h"
 
 namespace Netmusic::Netease {
@@ -41,7 +42,7 @@ struct ParseResult
 };
 
 // Extracts a single-song id from a share text / URL / short link (follows 163cn.tv redirects).
-ParseResult ParseShareText (const std::wstring& text);
+ParseResult ParseShareText (const std::wstring& text, const Http::CancelToken* cancel = nullptr);
 
 std::wstring ApiHeaders (const Config& config);
 
@@ -50,8 +51,10 @@ std::wstring ApiHeaders (const Config& config);
 // local loopback http:// host; production always ignores the variable.
 std::wstring ApiBaseUrl ();
 
-bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring& error);
-bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::wstring& error);
+bool FetchTrack (int64_t songId, const Config& config, Track& out, std::wstring& error,
+                 const Http::CancelToken* cancel = nullptr);
+bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::wstring& error,
+               const Http::CancelToken* cancel = nullptr);
 
 // --- QR login (legacy plaintext /api/login/qrcode/*) -------------------------
 // The QR endpoints must use the unencrypted legacy channel with the old desktop identity
@@ -60,6 +63,7 @@ bool FetchUrl (int64_t songId, const Config& config, int br, UrlInfo& out, std::
 struct QrKey
 {
     bool ok = false;
+    bool cancelled = false;
     std::wstring key;
     int code = 0;
     std::wstring error;
@@ -77,6 +81,7 @@ enum class QrStatus
 struct QrCheck
 {
     QrStatus status = QrStatus::Error;
+    bool cancelled = false;
     int code = 0;
     std::wstring message;  // server message, or a human-readable error
     std::wstring nickname; // present on 802/803 when the server includes it
@@ -84,10 +89,10 @@ struct QrCheck
 };
 
 // Requests a fresh QR login key (the QR image encodes QrLoginUrl(key)).
-QrKey FetchQrKey ();
+QrKey FetchQrKey (const Http::CancelToken* cancel = nullptr);
 
 // One poll of the QR login state for a key obtained from FetchQrKey().
-QrCheck CheckQrLogin (const std::wstring& unikey);
+QrCheck CheckQrLogin (const std::wstring& unikey, const Http::CancelToken* cancel = nullptr);
 
 // Text encoded into the QR image: https://music.163.com/login?codekey=<key>
 std::wstring QrLoginUrl (const std::wstring& unikey);

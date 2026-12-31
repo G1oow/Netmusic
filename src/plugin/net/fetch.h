@@ -15,7 +15,7 @@ struct Callbacks
 {
     std::function<void (const std::wstring& stage)> onStage; // parse / detail / url / download
     std::function<void (uint64_t got, uint64_t total)> onProgress;
-    const std::atomic<bool>* cancel = nullptr;
+    Http::CancelToken* cancel = nullptr;
 };
 
 struct Result

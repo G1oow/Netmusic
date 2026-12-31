@@ -14,7 +14,64 @@
 
 namespace Netmusic::Http {
 
+void CancelToken::Cancel ()
+{
+    cancelled_.store (true, std::memory_order_release);
+    void* handle = nullptr;
+    {
+        std::lock_guard<std::mutex> lk (mutex_);
+        handle = activeRequest_;
+        activeRequest_ = nullptr;
+    }
+    // Closing the request handle aborts a blocked connect/send/receive in the owning thread.
+    if (handle)
+        WinHttpCloseHandle (static_cast<HINTERNET> (handle));
+}
+
+bool CancelToken::AttachRequestHandle (void* handle) const
+{
+    std::lock_guard<std::mutex> lk (mutex_);
+    if (cancelled_.load (std::memory_order_acquire))
+        return false;
+    activeRequest_ = handle;
+    return true;
+}
+
+bool CancelToken::ReleaseRequestHandle (void* handle) const
+{
+    std::lock_guard<std::mutex> lk (mutex_);
+    if (activeRequest_ == handle)
+    {
+        activeRequest_ = nullptr;
+        return true; // the caller still owns the handle and closes it
+    }
+    return false; // Cancel() already took and closed it
+}
+
+bool CancelToken::WaitCancelled (int waitMs) const
+{
+    int left = waitMs;
+    while (left > 0 && ! cancelled_.load (std::memory_order_acquire))
+    {
+        const int step = left > 20 ? 20 : left;
+        Sleep (static_cast<DWORD> (step));
+        left -= step;
+    }
+    return cancelled_.load (std::memory_order_acquire);
+}
+
 namespace {
+
+// Converged WinHTTP timeouts so a hung server cannot freeze a call for the old 30 s window.
+constexpr int kResolveTimeoutMs = 5000;
+constexpr int kConnectTimeoutMs = 8000;
+constexpr int kSendTimeoutMs = 10000;
+constexpr int kReceiveTimeoutMs = 15000;
+
+bool Cancelled (const CancelToken* cancel)
+{
+    return cancel && cancel->Cancelled ();
+}
 
 struct Handle
 {
@@ -66,13 +123,39 @@ struct Request
 {
     Handle session;
     Handle conn;
-    Handle req;
+    HINTERNET req = nullptr;
+    const CancelToken* token = nullptr;
+
+    Request () = default;
+    Request (const Request&) = delete;
+    Request& operator= (const Request&) = delete;
+    ~Request () { CloseReq (); }
+
+    // Closes the request handle exactly once: Cancel() may already have closed it.
+    void CloseReq ()
+    {
+        HINTERNET h = req;
+        if (! h)
+            return;
+        req = nullptr;
+        if (token && ! token->ReleaseRequestHandle (h))
+            return;
+        WinHttpCloseHandle (h);
+    }
 };
 
 // Opens session/connection/request, sends the request and waits for the response headers.
 bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::wstring& headers, const void* body,
-           DWORD bodyLen, bool followRedirects, std::wstring& err)
+           DWORD bodyLen, bool followRedirects, const CancelToken* cancel, int receiveTimeoutMs, std::wstring& err,
+           bool& cancelled)
 {
+    cancelled = false;
+    if (Cancelled (cancel))
+    {
+        cancelled = true;
+        err = L"已取消";
+        return false;
+    }
     HINTERNET session = WinHttpOpen (L"NetmusicVST/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
     if (! session)
         session = WinHttpOpen (L"NetmusicVST/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
@@ -82,7 +165,8 @@ bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::
         return false;
     }
     r.session = Handle (session);
-    WinHttpSetTimeouts (r.session.h, 10000, 15000, 20000, 30000);
+    const int recvMs = receiveTimeoutMs > 0 ? receiveTimeoutMs : kReceiveTimeoutMs;
+    WinHttpSetTimeouts (r.session.h, kResolveTimeoutMs, kConnectTimeoutMs, kSendTimeoutMs, recvMs);
 
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof (uc);
@@ -104,25 +188,50 @@ bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::
         return false;
     }
     const DWORD flags = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
-    r.req = Handle (WinHttpOpenRequest (r.conn.h, verb, path, nullptr, WINHTTP_NO_REFERER,
-                                        WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
-    if (! r.req.h)
+    r.req = WinHttpOpenRequest (r.conn.h, verb, path, nullptr, WINHTTP_NO_REFERER,
+                                WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (! r.req)
     {
         err = L"创建请求失败：" + ErrorText (GetLastError ());
         return false;
     }
+    r.token = cancel;
+    if (cancel && ! cancel->AttachRequestHandle (r.req))
+    {
+        // Cancelled between the first check and handle creation: CloseReq() closes it itself.
+        r.token = nullptr;
+        cancelled = true;
+        err = L"已取消";
+        return false;
+    }
     const DWORD policy = followRedirects ? WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption (r.req.h, WINHTTP_OPTION_REDIRECT_POLICY, const_cast<DWORD*> (&policy), sizeof (policy));
-    if (! WinHttpSendRequest (r.req.h, headers.empty () ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str (),
+    WinHttpSetOption (r.req, WINHTTP_OPTION_REDIRECT_POLICY, const_cast<DWORD*> (&policy), sizeof (policy));
+    if (! WinHttpSendRequest (r.req, headers.empty () ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str (),
                               headers.empty () ? 0 : static_cast<DWORD> (-1), const_cast<void*> (body), bodyLen,
                               bodyLen, 0))
     {
-        err = L"发送请求失败：" + ErrorText (GetLastError ());
+        if (Cancelled (cancel))
+        {
+            cancelled = true;
+            err = L"已取消";
+        }
+        else
+        {
+            err = L"发送请求失败：" + ErrorText (GetLastError ());
+        }
         return false;
     }
-    if (! WinHttpReceiveResponse (r.req.h, nullptr))
+    if (! WinHttpReceiveResponse (r.req, nullptr))
     {
-        err = L"等待响应失败：" + ErrorText (GetLastError ());
+        if (Cancelled (cancel))
+        {
+            cancelled = true;
+            err = L"已取消";
+        }
+        else
+        {
+            err = L"等待响应失败：" + ErrorText (GetLastError ());
+        }
         return false;
     }
     return true;
@@ -179,16 +288,32 @@ uint64_t ContentLength (HINTERNET req)
     return _wcstoui64 (buf, nullptr, 10);
 }
 
-bool ReadBody (HINTERNET req, size_t maxBytes, std::string& out, std::wstring& err)
+bool ReadBody (HINTERNET req, size_t maxBytes, std::string& out, std::wstring& err, const CancelToken* cancel,
+               bool& cancelled)
 {
+    cancelled = false;
     out.clear ();
     std::vector<char> chunk (32768);
     while (true)
     {
+        if (Cancelled (cancel))
+        {
+            cancelled = true;
+            err = L"已取消";
+            return false;
+        }
         DWORD avail = 0;
         if (! WinHttpQueryDataAvailable (req, &avail))
         {
-            err = L"读取响应失败：" + ErrorText (GetLastError ());
+            if (Cancelled (cancel))
+            {
+                cancelled = true;
+                err = L"已取消";
+            }
+            else
+            {
+                err = L"读取响应失败：" + ErrorText (GetLastError ());
+            }
             return false;
         }
         if (avail == 0)
@@ -197,7 +322,15 @@ bool ReadBody (HINTERNET req, size_t maxBytes, std::string& out, std::wstring& e
         DWORD got = 0;
         if (! WinHttpReadData (req, chunk.data (), want, &got))
         {
-            err = L"读取响应失败：" + ErrorText (GetLastError ());
+            if (Cancelled (cancel))
+            {
+                cancelled = true;
+                err = L"已取消";
+            }
+            else
+            {
+                err = L"读取响应失败：" + ErrorText (GetLastError ());
+            }
             return false;
         }
         if (got == 0)
@@ -232,62 +365,84 @@ std::wstring UserAgent ()
            L"Chrome/131.0.0.0 Safari/537.36";
 }
 
-Result Get (const std::wstring& url, const std::wstring& headers, size_t maxBytes, bool followRedirects)
+Result Get (const std::wstring& url, const std::wstring& headers, size_t maxBytes, bool followRedirects,
+            const CancelToken* cancel, int receiveTimeoutMs)
 {
     Result res;
     Request r;
-    if (! Open (r, L"GET", url, headers, nullptr, 0, followRedirects, res.error))
+    if (! Open (r, L"GET", url, headers, nullptr, 0, followRedirects, cancel, receiveTimeoutMs, res.error,
+                res.cancelled))
         return res;
-    res.status = StatusCode (r.req.h);
-    res.finalUrl = FinalUrl (r.req.h);
-    res.rawHeaders = RawHeaders (r.req.h);
+    res.status = StatusCode (r.req);
+    res.finalUrl = FinalUrl (r.req);
+    res.rawHeaders = RawHeaders (r.req);
     if (res.status != 200)
     {
-        if (! ReadBody (r.req.h, 4096, res.body, res.error))
+        bool bodyCancelled = false;
+        if (! ReadBody (r.req, 4096, res.body, res.error, cancel, bodyCancelled))
+        {
             res.body.clear ();
+            if (bodyCancelled)
+            {
+                res.cancelled = true;
+                return res;
+            }
+        }
         res.error = L"HTTP " + std::to_wstring (res.status);
         return res;
     }
-    if (! ReadBody (r.req.h, maxBytes, res.body, res.error))
+    if (! ReadBody (r.req, maxBytes, res.body, res.error, cancel, res.cancelled))
         return res;
     res.ok = true;
     return res;
 }
 
-Result PostForm (const std::wstring& url, const std::wstring& headers, const std::string& body, size_t maxBytes)
+Result PostForm (const std::wstring& url, const std::wstring& headers, const std::string& body, size_t maxBytes,
+                 const CancelToken* cancel, int receiveTimeoutMs)
 {
     Result res;
     Request r;
-    if (! Open (r, L"POST", url, headers, body.data (), static_cast<DWORD> (body.size ()), true, res.error))
+    if (! Open (r, L"POST", url, headers, body.data (), static_cast<DWORD> (body.size ()), true, cancel,
+                receiveTimeoutMs, res.error, res.cancelled))
         return res;
-    res.status = StatusCode (r.req.h);
-    res.finalUrl = FinalUrl (r.req.h);
-    res.rawHeaders = RawHeaders (r.req.h);
+    res.status = StatusCode (r.req);
+    res.finalUrl = FinalUrl (r.req);
+    res.rawHeaders = RawHeaders (r.req);
     if (res.status != 200)
     {
-        if (! ReadBody (r.req.h, 4096, res.body, res.error))
+        bool bodyCancelled = false;
+        if (! ReadBody (r.req, 4096, res.body, res.error, cancel, bodyCancelled))
+        {
             res.body.clear ();
+            if (bodyCancelled)
+            {
+                res.cancelled = true;
+                return res;
+            }
+        }
         res.error = L"HTTP " + std::to_wstring (res.status);
         return res;
     }
-    if (! ReadBody (r.req.h, maxBytes, res.body, res.error))
+    if (! ReadBody (r.req, maxBytes, res.body, res.error, cancel, res.cancelled))
         return res;
     res.ok = true;
     return res;
 }
 
-std::wstring ResolveFinalUrl (const std::wstring& url, const std::wstring& headers, std::wstring* error)
+std::wstring ResolveFinalUrl (const std::wstring& url, const std::wstring& headers, std::wstring* error,
+                              const CancelToken* cancel)
 {
     Request r;
     std::wstring err;
-    if (! Open (r, L"GET", url, headers, nullptr, 0, true, err))
+    bool cancelled = false;
+    if (! Open (r, L"GET", url, headers, nullptr, 0, true, cancel, 0, err, cancelled))
     {
         if (error)
             *error = err;
         return {};
     }
-    const int status = StatusCode (r.req.h);
-    std::wstring finalUrl = FinalUrl (r.req.h);
+    const int status = StatusCode (r.req);
+    std::wstring finalUrl = FinalUrl (r.req);
     if (status >= 400)
     {
         if (error)
@@ -302,7 +457,7 @@ std::wstring ResolveFinalUrl (const std::wstring& url, const std::wstring& heade
 DownloadResult Download (const std::wstring& url, const std::wstring& headers, const std::wstring& destPath,
                          const std::wstring& expectedMd5,
                          const std::function<void (uint64_t got, uint64_t total)>& progress,
-                         const std::atomic<bool>* cancel)
+                         const CancelToken* cancel)
 {
     DownloadResult res;
     std::error_code ec;
@@ -333,13 +488,13 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
     };
 
     Request r;
-    if (! Open (r, L"GET", url, headers, nullptr, 0, true, res.error))
+    if (! Open (r, L"GET", url, headers, nullptr, 0, true, cancel, 0, res.error, res.cancelled))
     {
         cleanup ();
         DeleteFileW (partPath.c_str ());
         return res;
     }
-    const int status = StatusCode (r.req.h);
+    const int status = StatusCode (r.req);
     if (status != 200)
     {
         res.error = L"下载失败：HTTP " + std::to_wstring (status);
@@ -348,12 +503,12 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
         return res;
     }
 
-    const uint64_t total = ContentLength (r.req.h);
+    const uint64_t total = ContentLength (r.req);
     std::vector<char> chunk (65536);
     uint64_t got = 0;
     while (true)
     {
-        if (cancel && cancel->load ())
+        if (Cancelled (cancel))
         {
             res.cancelled = true;
             res.error = L"已取消";
@@ -362,18 +517,34 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
             return res;
         }
         DWORD avail = 0;
-        if (! WinHttpQueryDataAvailable (r.req.h, &avail))
+        if (! WinHttpQueryDataAvailable (r.req, &avail))
         {
-            res.error = L"下载中断：" + ErrorText (GetLastError ());
+            if (Cancelled (cancel))
+            {
+                res.cancelled = true;
+                res.error = L"已取消";
+            }
+            else
+            {
+                res.error = L"下载中断：" + ErrorText (GetLastError ());
+            }
             break;
         }
         if (avail == 0)
             break;
         const DWORD want = avail > chunk.size () ? static_cast<DWORD> (chunk.size ()) : avail;
         DWORD read = 0;
-        if (! WinHttpReadData (r.req.h, chunk.data (), want, &read))
+        if (! WinHttpReadData (r.req, chunk.data (), want, &read))
         {
-            res.error = L"下载中断：" + ErrorText (GetLastError ());
+            if (Cancelled (cancel))
+            {
+                res.cancelled = true;
+                res.error = L"已取消";
+            }
+            else
+            {
+                res.error = L"下载中断：" + ErrorText (GetLastError ());
+            }
             break;
         }
         if (read == 0)
