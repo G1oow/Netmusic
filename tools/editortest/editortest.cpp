@@ -5642,33 +5642,130 @@ int main ()
                     clickDrop (e.native, infoE);
                     check (readLog ().find ("event=copy-file ok=1", eClickStart) != std::string::npos,
                            "T13: after online IEditController::setState drop-zone click copies cached file");
-                    if (FieldOf (infoA, "bpm=") != "97.5000")
-                    {
-                        const size_t raceStart = readLog ().size ();
-                        const LRESULT qPost = SendMessageW (e.native, kMsgQueueBeatResultTest, 0, 0);
-                        TestMemStream raceStream (exported.bytes);
-                        const tresult raceSet = e.comp->setState (&raceStream);
-                        const bool staleDispatched = PumpUntil (
-                            [&] () {
-                                const std::string l = readLog ();
-                                return l.find ("event=analysis ok=1 bpm=97.50", raceStart) != std::string::npos;
-                            },
-                            5000);
-                        PumpFor (350);
-                        const std::string infoRace = infoLine (e.native);
-                        TestMemStream raceReExport;
-                        check (qPost == 1 && raceSet == kResultOk && staleDispatched,
-                               "T13: P1 setup confirmed stale worker message queued before kMsgProjectState and dispatched");
-                        check (FieldOf (infoRace, "bpm=") == FieldOf (infoA, "bpm=") &&
-                                   FieldOf (infoRace, "tonic=") == FieldOf (infoA, "tonic=") &&
-                                   FieldOf (infoRace, "keyHex=") == FieldOf (infoA, "keyHex=") &&
-                                   NumberFieldOf (infoRace, "cacheReady=") == 1 &&
-                                   e.comp->getState (&raceReExport) == kResultOk &&
-                                   raceReExport.bytes == exported.bytes,
-                               "T13: P1 race resolved in host state favor for UI and subsequent getState");
-                    }
+                    check (FieldOf (infoA, "bpm=") != "97.5000",
+                           "T13: source BPM differs from injected stale BPM fixture");
+                    const size_t raceStart = readLog ().size ();
+                    const LRESULT qPost = SendMessageW (e.native, kMsgQueueBeatResultTest, 0, 0);
+                    TestMemStream raceStream (exported.bytes);
+                    const tresult raceSet = e.comp->setState (&raceStream);
+                    const bool staleDispatched = PumpUntil (
+                        [&] () {
+                            const std::string l = readLog ();
+                            return l.find ("event=analysis ok=1 bpm=97.50", raceStart) != std::string::npos;
+                        },
+                        5000);
+                    PumpFor (350);
+                    const std::string infoRace = infoLine (e.native);
+                    TestMemStream raceReExport;
+                    check (qPost == 1 && raceSet == kResultOk && staleDispatched,
+                           "T13: P1 setup confirmed stale worker message queued before kMsgProjectState and dispatched");
+                    check (FieldOf (infoRace, "bpm=") == FieldOf (infoA, "bpm=") &&
+                               FieldOf (infoRace, "tonic=") == FieldOf (infoA, "tonic=") &&
+                               FieldOf (infoRace, "keyHex=") == FieldOf (infoA, "keyHex=") &&
+                               NumberFieldOf (infoRace, "cacheReady=") == 1 &&
+                               e.comp->getState (&raceReExport) == kResultOk &&
+                               raceReExport.bytes == exported.bytes,
+                           "T13: P1 race resolved in host state favor for UI and subsequent getState");
                 }
                 closeEd (e);
+        {
+            auto openViewOn = [&] (IEditController* ctrl, IPlugView*& outView, HWND& outHost, HWND& outNative,
+                                   const wchar_t* title) -> bool {
+                outHost = CreateWindowExW (0, L"NetmusicEditorTestHost", title, WS_OVERLAPPEDWINDOW,
+                                           CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr,
+                                           GetModuleHandleW (nullptr), nullptr);
+                outView = ctrl ? ctrl->createView ("editor") : nullptr;
+                if (! outView || ! outHost || outView->attached (outHost, kPlatformTypeHWND) != kResultOk)
+                    return false;
+                ChildInfo info {};
+                for (int i = 0; i < 60 && ! info.host; ++i)
+                {
+                    PumpFor (30);
+                    info = CollectChildren (outHost);
+                }
+                outNative = info.host;
+                PumpFor (60);
+                return outNative != nullptr;
+            };
+            auto closeViewOnly = [&] (IPlugView*& view, HWND& host, HWND& native) {
+                if (view)
+                {
+                    view->removed ();
+                    view->release ();
+                    view = nullptr;
+                }
+                PumpFor (80);
+                if (host)
+                {
+                    DestroyWindow (host);
+                    host = nullptr;
+                }
+                native = nullptr;
+                PumpFor (40);
+            };
+            T13Ed f;
+            check (makeComp (f), "T13: reopen-regression component F created");
+            if (f.comp && f.ctrl)
+            {
+                TestMemStream inF (exported.bytes);
+                check (f.comp->setState (&inF) == kResultOk, "T13: setState(A) applied before view 1");
+                IPlugView* view1 = nullptr;
+                HWND host1 = nullptr, native1 = nullptr;
+                const bool v1Ok = openViewOn (f.ctrl, view1, host1, native1, L"Netmusic T13 reopen v1");
+                check (v1Ok, "T13: view 1 attached on same component after setState(A)");
+                const std::string infoV1 = native1 ? infoLine (native1) : std::string ();
+                check (NumberFieldOf (infoV1, "hasTrack=") == 1 &&
+                           FieldOf (infoV1, "bpm=") == FieldOf (infoA, "bpm="),
+                       "T13: view 1 shows host-restored A before newer UI state update");
+                const size_t bStart = readLog ().size ();
+                if (native1)
+                    SendMessageW (native1, kMsgQueueBeatResultTest, 0, 0);
+                PumpUntil (
+                    [&] () {
+                        const std::string l = readLog ();
+                        return l.find ("event=analysis ok=1 bpm=97.50", bStart) != std::string::npos;
+                    },
+                    5000);
+                PumpFor (80);
+                const std::string infoSnapB = native1 ? infoLine (native1) : std::string ();
+                TestMemStream snapshotB;
+                f.comp->getState (&snapshotB);
+                check (FieldOf (infoSnapB, "bpm=") == "97.5000" &&
+                           snapshotB.bytes != exported.bytes,
+                       "T13: newer UI-originated state B updated snapshot after setState(A)");
+                closeViewOnly (view1, host1, native1);
+                IPlugView* view2 = nullptr;
+                HWND host2 = nullptr, native2 = nullptr;
+                const bool v2Ok = openViewOn (f.ctrl, view2, host2, native2, L"Netmusic T13 reopen v2");
+                check (v2Ok, "T13: view 2 recreated on same component instance");
+                const std::string infoV2 = native2 ? infoLine (native2) : std::string ();
+                TestMemStream exportAfterReopen;
+                f.comp->getState (&exportAfterReopen);
+                check (NumberFieldOf (infoV2, "hasTrack=") == 1 &&
+                           FieldOf (infoV2, "bpm=") == "97.5000" &&
+                           FieldOf (infoV2, "titleHex=") == FieldOf (infoA, "titleHex=") &&
+                           exportAfterReopen.bytes == snapshotB.bytes,
+                       "T13: reopened view keeps newer snapshot B instead of stale hostState_ A");
+                IPlugView* view3 = nullptr;
+                HWND host3 = nullptr, native3 = nullptr;
+                const bool v3Ok = openViewOn (f.ctrl, view3, host3, native3, L"Netmusic T13 multi view");
+                const std::string infoV3 = native3 ? infoLine (native3) : std::string ();
+                check (v3Ok && FieldOf (infoV3, "bpm=") == "97.5000",
+                       "T13: concurrent second view also shows current snapshot B");
+                closeViewOnly (view3, host3, native3);
+                closeViewOnly (view2, host2, native2);
+            }
+            if (f.ctrl)
+                f.ctrl->release ();
+            if (f.comp)
+            {
+                f.comp->terminate ();
+                f.comp->release ();
+            }
+            f.ctrl = nullptr;
+            f.comp = nullptr;
+            PumpFor (60);
+        }
             }
         }
         SetEnvironmentVariableW (L"NETMUSIC_API_BASE",

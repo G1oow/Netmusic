@@ -3591,8 +3591,10 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
         {
             uiNotifyHwnd = hwnd;
             projectStore->RegisterUi (hwnd);
-            ApplyProjectStateFromStore ();
-            if (lastAppliedHostRev == 0 && projectStore->HasData ())
+            // A new HWND has no queued kMsgWorker from before its creation: align to current snapshot
+            // (which already includes any user updates after a past host setState) and current hostRev.
+            lastAppliedHostRev = projectStore->HostRevision ();
+            if (projectStore->HasData ())
                 ApplyProjectStateToUi (projectStore->Snapshot ());
         }
         catch (...)
