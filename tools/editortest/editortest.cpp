@@ -308,7 +308,9 @@ struct TestSandbox
     struct ClipItem
     {
         UINT format = 0;
-        std::string bytes;
+        std::string bytes; // HGLOBAL-backed formats
+        bool bitmap = false;
+        HBITMAP bmp = nullptr; // CF_BITMAP copy
     };
     std::vector<ClipItem> clipboard;
     bool clipboardSaved = false;
@@ -330,13 +332,20 @@ struct TestSandbox
         realConfigBefore = ReadFileBytes (repoRoot / L".runtime" / L"config.json");
         realCacheBefore = CacheFingerprint (repoRoot / L".runtime" / L"cache");
 
+        // Seed the isolated data dir with the user's real config so the dynamic zoom assertions
+        // actually exercise the configured zoom (e.g. 120%) and login state the user runs with.
+        if (! realConfigBefore.empty ())
+            WriteTextFile (dataDir / L"config.json", realConfigBefore);
+
         prevForeground = GetForegroundWindow ();
         SaveClipboard ();
 
-        prevTestMode = EnvValueWide (L"NETMUSIC_EDITOR_TEST");
-        hadTestMode = ! prevTestMode.empty ();
-        prevDataDir = EnvValueWide (L"NETMUSIC_DATA_DIR");
-        hadDataDir = ! prevDataDir.empty ();
+        const EnvSnapshot tm = ReadEnvSnapshot (L"NETMUSIC_EDITOR_TEST");
+        hadTestMode = tm.existed;
+        prevTestMode = tm.value;
+        const EnvSnapshot dd = ReadEnvSnapshot (L"NETMUSIC_DATA_DIR");
+        hadDataDir = dd.existed;
+        prevDataDir = dd.value;
 
         SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", L"1");
         SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", dataDir.wstring ().c_str ());
@@ -353,6 +362,14 @@ struct TestSandbox
         else
             SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", nullptr);
         RestoreClipboard ();
+        for (auto& item : clipboard)
+        {
+            if (item.bmp)
+            {
+                DeleteObject (item.bmp);
+                item.bmp = nullptr;
+            }
+        }
         if (prevForeground && IsWindow (prevForeground))
         {
             const DWORD fgThread = GetWindowThreadProcessId (prevForeground, nullptr);
@@ -368,13 +385,29 @@ struct TestSandbox
         std::filesystem::remove_all (dataDir, ec);
     }
 
-    static std::wstring EnvValueWide (const wchar_t* name)
+    struct EnvSnapshot
     {
+        bool existed = false;
+        std::wstring value;
+    };
+
+    static EnvSnapshot ReadEnvSnapshot (const wchar_t* name)
+    {
+        EnvSnapshot snap;
         wchar_t buf[4096] = {};
+        SetLastError (ERROR_SUCCESS);
         const DWORD n = GetEnvironmentVariableW (name, buf, 4096);
-        if (n == 0 || n >= 4096)
-            return {};
-        return std::wstring (buf, n);
+        if (n > 0 && n < 4096)
+        {
+            snap.existed = true;
+            snap.value.assign (buf, n);
+        }
+        else
+        {
+            // Distinguish "set to empty" from "not set" so the restore is exact.
+            snap.existed = GetLastError () != ERROR_ENVVAR_NOT_FOUND;
+        }
+        return snap;
     }
 
     void SaveClipboard ()
@@ -385,8 +418,25 @@ struct TestSandbox
         UINT fmt = 0;
         while ((fmt = EnumClipboardFormats (fmt)) != 0)
         {
-            // Only the formats this test overwrites (clipboard text and CF_HDROP) are snapshotted.
-            if (fmt != CF_UNICODETEXT && fmt != CF_TEXT && fmt != CF_HDROP)
+            if (fmt == CF_BITMAP)
+            {
+                HBITMAP src = static_cast<HBITMAP> (GetClipboardData (CF_BITMAP));
+                if (! src)
+                    continue;
+                HBITMAP copy = static_cast<HBITMAP> (CopyImage (src, IMAGE_BITMAP, 0, 0, 0));
+                if (! copy)
+                    continue;
+                ClipItem item;
+                item.format = fmt;
+                item.bitmap = true;
+                item.bmp = copy;
+                clipboard.push_back (item);
+                continue;
+            }
+            // Handle-based formats other than HGLOBAL are not snapshotted.
+            if (fmt == CF_PALETTE || fmt == CF_ENHMETAFILE || fmt == CF_METAFILEPICT || fmt == CF_OWNERDISPLAY)
+                continue;
+            if (fmt >= CF_DSPBITMAP && fmt <= CF_DSPENHMETAFILE)
                 continue;
             HANDLE h = GetClipboardData (fmt);
             if (! h)
@@ -414,8 +464,15 @@ struct TestSandbox
         if (! OpenClipboard (nullptr))
             return;
         EmptyClipboard ();
-        for (const auto& item : clipboard)
+        for (auto& item : clipboard)
         {
+            if (item.bitmap && item.bmp)
+            {
+                if (! SetClipboardData (item.format, item.bmp))
+                    DeleteObject (item.bmp);
+                item.bmp = nullptr;
+                continue;
+            }
             HGLOBAL h = GlobalAlloc (GMEM_MOVEABLE | GMEM_ZEROINIT, item.bytes.size ());
             if (! h)
                 continue;
@@ -432,6 +489,8 @@ struct TestSandbox
             }
         }
         CloseClipboard ();
+        clipboard.clear ();
+        clipboardSaved = false;
     }
 };
 
@@ -458,6 +517,8 @@ int main ()
     // Isolated runtime data dir + test-mode gate (T01): the real .runtime/config.json and cache
     // tree are never read or written by the test; clipboard and foreground are restored on exit.
     TestSandbox sandbox (repoRoot);
+    // Initial zoom is read before the plugin starts (from the seeded isolated config).
+    const int initialZoom = ReadConfigZoom (sandbox.dataDir / L"config.json");
 
     const std::filesystem::path logPath = repoRoot / L"build" / L"editortest-bridge.log";
     std::error_code ec;
@@ -1002,10 +1063,23 @@ int main ()
     // test stays valid when the real user config is not at 100%.
     if (children.host && children.linkEdit && layoutWidth > 0 && layoutHeight > 0)
     {
-        const int initialZoom = ReadConfigZoom (sandbox.dataDir / L"config.json");
         const int deltaSteps = initialZoom + 10 <= 150 ? 1 : -1;
         const int zoomed = initialZoom + deltaSteps * 10;
+        // Expected layout uses the same px/dpi/zoom float math as NativeUi::ComputeLayout (the
+        // layout line reports px= and dpi=), so rounding matches even at non-100% zoom.
+        const std::string pxField = FieldOf (layoutLine, "px=");
+        int layoutPxW = 0;
+        int layoutPxH = 0;
+        std::sscanf (pxField.c_str (), "%dx%d", &layoutPxW, &layoutPxH);
+        const int layoutDpi = static_cast<int> (NumberFieldOf (layoutLine, "dpi="));
         const auto expectedLayout = [&] (int zoom) {
+            if (layoutPxW > 0 && layoutPxH > 0 && layoutDpi > 0)
+            {
+                const float effDpi = static_cast<float> (layoutDpi) * (static_cast<float> (zoom) / 100.f);
+                const long long w = static_cast<long long> (std::lround (static_cast<float> (layoutPxW) * 96.f / effDpi));
+                const long long h = static_cast<long long> (std::lround (static_cast<float> (layoutPxH) * 96.f / effDpi));
+                return std::to_string (w) + "x" + std::to_string (h);
+            }
             const long long w = static_cast<long long> (std::llround (static_cast<double> (layoutWidth) *
                                                                       static_cast<double> (initialZoom) /
                                                                       static_cast<double> (zoom)));
@@ -1014,6 +1088,7 @@ int main ()
                                                                       static_cast<double> (zoom)));
             return std::to_string (w) + "x" + std::to_string (h);
         };
+        const std::string cfgBeforeZoom = ReadFileBytes (sandbox.dataDir / L"config.json");
         SendMessageW (children.host, kMsgZoom, deltaSteps, 0);
         PumpFor (80);
         const std::string zoomLine = LastLineFor (readLog (), "event=zoom value=" + std::to_string (zoomed));
@@ -1034,8 +1109,9 @@ int main ()
         check (backLine.find (expectedBack) != std::string::npos,
                "zoom restored to the initial value and layout");
         const std::string cfgBytes = ReadFileBytes (sandbox.dataDir / L"config.json");
+        check (cfgBytes == cfgBeforeZoom, "zoom test hook leaves config.json byte-identical");
         check (cfgBytes.find ("\"zoom\": " + std::to_string (zoomed)) == std::string::npos,
-               "zoom test hook does not persist into config.json");
+               "zoom test hook does not persist the new zoom value");
     }
 
     // Beat page: topbar tab switch, local BPM/key analysis of a synthetic WAV and the copy-BPM
@@ -1378,6 +1454,8 @@ int main ()
                 SendMessageW (prodChildren.host, kMsgSnapshot, 0, 0);
                 SendMessageW (prodChildren.host, kMsgWorker, 0, 0); // malformed: null payload
                 SendMessageW (prodChildren.host, kMsgQr, 0, 0);     // malformed: null payload
+                SendMessageW (prodChildren.host, kMsgWorker, 0, 0x1234); // malformed: bogus pointer
+                SendMessageW (prodChildren.host, kMsgQr, 0, 0x1234);     // malformed: bogus pointer
                 PumpFor (200);
                 const std::string prodCfgAfter = ReadFileBytes (prodCfgPath);
                 check (prodCfgAfter == prodConfig,

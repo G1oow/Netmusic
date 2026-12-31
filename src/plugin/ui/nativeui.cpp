@@ -30,8 +30,10 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1400,6 +1402,56 @@ struct NativeUi::Impl
             log (line);
     }
 
+    // Posted worker / QR reply messages carry heap pointers. Only pointers registered here by the
+    // posting code are accepted, so malformed or foreign WM_APP payloads are ignored instead of
+    // being dereferenced and deleted.
+    std::mutex msgPtrMutex;
+    std::unordered_set<const void*> liveWorkerMsgs;
+    std::unordered_set<const void*> liveQrMsgs;
+
+    void PostWorkerMsg (WorkerMsg* m)
+    {
+        if (! m)
+            return;
+        {
+            std::lock_guard<std::mutex> lk (msgPtrMutex);
+            liveWorkerMsgs.insert (m);
+        }
+        const HWND target = hwnd;
+        if (! target || ! PostMessageW (target, kMsgWorker, 0, reinterpret_cast<LPARAM> (m)))
+        {
+            std::lock_guard<std::mutex> lk (msgPtrMutex);
+            liveWorkerMsgs.erase (m);
+            delete m;
+        }
+    }
+
+    void PostQrMsg (HWND target, QrMsg* m)
+    {
+        if (! m)
+            return;
+        {
+            std::lock_guard<std::mutex> lk (msgPtrMutex);
+            liveQrMsgs.insert (m);
+        }
+        if (! target || ! PostMessageW (target, kMsgQr, 0, reinterpret_cast<LPARAM> (m)))
+        {
+            std::lock_guard<std::mutex> lk (msgPtrMutex);
+            liveQrMsgs.erase (m);
+            delete m;
+        }
+    }
+
+    bool TakeLiveMsg (std::unordered_set<const void*>& set, const void* p)
+    {
+        std::lock_guard<std::mutex> lk (msgPtrMutex);
+        const auto it = set.find (p);
+        if (it == set.end ())
+            return false;
+        set.erase (it);
+        return true;
+    }
+
     float EffDpi () const
     {
         return static_cast<float> (dpi) * (static_cast<float> (config.zoom) / 100.f);
@@ -2622,6 +2674,11 @@ void NativeUi::Impl::Destroy ()
             delete reinterpret_cast<WorkerMsg*> (msg.lParam);
         while (PeekMessageW (&msg, hwnd, kMsgQr, kMsgQr, PM_REMOVE))
             delete reinterpret_cast<QrMsg*> (msg.lParam);
+        {
+            std::lock_guard<std::mutex> lk (msgPtrMutex);
+            liveWorkerMsgs.clear ();
+            liveQrMsgs.clear ();
+        }
         HWND old = hwnd;
         hwnd = nullptr;
         DestroyWindow (old);
@@ -2762,8 +2819,7 @@ void NativeUi::Impl::StartResolve ()
             WorkerMsg* m = new WorkerMsg ();
             m->kind = WKind::Stage;
             m->stage = stageName;
-            if (! PostMessageW (hwnd, kMsgWorker, 0, reinterpret_cast<LPARAM> (m)))
-                delete m;
+            PostWorkerMsg (m);
         };
         cb.onProgress = [this, lastPercent] (uint64_t g, uint64_t t) mutable {
             const int pct = t > 0 ? static_cast<int> ((g * 100) / t) : -1;
@@ -2774,15 +2830,13 @@ void NativeUi::Impl::StartResolve ()
             m->kind = WKind::Progress;
             m->got = g;
             m->total = t;
-            if (! PostMessageW (hwnd, kMsgWorker, 0, reinterpret_cast<LPARAM> (m)))
-                delete m;
+            PostWorkerMsg (m);
         };
         Fetch::Result result = Fetch::Run (text, cfg, cb);
         WorkerMsg* m = new WorkerMsg ();
         m->kind = WKind::Result;
         m->result = std::move (result);
-        if (! PostMessageW (hwnd, kMsgWorker, 0, reinterpret_cast<LPARAM> (m)))
-            delete m;
+        PostWorkerMsg (m);
         workerDone = true;
     });
     InvalidateUi ();
@@ -2918,8 +2972,7 @@ void NativeUi::Impl::StartCover ()
         m->coverW = w;
         m->coverH = h;
         m->pixels = std::move (pixels);
-        if (! PostMessageW (hwnd, kMsgWorker, 0, reinterpret_cast<LPARAM> (m)))
-            delete m;
+        PostWorkerMsg (m);
     });
 }
 
@@ -3079,8 +3132,7 @@ void NativeUi::Impl::StartAnalysis (bool force)
         m->cached = r.cached;
         m->keyName = r.keyName;
         m->analysisError = r.error;
-        if (! PostMessageW (hwnd, kMsgWorker, 0, reinterpret_cast<LPARAM> (m)))
-            delete m;
+        PostWorkerMsg (m);
     });
     InvalidateUi ();
 }
@@ -3216,8 +3268,7 @@ void NativeUi::Impl::StartQrLogin ()
         first->ok = key.ok;
         first->key = key.key;
         first->error = key.error;
-        if (! PostMessageW (target, kMsgQr, 0, reinterpret_cast<LPARAM> (first)))
-            delete first;
+        PostQrMsg (target, first);
         if (! key.ok)
             return;
         const std::wstring unikey = key.key;
@@ -3238,8 +3289,7 @@ void NativeUi::Impl::StartQrLogin ()
             status->kind = QrMsgKind::Status;
             status->token = token;
             status->check = std::move (check);
-            if (! PostMessageW (target, kMsgQr, 0, reinterpret_cast<LPARAM> (status)))
-                delete status;
+            PostQrMsg (target, status);
             if (pollState == Netease::QrStatus::Confirmed || pollState == Netease::QrStatus::Expired ||
                 pollState == Netease::QrStatus::Error)
                 return;
@@ -4579,12 +4629,12 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         self->OnTimer (static_cast<UINT_PTR> (wp));
         return 0;
     case kMsgWorker:
-        if (! lp)
+        if (! lp || ! self->TakeLiveMsg (self->liveWorkerMsgs, reinterpret_cast<const void*> (lp)))
             return 0;
         self->OnWorker (reinterpret_cast<WorkerMsg*> (lp));
         return 0;
     case kMsgQr:
-        if (! lp)
+        if (! lp || ! self->TakeLiveMsg (self->liveQrMsgs, reinterpret_cast<const void*> (lp)))
             return 0;
         self->OnQrMessage (reinterpret_cast<QrMsg*> (lp));
         return 0;

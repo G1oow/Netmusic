@@ -560,12 +560,48 @@ int CmdHttpTest ()
     return ok ? 0 : 1;
 }
 
+// Saves an environment variable so CmdEnvTest restores the caller's state exactly.
+struct EnvGuard
+{
+    const wchar_t* name;
+    bool existed = false;
+    std::wstring value;
+    explicit EnvGuard (const wchar_t* n) : name (n)
+    {
+        wchar_t buf[4096] = {};
+        SetLastError (ERROR_SUCCESS);
+        const DWORD len = GetEnvironmentVariableW (name, buf, 4096);
+        if (len > 0 && len < 4096)
+        {
+            existed = true;
+            value.assign (buf, len);
+        }
+        else
+        {
+            existed = GetLastError () != ERROR_ENVVAR_NOT_FOUND;
+        }
+    }
+    ~EnvGuard ()
+    {
+        if (existed)
+            SetEnvironmentVariableW (name, value.c_str ());
+        else
+            SetEnvironmentVariableW (name, nullptr);
+    }
+};
+
 int CmdEnvTest ()
 {
     bool ok = true;
+    EnvGuard dataDirGuard (L"NETMUSIC_DATA_DIR");
+    EnvGuard testModeGuard (L"NETMUSIC_EDITOR_TEST");
+    EnvGuard apiBaseGuard (L"NETMUSIC_API_BASE");
+
     wchar_t tmp[1024] = {};
     const DWORD n = GetTempPathW (1024, tmp);
-    const std::wstring tempDir = std::wstring (tmp, n) + L"netmusic-nettest-data";
+    const std::wstring tempDir = std::wstring (tmp, n) + L"netmusic-nettest-data-" +
+                                 std::to_wstring (GetCurrentProcessId ()) + L"-" +
+                                 std::to_wstring (GetTickCount64 ());
     SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", tempDir.c_str ());
     const bool dataRedirect = Runtime::DataDir ().wstring () == tempDir;
     SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", nullptr);
@@ -581,12 +617,14 @@ int CmdEnvTest ()
     TCheck (ok, L"env-api-base-nontest-ignored", Netease::ApiBaseUrl () == L"https://music.163.com");
     SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", L"1");
     TCheck (ok, L"env-api-base-test-loopback", Netease::ApiBaseUrl () == L"http://127.0.0.1:9");
+    SetEnvironmentVariableW (L"NETMUSIC_API_BASE", L"http://[::1]:9");
+    TCheck (ok, L"env-api-base-test-ipv6-loopback", Netease::ApiBaseUrl () == L"http://[::1]:9");
+    SetEnvironmentVariableW (L"NETMUSIC_API_BASE", L"http://127.0.0.1@evil.example");
+    TCheck (ok, L"env-api-base-test-userinfo-ignored", Netease::ApiBaseUrl () == L"https://music.163.com");
     SetEnvironmentVariableW (L"NETMUSIC_API_BASE", L"https://music.163.com.evil.example");
     TCheck (ok, L"env-api-base-test-remote-ignored", Netease::ApiBaseUrl () == L"https://music.163.com");
     SetEnvironmentVariableW (L"NETMUSIC_API_BASE", L"http://music.163.com.evil.example");
     TCheck (ok, L"env-api-base-test-fake-loopback-ignored", Netease::ApiBaseUrl () == L"https://music.163.com");
-    SetEnvironmentVariableW (L"NETMUSIC_API_BASE", nullptr);
-    SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", nullptr);
     Print (L"envtest", ok ? L"ok" : L"FAIL");
     return ok ? 0 : 1;
 }

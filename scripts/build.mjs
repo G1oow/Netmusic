@@ -153,7 +153,10 @@ function newestHeaderMtime (dir) {
   }
   return newest;
 }
-const headersMtime = newestHeaderMtime (path.join (repo, 'src', 'plugin'));
+const headersMtime = Math.max(
+  newestHeaderMtime (path.join (repo, 'src', 'plugin')),
+  newestHeaderMtime (path.join (repo, 'tools')),
+);
 
 function objPathFor(src) {
   const name = rel(src).replace(/[\\/.:]/g, '_') + '.obj';

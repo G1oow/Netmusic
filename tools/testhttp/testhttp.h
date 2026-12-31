@@ -110,13 +110,14 @@ public:
     void Stop ()
     {
         stop_ = true;
+        // Let the accept loop observe stop_ and exit before closing the listening socket.
+        if (acceptThread_.joinable ())
+            acceptThread_.join ();
         if (listenSock_ != INVALID_SOCKET)
         {
             closesocket (listenSock_);
             listenSock_ = INVALID_SOCKET;
         }
-        if (acceptThread_.joinable ())
-            acceptThread_.join ();
         {
             std::lock_guard<std::mutex> lk (clientMutex_);
             for (SOCKET cs : activeClients_)
@@ -366,16 +367,19 @@ private:
 
     void Finish (SOCKET c)
     {
-        closesocket (c);
-        std::lock_guard<std::mutex> lk (clientMutex_);
-        for (size_t i = 0; i < activeClients_.size (); ++i)
+        // Unregister before closing so Stop() never shuts down an already-closed (possibly reused) handle.
         {
-            if (activeClients_[i] == c)
+            std::lock_guard<std::mutex> lk (clientMutex_);
+            for (size_t i = 0; i < activeClients_.size (); ++i)
             {
-                activeClients_.erase (activeClients_.begin () + static_cast<std::ptrdiff_t> (i));
-                break;
+                if (activeClients_[i] == c)
+                {
+                    activeClients_.erase (activeClients_.begin () + static_cast<std::ptrdiff_t> (i));
+                    break;
+                }
             }
         }
+        closesocket (c);
     }
 
     SOCKET listenSock_ = INVALID_SOCKET;

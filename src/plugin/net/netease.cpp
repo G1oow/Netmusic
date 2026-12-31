@@ -17,12 +17,27 @@ bool IsLoopbackBase (const std::wstring& url)
     const std::wstring low = Text::ToLower (Text::Trim (url));
     if (low.compare (0, 7, L"http://") != 0)
         return false;
-    const size_t hostStart = 7;
-    size_t hostEnd = low.find_first_of (L":/", hostStart);
-    if (hostEnd == std::wstring::npos)
-        hostEnd = low.size ();
-    const std::wstring host = low.substr (hostStart, hostEnd - hostStart);
-    return host == L"127.0.0.1" || host == L"localhost" || host == L"::1" || host == L"[::1]";
+    const std::wstring rest = low.substr (7);
+    size_t authEnd = rest.find_first_of (L"/?#");
+    if (authEnd == std::wstring::npos)
+        authEnd = rest.size ();
+    const std::wstring authority = rest.substr (0, authEnd);
+    if (authority.empty () || authority.find (L'@') != std::wstring::npos)
+        return false; // userinfo is never allowed: http would connect to the real host
+    std::wstring host;
+    if (authority[0] == L'[')
+    {
+        const size_t close = authority.find (L']');
+        if (close == std::wstring::npos)
+            return false;
+        host = authority.substr (1, close - 1);
+    }
+    else
+    {
+        const size_t colon = authority.find (L':');
+        host = colon == std::wstring::npos ? authority : authority.substr (0, colon);
+    }
+    return host == L"127.0.0.1" || host == L"localhost" || host == L"::1";
 }
 
 // Test seam (T01): the API base may point at a local loopback server only when the test-mode
