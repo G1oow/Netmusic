@@ -1543,6 +1543,8 @@ int main ()
                                   : 0.0;
         const int cx = static_cast<int> (std::lround (((r[0] + r[2]) * 0.5 + dx) * scale));
         const int cy = static_cast<int> (std::lround (((r[1] + r[3]) * 0.5 - scroll) * scale));
+        if (pxW <= 0 || pxH <= 0 || cx < 0 || cy < 0 || cx >= pxW || cy >= pxH)
+            return false;
         const LPARAM pt = MAKELPARAM (cx, cy);
         SendMessageW (host, WM_LBUTTONDOWN, MK_LBUTTON, pt);
         SendMessageW (host, WM_LBUTTONUP, 0, pt);
@@ -1592,6 +1594,38 @@ int main ()
         }
         PumpFor (30);
     };
+    auto scrollDrawerRectVisible = [&] (const char* rectKey) -> bool {
+        if (! children.host)
+            return false;
+        PumpUntil ([&] () { return drawerAnimVal (layoutNow ()) >= 0.999999; }, 3000);
+        for (int i = 0; i < 24; ++i)
+        {
+            const std::string l = layoutNow ();
+            double r[4] = {0, 0, 0, 0}, hdr[4] = {0, 0, 0, 0};
+            if (! rectField (l, rectKey, r) || ! rectField (l, "drawerHeader", hdr) || r[2] <= r[0])
+                return false;
+            const double scroll = std::strtod (FieldOf (l, " drawerScroll=").c_str (), nullptr);
+            const double h = std::strtod (FieldOf (l, " h=").c_str (), nullptr);
+            const double visTop = r[1] - scroll;
+            const double visBot = r[3] - scroll;
+            if (visTop >= hdr[3] + 0.5 && visBot <= h - 0.5)
+                return clickRectInLine (children.host, l, rectKey, true);
+            if (visTop < hdr[3] + 0.5)
+                SendMessageW (children.host, WM_MOUSEWHEEL, MAKEWPARAM (0, WHEEL_DELTA), 0);
+            else
+                SendMessageW (children.host, WM_MOUSEWHEEL, MAKEWPARAM (0, -WHEEL_DELTA), 0);
+            PumpFor (30);
+        }
+        const std::string last = layoutNow ();
+        double r[4] = {0, 0, 0, 0}, hdr[4] = {0, 0, 0, 0};
+        if (! rectField (last, rectKey, r) || ! rectField (last, "drawerHeader", hdr))
+            return false;
+        const double scroll = std::strtod (FieldOf (last, " drawerScroll=").c_str (), nullptr);
+        const double h = std::strtod (FieldOf (last, " h=").c_str (), nullptr);
+        if (r[1] - scroll < hdr[3] || r[3] - scroll > h)
+            return false;
+        return clickRectInLine (children.host, last, rectKey, true);
+    };
     auto clickQrLoginButtonReal = [&] () -> bool {
         if (! children.host)
             return false;
@@ -1604,8 +1638,8 @@ int main ()
         return clickRectInLine (children.host, l, "qrBtn", true);
     };
     auto clickQrGuideButtonReal = [&] () -> bool {
-        const std::string l = layoutNow ();
-        return clickRectInLine (children.host, l, "qrCookieBtn", true);
+        PumpFor (30);
+        return scrollDrawerRectVisible ("qrCookieBtn");
     };
     auto clickQrBtnOn = [&] (HWND nativeHost) -> bool {
         if (! nativeHost)
@@ -2802,12 +2836,18 @@ int main ()
         check (closeDrawerReal (), "T14: drawer closed before QR real-flow tests");
         check (openDrawerReal (), "T14: drawer opened via real settings button click");
         const std::wstring origCookieEditText = editTextWide (cookieCtl);
+        auto replaceCookieTextAsUser = [&] (const std::wstring& text) {
+            if (! cookieCtl)
+                return;
+            SendMessageW (cookieCtl, EM_SETSEL, 0, static_cast<LPARAM> (-1));
+            SendMessageW (cookieCtl, EM_REPLACESEL, 0, reinterpret_cast<LPARAM> (text.c_str ()));
+        };
         SetEnvironmentVariableW (L"NETMUSIC_API_BASE", qrSrv.BaseUrl ().c_str ());
 
         // Establish an unlogged baseline through the real Save button so 803 flips topbar state.
-        SetWindowTextW (cookieCtl, L"");
+        replaceCookieTextAsUser (L"");
         const size_t clearSaveFrom = readLog ().size ();
-        check (clickRectInLine (children.host, layoutNow (), "saveBtn", true) &&
+        check (scrollDrawerRectVisible ("saveBtn") &&
                    PumpUntil ([&] () {
                        return LastLineFor (readLog ().substr (clearSaveFrom), "event=saveSettings ok=1")
                                   .find ("cookieSet=0") != std::string::npos;
@@ -3064,6 +3104,21 @@ int main ()
         check (closeDrawerReal () && openDrawerReal (), "T14: clean Idle drawer before removed-ID probes");
         const std::string cfgBeforeRemoved = ReadFileBytes (qrCfgPath);
         const std::string layoutBeforeRemoved = layoutNow ();
+        auto projectStateLine = [&] () {
+            const size_t from = readLog ().size ();
+            SendMessageW (children.host, kMsgProjectStateInfo, 0, 0);
+            std::string line = LastLineFor (readLog ().substr (from), "event=project-state-info");
+            while (! line.empty () && (line.back () == '\r' || line.back () == '\n'))
+                line.pop_back ();
+            return line;
+        };
+        auto trackSummary = [] (const std::string& l) {
+            return FieldOf (l, " hasTrack=") + "|" + FieldOf (l, " cacheReady=") + "|" +
+                   FieldOf (l, " beatState=") + "|" + FieldOf (l, " titleHex=") + "|" +
+                   FieldOf (l, " filePathHex=");
+        };
+        const std::string projBeforeRemoved = projectStateLine ();
+        check (! projBeforeRemoved.empty (), "T14: captured project-state-info baseline before removed-ID probes");
         const std::wstring probePath = L"C:\\nonexistent-t14-probe.wav";
         const std::wstring probeKey = qrKey1;
         const size_t removedLogFrom = readLog ().size ();
@@ -3080,30 +3135,177 @@ int main ()
         check (rm1 == 0 && rm2 == 0 && rm3 == 0 && rm4 == 0 && rm5 == 0 &&
                    ReadFileBytes (qrCfgPath) == cfgBeforeRemoved,
                "T14: removed fake-cookie/track/beat/QR messages return 0 and leave config.json untouched in TestMode");
+        const std::string projAfterRemoved = projectStateLine ();
         check (FieldOf (afterRemovedLayout, " qrState=") == FieldOf (layoutBeforeRemoved, " qrState=") &&
+                   FieldOf (afterRemovedLayout, " page=") == FieldOf (layoutBeforeRemoved, " page=") &&
+                   trackSummary (projAfterRemoved) == trackSummary (projBeforeRemoved) &&
                    removedTail.find ("event=qr-test") == std::string::npos &&
                    removedTail.find ("event=qr-login") == std::string::npos &&
                    removedTail.find ("event=qr-start") == std::string::npos &&
                    removedTail.find ("event=analysis") == std::string::npos,
-               "T14: removed message IDs cause no QR/track/analysis state or log side effects");
-        // 6) Binary audit: compiled plugin has no fake-cookie sentinel or QR hook strings.
+               "T14: removed message IDs leave QR/page/track/beat state unchanged with no side-effect logs");
+        // 6) Binary audit: compiled plugin has no fake-cookie sentinel or QR/track hook strings.
         const std::string dllBytes = ReadFileBytes (pluginPath);
         check (dllBytes.size () > 100000 &&
                    dllBytes.find ("editortest-fake-music-u") == std::string::npos &&
                    dllBytes.find ("editortest-csrf") == std::string::npos &&
                    ! BytesContainWide (dllBytes, L"editortest-fake-music-u") &&
                    ! BytesContainWide (dllBytes, L"editortest-csrf") &&
-                   ! BytesContainWide (dllBytes, L"event=qr-test"),
-               "T14: built plugin binary contains no fake-cookie sentinel or qr-test event strings");
+                   ! BytesContainWide (dllBytes, L"event=qr-test") &&
+                   ! BytesContainWide (dllBytes, L"节拍测试曲目") &&
+                   ! BytesContainWide (dllBytes, L"周杰伦 - 晴天.flac"),
+               "T14: built plugin binary contains no fake-cookie sentinel or qr/track test hook strings");
+        // 7) Overlong unikey fails QR encoding -> terminal Error, worker cancelled before any poll.
+        const std::wstring longKey (140, L'a');
+        qrSrv.ClearRequests ();
+        qrSrv.SetRoute ("/api/login/qrcode/unikey", qrResp (qrKeyBody (longKey)));
+        qrSrv.SetRouteSequence ("/api/login/qrcode/client/login", {r801});
+        check (clickQrLoginButtonReal (), "T14: real click on scan button for overlong unikey case");
+        const bool encodeErr = PumpUntil ([&] () {
+            const std::string l = layoutNow ();
+            return FieldOf (l, " qrState=") == "6" &&
+                   FieldOf (l, " qrStatusHex=") == WideHex (L"二维码生成失败");
+        }, 5000);
+        check (encodeErr && FieldOf (layoutNow (), " qrRisk=") == "0" &&
+                   LastLineFor (readLog (), "event=qr-key ok=0 encode-failed").size () > 0,
+               "T14: overlong unikey enters non-risk QR encode failure Error state");
+        PumpFor (2500);
+        check (FieldOf (layoutNow (), " qrState=") == "6" &&
+                   FieldOf (layoutNow (), " qrStatusHex=") == WideHex (L"二维码生成失败") &&
+                   reqCountPrefix (qrSrv, "/api/login/qrcode/client/login") == 0,
+               "T14: encode failure cancels worker so zero poll requests occur even after 2.5s");
+        // 8) HTTP non-200 responses carrying risk codes 8821 / -462 still enter risk Error + guide.
+        TestHttp::Response http403risk8821;
+        http403risk8821.status = 403;
+        http403risk8821.body = "{\"code\":8821,\"message\":\"risk\"}";
+        TestHttp::Response http403riskM462;
+        http403riskM462.status = 403;
+        http403riskM462.body = "{\"code\":-462,\"message\":\"risk\"}";
+        qrSrv.ClearRequests ();
+        qrSrv.SetRoute ("/api/login/qrcode/unikey", http403risk8821);
+        qrSrv.SetRouteSequence ("/api/login/qrcode/client/login", {r801});
+        check (clickQrLoginButtonReal (), "T14: real click on scan button for HTTP 403 key 8821");
+        const bool keyHttp8821 = PumpUntil ([&] () {
+            const std::string l = layoutNow ();
+            return FieldOf (l, " qrState=") == "6" && FieldOf (l, " qrRisk=") == "1";
+        }, 5000);
+        const std::string http8821Layout = layoutNow ();
+        double httpGuideR[4] = {0, 0, 0, 0}, httpHdrR[4] = {0, 0, 0, 0};
+        rectField (http8821Layout, "qrCookieBtn", httpGuideR);
+        rectField (http8821Layout, "drawerHeader", httpHdrR);
+        const double httpScroll = std::strtod (FieldOf (http8821Layout, " drawerScroll=").c_str (), nullptr);
+        const double httpH = std::strtod (FieldOf (http8821Layout, " h=").c_str (), nullptr);
+        check (keyHttp8821 &&
+                   FieldOf (http8821Layout, " qrStatusHex=") == WideHex (L"触发风控验证（8821）") &&
+                   httpGuideR[2] > httpGuideR[0] &&
+                   httpGuideR[1] - httpScroll >= httpHdrR[3] - 0.5 &&
+                   httpGuideR[3] - httpScroll <= httpH + 0.5 &&
+                   reqCountPrefix (qrSrv, "/api/login/qrcode/client/login") == 0,
+               "T14: HTTP 403 body code=8821 on key endpoint enters risk Error with visible guide and no polling");
+        qrSrv.SetRoute ("/api/login/qrcode/unikey", http403riskM462);
+        check (clickQrLoginButtonReal (), "T14: real click on scan button for HTTP 403 key -462");
+        const bool keyHttp462 = PumpUntil ([&] () {
+            const std::string l = layoutNow ();
+            return FieldOf (l, " qrState=") == "6" && FieldOf (l, " qrRisk=") == "1" &&
+                   FieldOf (l, " qrStatusHex=") == WideHex (L"触发风控拦截（-462）");
+        }, 5000);
+        check (keyHttp462, "T14: HTTP 403 body code=-462 on key endpoint enters -462 risk Error state");
+        const std::wstring qrKeyHttpPoll = L"c114b2f0-1123-4f5e-8a91-2c6d0f9e8871";
+        qrSrv.SetRoute ("/api/login/qrcode/unikey", qrResp (qrKeyBody (qrKeyHttpPoll)));
+        qrSrv.SetRouteSequence ("/api/login/qrcode/client/login", {http403risk8821});
+        check (clickQrLoginButtonReal (), "T14: real click on scan button for HTTP 403 poll 8821");
+        const bool pollHttp8821 = PumpUntil ([&] () {
+            const std::string l = layoutNow ();
+            return FieldOf (l, " qrState=") == "6" && FieldOf (l, " qrRisk=") == "1" &&
+                   FieldOf (l, " qrStatusHex=") == WideHex (L"触发风控验证（8821）");
+        }, 8000);
+        check (pollHttp8821 &&
+                   LastLineFor (readLog (), "event=qr-error risk=1").find ("code=8821") != std::string::npos,
+               "T14: HTTP 403 body code=8821 on poll endpoint enters risk Error with guide state");
+        // 9) Small window (560x460 client) at zoom 150: guide auto-scrolls into view and real click works.
+        RECT qrWr {}, qrCr {};
+        GetWindowRect (hwnd, &qrWr);
+        GetClientRect (hwnd, &qrCr);
+        const int qrNcW = static_cast<int> ((qrWr.right - qrWr.left) - (qrCr.right - qrCr.left));
+        const int qrNcH = static_cast<int> ((qrWr.bottom - qrWr.top) - (qrCr.bottom - qrCr.top));
+        const int qrOrigW = static_cast<int> (qrCr.right - qrCr.left);
+        const int qrOrigH = static_cast<int> (qrCr.bottom - qrCr.top);
+        auto qrCurZoom = [&] () {
+            return static_cast<int> (std::strtol (FieldOf (layoutNow (), " zoom=").c_str (), nullptr, 10));
+        };
+        auto qrResizeTo = [&] (int cw, int ch) {
+            SetWindowPos (hwnd, nullptr, 0, 0, cw + qrNcW, ch + qrNcH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            return PumpUntil ([&] () {
+                return FieldOf (layoutNow (), " px=") == std::to_string (cw) + "x" + std::to_string (ch);
+            }, 3000);
+        };
+        auto qrZoomTo = [&] (int target) {
+            for (int guard = 0; guard < 24; ++guard)
+            {
+                const int cur = qrCurZoom ();
+                if (cur == target || cur <= 0)
+                    return cur;
+                SendMessageW (children.host, kMsgZoom,
+                              static_cast<WPARAM> (static_cast<INT_PTR> (target > cur ? 1 : -1)), 0);
+            }
+            return qrCurZoom ();
+        };
+        qrSrv.SetRoute ("/api/login/qrcode/unikey", http403risk8821);
+        const bool smallResized = qrResizeTo (560, 460);
+        check (smallResized && qrZoomTo (150) == 150,
+               "T14: host resized to 560x460 client at zoom 150 for small risk layout");
+        check (clickQrLoginButtonReal (), "T14: real click on scan button in small high-zoom window");
+        const bool smallRisk = PumpUntil ([&] () {
+            const std::string l = layoutNow ();
+            return FieldOf (l, " qrState=") == "6" && FieldOf (l, " qrRisk=") == "1";
+        }, 5000);
+        const std::string smallRiskLine = layoutNow ();
+        double smallGuide[4] = {0, 0, 0, 0}, smallHdr[4] = {0, 0, 0, 0};
+        rectField (smallRiskLine, "qrCookieBtn", smallGuide);
+        rectField (smallRiskLine, "drawerHeader", smallHdr);
+        const double smallScroll = std::strtod (FieldOf (smallRiskLine, " drawerScroll=").c_str (), nullptr);
+        const double smallH = std::strtod (FieldOf (smallRiskLine, " h=").c_str (), nullptr);
+        check (smallRisk && smallGuide[2] > smallGuide[0] &&
+                   smallGuide[1] - smallScroll >= smallHdr[3] - 0.5 &&
+                   smallGuide[3] - smallScroll <= smallH + 0.5,
+               "T14: at 560x460 and zoom 150 risk guide button auto-scrolls fully inside visible drawer body");
+        check (scrollDrawerRectVisible ("qrCookieBtn"),
+               "T14: small high-zoom guide button clickable via real scroll + click");
+        PumpFor (100);
+        check (GetFocus () == cookieCtl &&
+                   LastLineFor (readLog (), "event=qr-cookie-guide").find ("visible=1") != std::string::npos,
+               "T14: small high-zoom real guide click focuses Cookie EDIT with visible=1");
+        check (qrZoomTo (initialZoom) == initialZoom && qrResizeTo (qrOrigW, qrOrigH) &&
+                   qrCurZoom () == initialZoom,
+               "T14: restored original client size and non-persisted initial zoom after small risk test");
         // Restore original cookie (in-memory via real Save + on-disk exact bytes) and API env.
-        SetWindowTextW (cookieCtl, origCookieEditText.c_str ());
+        replaceCookieTextAsUser (origCookieEditText);
         const size_t restoreSaveFrom = readLog ().size ();
-        clickRectInLine (children.host, layoutNow (), "saveBtn", true);
-        PumpUntil ([&] () {
-            return LastLineFor (readLog ().substr (restoreSaveFrom), "event=saveSettings ok=1").size () > 0;
-        }, 4000);
+        check (scrollDrawerRectVisible ("saveBtn") &&
+                   PumpUntil ([&] () {
+                       return LastLineFor (readLog ().substr (restoreSaveFrom), "event=saveSettings ok=1").size () > 0;
+                   }, 4000) &&
+                   editTextWide (cookieCtl) == origCookieEditText,
+               "T14: original cookie restored via real Save button click and edit box verified");
         check (closeDrawerReal (), "T14: drawer closed after real QR flow tests");
         WriteTextFile (qrCfgPath, qrCfgBefore);
+        auto asciiHexLower = [] (const std::string& s) {
+            static const char kHexDigits[] = "0123456789abcdef";
+            std::string out;
+            out.reserve (s.size () * 2);
+            for (unsigned char c : s)
+            {
+                out.push_back (kHexDigits[c >> 4]);
+                out.push_back (kHexDigits[c & 15]);
+            }
+            return out;
+        };
+        const std::string fullQrLog = readLog ();
+        check (fullQrLog.find (muVal) == std::string::npos &&
+                   fullQrLog.find (csrfVal) == std::string::npos &&
+                   fullQrLog.find (asciiHexLower (muVal)) == std::string::npos &&
+                   fullQrLog.find (asciiHexLower (csrfVal)) == std::string::npos,
+               "T14: entire bridge log contains neither raw nor lowercase-hex cookie values");
         SetEnvironmentVariableW (L"NETMUSIC_API_BASE", hadPrevApiQr ? prevApiQrVal.c_str () : nullptr);
         qrSrv.Stop ();
         SendMessageW (children.host, kMsgPage, 0, 0);
@@ -6286,13 +6488,13 @@ int main ()
             check (prodChildren.host != nullptr, "production-gate: native UI host window created");
             if (prodChildren.host)
             {
-                SendMessageW (prodChildren.host, kRemovedMsgQrTest, 4, 0); // removed fake-cookie hook
-                SendMessageW (prodChildren.host, kRemovedMsgQrTest, 1,
-                              reinterpret_cast<LPARAM> (L"4aa71c2e-506e-45d6-8251-a93bbaf70277"));
+                const LRESULT prodRmA = SendMessageW (prodChildren.host, kRemovedMsgQrTest, 4, 0);
+                const LRESULT prodRmB = SendMessageW (prodChildren.host, kRemovedMsgQrTest, 1,
+                                                      reinterpret_cast<LPARAM> (L"4aa71c2e-506e-45d6-8251-a93bbaf70277"));
                 SendMessageW (prodChildren.host, kMsgZoom, 1, 0);
                 SendMessageW (prodChildren.host, kMsgPage, 1, 0);
-                SendMessageW (prodChildren.host, kRemovedMsgPreviewTrack, 1, 0);
-                SendMessageW (prodChildren.host, kRemovedMsgBeatTest, 1, 0);
+                const LRESULT prodRmC = SendMessageW (prodChildren.host, kRemovedMsgPreviewTrack, 1, 0);
+                const LRESULT prodRmD = SendMessageW (prodChildren.host, kRemovedMsgBeatTest, 1, 0);
                 SendMessageW (prodChildren.host, kMsgOpenSettings, 1, 0);
                 SendMessageW (prodChildren.host, kMsgSnapshot, 0, 0);
                 SendMessageW (prodChildren.host, kMsgWorker, 0, 0); // malformed: null payload
@@ -6300,7 +6502,7 @@ int main ()
                 SendMessageW (prodChildren.host, kMsgWorker, 0, 0x1234); // malformed: bogus pointer
                 SendMessageW (prodChildren.host, kMsgQr, 0, 0x1234);     // malformed: bogus pointer
                 SendMessageW (prodChildren.host, kMsgFaultTest, 51, 0);  // would throw if not gated
-                SendMessageW (prodChildren.host, kRemovedMsgQrStart, 0, 0);
+                const LRESULT prodRmE = SendMessageW (prodChildren.host, kRemovedMsgQrStart, 0, 0);
                 SendMessageW (prodChildren.host, kMsgMsgStats, 0, 0);
                 SendMessageW (prodChildren.host, kMsgDragDeferBegin, 0, 0);
                 SendMessageW (prodChildren.host, kMsgPostFailTest, 0, 0);
@@ -6315,6 +6517,8 @@ int main ()
                 const LRESULT prodT12c = SendMessageW (prodChildren.host, kMsgRenderFailTest, 2, 0);
                 check (prodT12a == 0 && prodT12b == 0 && prodT12c == 0,
                        "production-gate: T12 main-frame/pixel/fail hooks are ignored outside test mode");
+                check (prodRmA == 0 && prodRmB == 0 && prodRmC == 0 && prodRmD == 0 && prodRmE == 0,
+                       "production-gate: removed preview/beat/QR message IDs return 0 outside test mode");
                 check (SendMessageW (prodChildren.host, kMsgProjectStateInfo, 0, 0) == 0,
                        "production-gate: T13 project state info hook returns 0 outside test mode");
                 {

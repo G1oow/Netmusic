@@ -3248,11 +3248,17 @@ struct NativeUi::Impl
                 r.bottom -= drawerScroll;
                 return r;
             };
-            if (InRect (drawerRect (rSaveBtn), x, y))
+            if (y < rDrawerHeader.bottom - 1e-4f || y > H + 1e-4f)
+                return WNone;
+            auto bodyBtnVisible = [&] (const D2D1_RECT_F& r) {
+                const D2D1_RECT_F sr = drawerRect (r);
+                return sr.right > sr.left && sr.top >= rDrawerHeader.bottom - 1e-4f && sr.bottom <= H + 1e-4f;
+            };
+            if (bodyBtnVisible (rSaveBtn) && InRect (drawerRect (rSaveBtn), x, y))
                 return WSave;
-            if (InRect (drawerRect (rClearCacheBtn), x, y))
+            if (bodyBtnVisible (rClearCacheBtn) && InRect (drawerRect (rClearCacheBtn), x, y))
                 return WClearCache;
-            if (InRect (drawerRect (rQrBtn), x, y) && qrState != QrState::Loading)
+            if (bodyBtnVisible (rQrBtn) && InRect (drawerRect (rQrBtn), x, y) && qrState != QrState::Loading)
                 return WQrLogin;
             if (qrState == QrState::Error && qrRiskControl && rQrCookieBtn.right > rQrCookieBtn.left)
             {
@@ -4844,23 +4850,43 @@ void NativeUi::Impl::DrainQrPending ()
     if (! ctx)
         return;
     const std::vector<QrMsg*> batch = ctx->TakePending ();
+    std::vector<QrMsgOwner> owners;
+    owners.reserve (batch.size ());
     for (QrMsg* raw : batch)
-    {
-        QrMsgOwner owner (raw);
+        owners.emplace_back (raw); // noexcept moves after reserve: any throw below frees the whole batch
+    for (auto& owner : owners)
         OnQrMessage (owner.get ());
-    }
 }
 
 void NativeUi::Impl::ApplyQrConfirmed (const std::wstring& rawCookie)
 {
     const std::wstring cookie = Text::NormalizeCookie (rawCookie);
     qrRiskControl = false;
-    if (cookie.empty () || cookie.find (L"MUSIC" L"_U=") == std::wstring::npos)
+    auto hasMusicU = [] (const std::wstring& c) {
+        const std::wstring prefix = std::wstring (L"MUSIC") + L"_U=";
+        size_t pos = 0;
+        while (pos <= c.size ())
+        {
+            size_t end = c.find (L';', pos);
+            if (end == std::wstring::npos)
+                end = c.size ();
+            const std::wstring item = Text::Trim (c.substr (pos, end - pos));
+            if (item.size () > prefix.size () && item.compare (0, prefix.size (), prefix) == 0 &&
+                item.find_first_not_of (L' ', prefix.size ()) != std::wstring::npos)
+                return true;
+            if (end == c.size ())
+                break;
+            pos = end + 1;
+        }
+        return false;
+    };
+    if (! hasMusicU (cookie))
     {
         qrState = QrState::Error;
         qrStatus = L"登录成功但未取得 Cookie";
         qrDetail = L"网易云音乐未返回 " L"MUSIC" L"_U" L"，请重试或手动粘贴 Cookie。";
         qrMatrix = QrCode::Matrix ();
+        qrErrorLogged = true;
         Log (L"event=qr-login ok=0");
         return;
     }
@@ -4896,8 +4922,8 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
     if (! msg || (msg->kind != QrMsgKind::Key && msg->kind != QrMsgKind::Status))
         return;
     if (msg->token == 0 || msg->token != qrToken || ! settingsOpen ||
-        qrState == QrState::Idle || qrState == QrState::Confirmed)
-        return; // stale generation or closed/inactive attempt: payload freed by caller
+        qrState == QrState::Idle || qrState == QrState::Confirmed || qrState == QrState::Error)
+        return; // stale generation or closed/terminal attempt: payload freed by caller
     if ((qrCtx && qrCtx->cancel.Cancelled ()) || msg->check.cancelled)
         return;
     if (! msg->exceptionKind.empty ())
@@ -4922,6 +4948,8 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
                 qrState = QrState::Error;
                 qrStatus = L"二维码生成失败";
                 qrDetail = L"登录链接过长，无法编码；请重试或改用粘贴 Cookie 方式。";
+                if (qrCtx)
+                    qrCtx->cancel.Cancel (); // terminal: stop polling so late 801 cannot overwrite Error
                 Log (L"event=qr-key ok=0 encode-failed");
             }
         }
@@ -4936,7 +4964,6 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
                 qrStatus = msg->code == 8821 ? std::wstring (L"触发风控验证（8821）")
                                              : std::wstring (L"触发风控拦截（-462）");
                 qrDetail = L"网易云要求完成行为验证：请点击「刷新二维码」重试，或点击下方「改用粘贴 Cookie」。";
-                drawerScroll = 0.f;
                 Log (L"event=qr-key ok=0 risk=1 code=" + std::to_wstring (msg->code));
             }
             else
@@ -5003,7 +5030,6 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
             {
                 qrStatus = code8821 ? std::wstring (L"触发风控验证（8821）") : std::wstring (L"触发风控拦截（-462）");
                 qrDetail = L"网易云要求完成行为验证：请点击「刷新二维码」重试，或点击下方「改用粘贴 Cookie」。";
-                drawerScroll = 0.f;
                 Log (L"event=qr-error risk=1 code=" + std::to_wstring (check.code));
             }
             else
@@ -5018,6 +5044,24 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
     }
     layoutDirty = true;
     EnsureLayout ();
+    if (qrState == QrState::Error && qrRiskControl && rQrCookieBtn.right > rQrCookieBtn.left)
+    {
+        // Keep the guide button fully inside the visible drawer body [header.bottom, H] even at
+        // minimum window height / high zoom; drawerScrollMax covers content below the button.
+        float target = rQrCookieBtn.bottom - (H - 6.f);
+        if (rQrCookieBtn.top - target < rDrawerHeader.bottom + 4.f)
+            target = rQrCookieBtn.top - (rDrawerHeader.bottom + 4.f);
+        if (target < 0.f)
+            target = 0.f;
+        if (target > drawerScrollMax)
+            target = drawerScrollMax;
+        if (std::fabs (drawerScroll - target) > 1e-3f)
+        {
+            drawerScroll = target;
+            layoutDirty = true;
+            EnsureLayout ();
+        }
+    }
     UpdateChildren ();
     if (hwnd)
         InvalidateRect (hwnd, nullptr, FALSE);

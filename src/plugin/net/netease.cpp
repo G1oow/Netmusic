@@ -874,6 +874,22 @@ QrKey FetchQrKey (const Http::CancelToken* cancel)
     }
     if (! r.ok)
     {
+        Json::Value errRoot;
+        if (Json::Parse (r.body, errRoot))
+        {
+            if (const auto* v = errRoot.find ("code"))
+                out.code = static_cast<int> (v->integer ());
+            if (out.code == 8821 || out.code == -462)
+            {
+                std::wstring serverMessage = JsonText (errRoot, "message");
+                if (serverMessage.empty ())
+                    serverMessage = JsonText (errRoot, "msg");
+                out.error = out.code == 8821
+                                ? std::wstring (L"网易云要求完成行为验证（8821）：请点击「刷新二维码」重试；或改用粘贴 Cookie")
+                                : RiskControlText (out.code, serverMessage);
+                return out;
+            }
+        }
         out.error = L"请求二维码接口失败：" + (r.error.empty () ? std::wstring (L"网络异常") : r.error);
         return out;
     }
@@ -924,6 +940,23 @@ QrCheck CheckQrLogin (const std::wstring& unikey, const Http::CancelToken* cance
     }
     if (! r.ok)
     {
+        Json::Value errRoot;
+        if (Json::Parse (r.body, errRoot))
+        {
+            if (const auto* v = errRoot.find ("code"))
+                out.code = static_cast<int> (v->integer ());
+            if (out.code == 8821 || out.code == -462)
+            {
+                out.status = QrStatus::Error;
+                std::wstring serverMessage = JsonText (errRoot, "message");
+                if (serverMessage.empty ())
+                    serverMessage = JsonText (errRoot, "msg");
+                out.message = out.code == 8821
+                                  ? std::wstring (L"网易云要求完成行为验证（8821）：请点击「刷新二维码」重试；或改用粘贴 Cookie")
+                                  : RiskControlText (out.code, serverMessage);
+                return out;
+            }
+        }
         out.message = L"请求登录状态失败：" + (r.error.empty () ? std::wstring (L"网络异常") : r.error);
         return out;
     }
