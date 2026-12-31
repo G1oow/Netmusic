@@ -56,6 +56,10 @@ constexpr UINT kMsgQrTest = WM_APP + 0x69;
 constexpr UINT kMsgFaultTest = WM_APP + 0x6A;
 constexpr UINT kMsgQrStart = WM_APP + 0x6B;
 constexpr UINT kMsgMsgStats = WM_APP + 0x6C;
+constexpr UINT kMsgDragDeferBegin = WM_APP + 0x6D;
+constexpr UINT kMsgDragDeferFinish = WM_APP + 0x6E;
+constexpr UINT kMsgPostFailTest = WM_APP + 0x6F;
+constexpr UINT kMsgCoverTest = WM_APP + 0x70;
 constexpr UINT kHostCtrlACommand = 0x7001;
 constexpr UINT kHostBackCommand = 0x7002;
 constexpr UINT kHostDeleteCommand = 0x7003;
@@ -1484,6 +1488,20 @@ int main ()
         SendMessageW (children.host, kMsgOpenSettings, 0, 0);
         PumpFor (450);
 
+        // 3b) Cover worker throws std::exception / unknown.
+        t0 = readLog ().size ();
+        SendMessageW (children.host, kMsgFaultTest, 31, 0);
+        SendMessageW (children.host, kMsgCoverTest, 0, 0);
+        check (waitLog (t0, "event=worker-exception site=cover kind=std", 5000),
+               "cover worker std exception is caught (host survives)");
+        check (waitLog (t0, "event=cover ok=0", 5000), "cover worker std exception resolves to a failed cover");
+        t0 = readLog ().size ();
+        SendMessageW (children.host, kMsgFaultTest, 32, 0);
+        SendMessageW (children.host, kMsgCoverTest, 0, 0);
+        check (waitLog (t0, "event=worker-exception site=cover kind=unknown", 5000),
+               "cover worker unknown exception is caught (host survives)");
+        check (waitLog (t0, "event=cover ok=0", 5000), "cover worker unknown exception resolves to a failed cover");
+
         // 4) UI main dispatch entry catches std::exception and unknown exceptions.
         t0 = readLog ().size ();
         SendMessageW (children.host, kMsgFaultTest, 51, 0);
@@ -1580,6 +1598,26 @@ int main ()
             if (serverOk)
                 SetEnvironmentVariableW (L"NETMUSIC_API_BASE", qrServer.BaseUrl ().c_str ());
 
+            // 5a) QR polling-phase exception (key fetch succeeds, throw before polling).
+            const std::string zhQrPoll = WideToUtf8 (L"扫码登录时发生异常");
+            t0 = readLog ().size ();
+            SendMessageW (children.host, kMsgOpenSettings, 1, 0);
+            PumpFor (400);
+            SendMessageW (children.host, kMsgFaultTest, 61, 0);
+            SendMessageW (children.host, kMsgQrStart, 0, 0);
+            check (waitLog (t0, "event=worker-exception site=qr kind=std", 5000),
+                   "QR polling std exception is caught (host survives)");
+            check (waitLog (t0, zhQrPoll, 5000), "QR polling std exception shows a Chinese polling error");
+            t0 = readLog ().size ();
+            SendMessageW (children.host, kMsgFaultTest, 62, 0);
+            SendMessageW (children.host, kMsgQrStart, 0, 0);
+            check (waitLog (t0, "event=worker-exception site=qr kind=unknown", 5000),
+                   "QR polling unknown exception is caught (host survives)");
+            check (waitLog (t0, zhQrPoll, 5000), "QR polling unknown exception shows a Chinese polling error");
+            SendMessageW (children.host, kMsgQrTest, 0, 0);
+            SendMessageW (children.host, kMsgOpenSettings, 0, 0);
+            PumpFor (450);
+
             HWND pollHost = CreateWindowExW (0, L"NetmusicEditorTestHost", L"Netmusic poll host", WS_OVERLAPPEDWINDOW,
                                              CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr,
                                              GetModuleHandleW (nullptr), nullptr);
@@ -1643,6 +1681,7 @@ int main ()
 
         // 6) Stress: close the host while a background worker is posting messages; every failed
         // post / dropped queue payload must be released.
+        HWND deadHandle = nullptr;
         for (int iteration = 0; iteration < 3; ++iteration)
         {
             HWND stressHost = CreateWindowExW (0, L"NetmusicEditorTestHost", L"Netmusic stress host",
@@ -1667,6 +1706,7 @@ int main ()
             }
             if (stressNative)
             {
+                deadHandle = stressNative;
                 SendMessageW (stressNative, kMsgBeatTest, 1, reinterpret_cast<LPARAM> (faultPath.c_str ()));
                 DestroyWindow (stressHost);
                 stressHost = nullptr;
@@ -1684,6 +1724,212 @@ int main ()
         }
         check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
                "no posted message payload leaks when closing during concurrent posts");
+
+        // 6b) Deterministic post-failure release paths (null target + already destroyed HWND).
+        auto countOf = [] (const std::string& text, const std::string& needle) {
+            size_t n = 0;
+            for (size_t pos = 0; (pos = text.find (needle, pos)) != std::string::npos; pos += needle.size ())
+                ++n;
+            return n;
+        };
+        t0 = readLog ().size ();
+        SendMessageW (children.host, kMsgPostFailTest, 0, 0);
+        check (waitLog (t0, "event=post-fail kind=worker", 1000), "null-target worker post failure frees payload");
+        check (waitLog (t0, "event=post-fail kind=qr", 1000), "null-target QR post failure frees payload");
+        check (countOf (logSince (t0), "event=post-fail") == 2, "null-target failures log both drops");
+        check (deadHandle != nullptr, "stress test captured a destroyed native window handle");
+        if (deadHandle)
+        {
+            t0 = readLog ().size ();
+            SendMessageW (children.host, kMsgPostFailTest, 0, reinterpret_cast<LPARAM> (deadHandle));
+            check (waitLog (t0, "event=post-fail kind=worker", 1000), "PostMessageW failure frees worker payload");
+            check (waitLog (t0, "event=post-fail kind=qr", 1000), "PostMessageW failure frees QR payload");
+            check (countOf (logSince (t0), "event=post-fail") == 2, "dead-HWND post failures log both drops");
+        }
+        check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
+               "no payload remains live after forced post failures");
+
+        // 7) Deferred OLE drag teardown: removed() + host release() during the modal loop.
+        {
+            HWND dragHost = CreateWindowExW (0, L"NetmusicEditorTestHost", L"Netmusic drag host", WS_OVERLAPPEDWINDOW,
+                                             CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr,
+                                             GetModuleHandleW (nullptr), nullptr);
+            IComponent* dragComp = nullptr;
+            IEditController* dragCtrl = nullptr;
+            IPlugView* dragView = nullptr;
+            if (openAuxView (dragHost, dragComp, dragCtrl, dragView))
+            {
+                HWND dragNative = nullptr;
+                for (int i = 0; i < 60 && ! dragNative; ++i)
+                {
+                    PumpFor (30);
+                    dragNative = CollectChildren (dragHost).host;
+                }
+                check (dragNative != nullptr, "drag defer host: native UI window created");
+                if (dragNative)
+                {
+                    const size_t d0 = readLog ().size ();
+                    SendMessageW (dragNative, kMsgDragDeferBegin, 0, 0);
+                    check (dragView->removed () == kResultOk, "drag defer: removed() during drag returns ok");
+                    check (logSince (d0).find ("event=detached") == std::string::npos,
+                           "drag defer: teardown waits while the OLE drag frame is active");
+                    dragView->release (); // host release during drag; self-ref keeps the view alive
+                    dragView = nullptr;
+                    SendMessageW (children.host, kMsgDragDeferFinish, 0, 0);
+                    check (waitLog (d0, "event=detached", 2000),
+                           "drag defer: deferred teardown completes after drag returns");
+                    PumpFor (40);
+                    check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
+                           "drag defer: no payload leak after deferred teardown");
+                }
+            }
+            else
+            {
+                check (false, "drag defer host: editor view attached");
+            }
+            if (dragView)
+            {
+                dragView->removed ();
+                dragView->release ();
+                dragView = nullptr;
+            }
+            if (dragCtrl)
+            {
+                dragCtrl->release ();
+                dragCtrl = nullptr;
+            }
+            if (dragComp)
+            {
+                dragComp->terminate ();
+                dragComp->release ();
+                dragComp = nullptr;
+            }
+            if (dragHost)
+                DestroyWindow (dragHost);
+        }
+
+        // 8) Cascade DestroyWindow during drag, then removed() before the drag returns.
+        {
+            HWND dragHost = CreateWindowExW (0, L"NetmusicEditorTestHost", L"Netmusic drag cascade host",
+                                             WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr,
+                                             nullptr, GetModuleHandleW (nullptr), nullptr);
+            IComponent* dragComp = nullptr;
+            IEditController* dragCtrl = nullptr;
+            IPlugView* dragView = nullptr;
+            if (openAuxView (dragHost, dragComp, dragCtrl, dragView))
+            {
+                HWND dragNative = nullptr;
+                for (int i = 0; i < 60 && ! dragNative; ++i)
+                {
+                    PumpFor (30);
+                    dragNative = CollectChildren (dragHost).host;
+                }
+                check (dragNative != nullptr, "drag cascade host: native UI window created");
+                if (dragNative)
+                {
+                    const size_t d0 = readLog ().size ();
+                    SendMessageW (dragNative, kMsgDragDeferBegin, 0, 0);
+                    DestroyWindow (dragHost); // cascade WM_NCDESTROY while the drag frame is active
+                    dragHost = nullptr;
+                    PumpFor (40);
+                    check (logSince (d0).find ("event=shutdown") != std::string::npos,
+                           "cascade during drag: WM_NCDESTROY runs core shutdown");
+                    check (dragView->removed () == kResultOk, "cascade during drag: removed() is deferred");
+                    check (logSince (d0).find ("event=detached") == std::string::npos,
+                           "cascade during drag: teardown still waits for drag return");
+                    SendMessageW (children.host, kMsgDragDeferFinish, 0, 0);
+                    check (waitLog (d0, "event=detached", 2000),
+                           "cascade during drag: deferred completion runs after drag returns");
+                    PumpFor (40);
+                    check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
+                           "cascade during drag: no payload leak after deferred completion");
+                }
+            }
+            else
+            {
+                check (false, "drag cascade host: editor view attached");
+            }
+            if (dragView)
+            {
+                dragView->release ();
+                dragView = nullptr;
+            }
+            if (dragCtrl)
+            {
+                dragCtrl->release ();
+                dragCtrl = nullptr;
+            }
+            if (dragComp)
+            {
+                dragComp->terminate ();
+                dragComp->release ();
+                dragComp = nullptr;
+            }
+            if (dragHost)
+                DestroyWindow (dragHost);
+        }
+
+        // 9) removed() during drag, then cascade DestroyWindow before the drag returns: the
+        // deferred completion callback must still run (COM uninit, UI release) exactly once.
+        {
+            HWND dragHost = CreateWindowExW (0, L"NetmusicEditorTestHost", L"Netmusic drag removed-first host",
+                                             WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr,
+                                             nullptr, GetModuleHandleW (nullptr), nullptr);
+            IComponent* dragComp = nullptr;
+            IEditController* dragCtrl = nullptr;
+            IPlugView* dragView = nullptr;
+            if (openAuxView (dragHost, dragComp, dragCtrl, dragView))
+            {
+                HWND dragNative = nullptr;
+                for (int i = 0; i < 60 && ! dragNative; ++i)
+                {
+                    PumpFor (30);
+                    dragNative = CollectChildren (dragHost).host;
+                }
+                check (dragNative != nullptr, "drag removed-first host: native UI window created");
+                if (dragNative)
+                {
+                    const size_t d0 = readLog ().size ();
+                    SendMessageW (dragNative, kMsgDragDeferBegin, 0, 0);
+                    check (dragView->removed () == kResultOk, "drag removed-first: removed() is deferred");
+                    DestroyWindow (dragHost);
+                    dragHost = nullptr;
+                    PumpFor (40);
+                    check (logSince (d0).find ("event=shutdown") != std::string::npos,
+                           "drag removed-first: cascade teardown ran core shutdown");
+                    check (logSince (d0).find ("event=detached") == std::string::npos,
+                           "drag removed-first: teardown still waits for drag return");
+                    SendMessageW (children.host, kMsgDragDeferFinish, 0, 0);
+                    check (waitLog (d0, "event=detached", 2000),
+                           "drag removed-first: deferred completion still runs after drag returns");
+                    PumpFor (40);
+                    check (static_cast<long long> (SendMessageW (children.host, kMsgMsgStats, 0, 0)) == 0,
+                           "drag removed-first: no payload leak after deferred completion");
+                }
+            }
+            else
+            {
+                check (false, "drag removed-first host: editor view attached");
+            }
+            if (dragView)
+            {
+                dragView->release ();
+                dragView = nullptr;
+            }
+            if (dragCtrl)
+            {
+                dragCtrl->release ();
+                dragCtrl = nullptr;
+            }
+            if (dragComp)
+            {
+                dragComp->terminate ();
+                dragComp->release ();
+                dragComp = nullptr;
+            }
+            if (dragHost)
+                DestroyWindow (dragHost);
+        }
         std::filesystem::remove_all (faultDir, ec);
     }
 
@@ -1744,6 +1990,12 @@ int main ()
                 SendMessageW (prodChildren.host, kMsgQr, 0, 0);     // malformed: null payload
                 SendMessageW (prodChildren.host, kMsgWorker, 0, 0x1234); // malformed: bogus pointer
                 SendMessageW (prodChildren.host, kMsgQr, 0, 0x1234);     // malformed: bogus pointer
+                SendMessageW (prodChildren.host, kMsgFaultTest, 51, 0);  // would throw if not gated
+                SendMessageW (prodChildren.host, kMsgQrStart, 0, 0);
+                SendMessageW (prodChildren.host, kMsgMsgStats, 0, 0);
+                SendMessageW (prodChildren.host, kMsgDragDeferBegin, 0, 0);
+                SendMessageW (prodChildren.host, kMsgPostFailTest, 0, 0);
+                SendMessageW (prodChildren.host, kMsgCoverTest, 0, 0);
                 PumpFor (200);
                 const std::string prodCfgAfter = ReadFileBytes (prodCfgPath);
                 check (prodCfgAfter == prodConfig,
@@ -1764,6 +2016,14 @@ int main ()
                        "production-gate: zoom hook does not change zoom");
                 check (prodTail.find ("event=snapshot") == std::string::npos,
                        "production-gate: snapshot hook does not write a snapshot");
+                check (prodTail.find ("event=ui-exception") == std::string::npos,
+                       "production-gate: fault hook does not throw in UI dispatch");
+                check (prodTail.find ("event=post-fail") == std::string::npos,
+                       "production-gate: post-fail hook is ignored");
+                check (prodTail.find ("event=cover") == std::string::npos,
+                       "production-gate: cover hook is ignored");
+                check (SendMessageW (prodChildren.host, kMsgMsgStats, 0, 0) == 0,
+                       "production-gate: stats hook reports zero outside test mode");
                 ChildInfo prodChildrenAfter = CollectChildren (prodHost);
                 check (prodChildrenAfter.visibleCookieEdits == 0,
                        "production-gate: settings drawer did not open");

@@ -44,6 +44,7 @@ private:
     std::wstring logPath_;
     bool comInitialized_ = false;
     bool deferredRemoved_ = false;
+    bool selfRefHeld_ = false; // keeps this view alive across a deferred OLE drag teardown
     int lastWidth_ = -1;
     int lastHeight_ = -1;
     // Declared last so a deferred teardown still sees logPath_ while shutting down.

@@ -56,6 +56,10 @@ constexpr UINT kMsgQrTest = WM_APP + 0x69;  // test hook: wp = QR scenario (0..5
 constexpr UINT kMsgFaultTest = WM_APP + 0x6A; // test hook: wp = site*10 + kind (1 std, 2 unknown); site 5 = UI dispatch
 constexpr UINT kMsgQrStart = WM_APP + 0x6B;   // test hook: start the real QR login thread
 constexpr UINT kMsgMsgStats = WM_APP + 0x6C;  // test hook: live posted-message payload count
+constexpr UINT kMsgDragDeferBegin = WM_APP + 0x6D; // test hook: simulate an active OLE drag modal loop
+constexpr UINT kMsgDragDeferFinish = WM_APP + 0x6E; // test hook: finish the simulated drag and run deferred teardown
+constexpr UINT kMsgPostFailTest = WM_APP + 0x6F;   // test hook: force a worker/QR post failure (lp = target HWND, 0 = null)
+constexpr UINT kMsgCoverTest = WM_APP + 0x70;      // test hook: start the cover thread with a synthetic URL
 constexpr UINT_PTR kTimerDrawer = 1;
 constexpr UINT_PTR kTimerProgress = 2;
 constexpr UINT_PTR kTimerSync = 3;
@@ -1166,11 +1170,12 @@ std::atomic<int> gLiveQrPayloads {0};
 
 WorkerMsg* NewWorkerMsg ()
 {
+    WorkerMsg* m = new WorkerMsg ();
     gLiveWorkerPayloads.fetch_add (1, std::memory_order_relaxed);
-    return new WorkerMsg ();
+    return m;
 }
 
-void FreeWorkerMsg (WorkerMsg* m)
+void FreeWorkerMsg (WorkerMsg* m) noexcept
 {
     if (! m)
         return;
@@ -1180,17 +1185,29 @@ void FreeWorkerMsg (WorkerMsg* m)
 
 QrMsg* NewQrMsg ()
 {
+    QrMsg* m = new QrMsg ();
     gLiveQrPayloads.fetch_add (1, std::memory_order_relaxed);
-    return new QrMsg ();
+    return m;
 }
 
-void FreeQrMsg (QrMsg* m)
+void FreeQrMsg (QrMsg* m) noexcept
 {
     if (! m)
         return;
     delete m;
     gLiveQrPayloads.fetch_sub (1, std::memory_order_relaxed);
 }
+
+struct WorkerMsgDeleter
+{
+    void operator() (WorkerMsg* m) const noexcept { FreeWorkerMsg (m); }
+};
+struct QrMsgDeleter
+{
+    void operator() (QrMsg* m) const noexcept { FreeQrMsg (m); }
+};
+using WorkerMsgOwner = std::unique_ptr<WorkerMsg, WorkerMsgDeleter>;
+using QrMsgOwner = std::unique_ptr<QrMsg, QrMsgDeleter>;
 
 } // namespace
 
@@ -1251,7 +1268,11 @@ struct NativeUi::Impl
     bool destroyed_ = false;
     bool coreShutdownDone_ = false;
     bool destroyPending_ = false;
+    // True while StartDrag's DoDragDrop modal loop is on the stack (may touch members after it
+    // returns). Destroy()/removed() must defer until the drag finishes and writes state back.
+    bool oleDragActive_ = false;
     std::atomic<int> testFault_ {0}; // test-mode fault injection: site*10 + kind
+    static inline Impl* testDragOwner = nullptr; // test hook only: active simulated drag owner
     UiGraphics gfx;
     ID2D1StrokeStyle* dashStyle = nullptr;
 
@@ -1450,8 +1471,11 @@ struct NativeUi::Impl
     }
     ~Impl ()
     {
+        if (testDragOwner == this)
+            testDragOwner = nullptr;
         // Destructor is the last-resort entry to the same single Destroy() path: never defer
         // on a drag here, and guarantee every std::thread member is joined before destruction.
+        oleDragActive_ = false;
         dragging = false;
         destroying_ = false;
         Destroy ();
@@ -1461,6 +1485,44 @@ struct NativeUi::Impl
     {
         if (log && ! line.empty ())
             log (line);
+    }
+
+    // Joins unconditionally; failures are logged and retried, and only an unrecoverable join
+    // detaches so std::thread's destructor never calls std::terminate.
+    void JoinThread (std::thread& t, const wchar_t* name = L"thread")
+    {
+        if (! t.joinable ())
+            return;
+        try
+        {
+            t.join ();
+            return;
+        }
+        catch (...)
+        {
+        }
+        try
+        {
+            Log (std::wstring (L"event=join-failed name=") + name);
+        }
+        catch (...)
+        {
+        }
+        try
+        {
+            t.join ();
+            return;
+        }
+        catch (...)
+        {
+        }
+        try
+        {
+            t.detach ();
+        }
+        catch (...)
+        {
+        }
     }
 
     // Posted worker / QR reply messages carry heap pointers. Only pointers registered here by the
@@ -1593,12 +1655,12 @@ struct NativeUi::Impl
         try
         {
             Log (std::wstring (L"event=worker-exception site=resolve kind=") + kind);
-            WorkerMsg* m = NewWorkerMsg ();
+            WorkerMsgOwner m (NewWorkerMsg ());
             m->kind = WKind::Result;
             m->result.ok = false;
             m->result.errorKind = L"worker";
             m->result.message = L"后台任务发生异常，请重试或查看日志。";
-            PostWorkerMsg (target, m);
+            PostWorkerMsg (target, m.release ());
         }
         catch (...)
         {
@@ -1612,11 +1674,11 @@ struct NativeUi::Impl
             Log (std::wstring (L"event=worker-exception site=cover kind=") + kind);
             if (coverTokenLatest.load () != token)
                 return;
-            WorkerMsg* m = NewWorkerMsg ();
+            WorkerMsgOwner m (NewWorkerMsg ());
             m->kind = WKind::Cover;
             m->token = token;
             m->coverOk = false;
-            PostWorkerMsg (target, m);
+            PostWorkerMsg (target, m.release ());
         }
         catch (...)
         {
@@ -1630,12 +1692,12 @@ struct NativeUi::Impl
             Log (std::wstring (L"event=worker-exception site=beat kind=") + kind);
             if (beatTokenLatest.load () != token)
                 return;
-            WorkerMsg* m = NewWorkerMsg ();
+            WorkerMsgOwner m (NewWorkerMsg ());
             m->kind = WKind::Analysis;
             m->token = token;
             m->analysisOk = false;
             m->analysisError = L"节拍分析发生异常，请重试。";
-            PostWorkerMsg (target, m);
+            PostWorkerMsg (target, m.release ());
         }
         catch (...)
         {
@@ -1649,7 +1711,7 @@ struct NativeUi::Impl
             Log (std::wstring (L"event=worker-exception site=qr kind=") + kind);
             if (qrTokenLatest.load () != token)
                 return;
-            QrMsg* m = NewQrMsg ();
+            QrMsgOwner m (NewQrMsg ());
             m->token = token;
             if (! keyPhaseDone)
             {
@@ -1661,10 +1723,10 @@ struct NativeUi::Impl
             {
                 m->kind = QrMsgKind::Status;
                 m->check.status = Netease::QrStatus::Error;
-                m->check.code = 0;
+                m->check.code = -1;
                 m->check.message = L"扫码登录时发生异常，请重试或改用粘贴 Cookie。";
             }
-            PostQrMsg (target, m);
+            PostQrMsg (target, m.release ());
         }
         catch (...)
         {
@@ -2591,6 +2653,7 @@ struct NativeUi::Impl
     void ApplyZoom (int deltaSteps, bool persist = true);
 
     void StartDrag ();
+    void CompleteDrag (HRESULT hr, DWORD effect);
     bool ValidateDropFile (std::wstring& outPath);
     void CopyDropFileToClipboard ();
     void UpdateHover (float x, float y);
@@ -2652,25 +2715,6 @@ int MouseY (LPARAM lp)
     return static_cast<int> (static_cast<short> (HIWORD (lp)));
 }
 
-void JoinThread (std::thread& t)
-{
-    if (! t.joinable ())
-        return;
-    try
-    {
-        t.join ();
-    }
-    catch (...)
-    {
-        try
-        {
-            t.detach ();
-        }
-        catch (...)
-        {
-        }
-    }
-}
 
 } // namespace
 
@@ -2894,15 +2938,15 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
 
 bool NativeUi::Impl::Destroy ()
 {
-    if (destroyed_)
-        return true;
-    if (dragging)
+    // While the OLE drag modal loop is still on the stack, never report "destroyed" (even after
+    // a cascade WM_NCDESTROY): StartDrag will touch members again after DoDragDrop returns.
+    if (oleDragActive_ || dragging)
     {
-        // An OLE drag modal loop owns the stack: remember the request and let StartDrag finish
-        // its state write-back, then run the single teardown + EditorView callback.
         destroyPending_ = true;
         return false;
     }
+    if (destroyed_)
+        return true;
     if (destroying_)
         return true;
     destroying_ = true;
@@ -2914,14 +2958,14 @@ bool NativeUi::Impl::Destroy ()
 
 void NativeUi::Impl::CompleteDeferredDestroy ()
 {
-    if (coreShutdownDone_)
-        return;
     destroying_ = true;
     destroyPending_ = false;
-    ShutdownCore (true);
+    oleDragActive_ = false;
+    ShutdownCore (true); // no-op when a cascade WM_NCDESTROY already ran the core teardown
     destroying_ = false;
     destroyed_ = true;
-    // The callback releases the owning NativeUi/EditorView (and CoUninitialize); it may free
+    // The callback releases the owning NativeUi/EditorView (and CoUninitialize). It must run
+    // exactly once even when the core teardown was already done by WM_NCDESTROY; it may free
     // this object, so no member is touched after it runs.
     std::function<void ()> cb = std::move (onDestroyed);
     if (cb)
@@ -2980,9 +3024,25 @@ void NativeUi::Impl::ShutdownCore (bool destroyWindow)
     ClearLiveMsgs (liveWorkerMsgs, true);
     ClearLiveMsgs (liveQrMsgs, false);
 
-    // 4. Clear cached native child handles and the window handle, then destroy the window.
+    // 4. Drop the window handle first. DestroyWindow still needs the cached child handles and
+    // their original WNDPROCs so the subclass procs forward destroy/focus messages correctly;
+    // only clear them after the window (and its children) are gone.
     hwnd = nullptr;
     parentHwnd = nullptr;
+    if (destroyWindow && hadWindow)
+        DestroyWindow (oldWindow);
+    auto RestoreChildProc = [] (HWND ctl, WNDPROC oldProc) {
+        if (ctl && IsWindow (ctl))
+        {
+            if (oldProc)
+                SetWindowLongPtrW (ctl, GWLP_WNDPROC, reinterpret_cast<LONG_PTR> (oldProc));
+            RemovePropW (ctl, kPropName);
+        }
+    };
+    RestoreChildProc (editLink, editLinkProc);
+    RestoreChildProc (editCookie, editCookieProc);
+    RestoreChildProc (comboQuality, comboQualityProc);
+    RestoreChildProc (comboFont, comboFontProc);
     editLink = nullptr;
     editCookie = nullptr;
     comboQuality = nullptr;
@@ -2995,15 +3055,13 @@ void NativeUi::Impl::ShutdownCore (bool destroyWindow)
     comboFontListProc = nullptr;
     comboExpandedQuality = false;
     comboExpandedFont = false;
-    if (destroyWindow && hadWindow)
-        DestroyWindow (oldWindow);
 
     if (timerPeriodRaised)
     {
         timeEndPeriod (1);
         timerPeriodRaised = false;
     }
-    dragging = false;
+    // dragging is stack state owned by StartDrag / its modal drag loop; do not clear it here.
     dragPending = false;
     active = WNone;
     hover = WNone;
@@ -3144,27 +3202,27 @@ void NativeUi::Impl::StartResolve ()
             Fetch::Callbacks cb;
             cb.cancel = &cancelFlag;
             cb.onStage = [this, target] (const std::wstring& stageName) {
-                WorkerMsg* m = NewWorkerMsg ();
+                WorkerMsgOwner m (NewWorkerMsg ());
                 m->kind = WKind::Stage;
                 m->stage = stageName;
-                PostWorkerMsg (target, m);
+                PostWorkerMsg (target, m.release ());
             };
             cb.onProgress = [this, target, lastPercent] (uint64_t g, uint64_t t) mutable {
                 const int pct = t > 0 ? static_cast<int> ((g * 100) / t) : -1;
                 if (pct == lastPercent)
                     return;
                 lastPercent = pct;
-                WorkerMsg* m = NewWorkerMsg ();
+                WorkerMsgOwner m (NewWorkerMsg ());
                 m->kind = WKind::Progress;
                 m->got = g;
                 m->total = t;
-                PostWorkerMsg (target, m);
+                PostWorkerMsg (target, m.release ());
             };
             Fetch::Result result = Fetch::Run (text, cfg, cb);
-            WorkerMsg* m = NewWorkerMsg ();
+            WorkerMsgOwner m (NewWorkerMsg ());
             m->kind = WKind::Result;
             m->result = std::move (result);
-            PostWorkerMsg (target, m);
+            PostWorkerMsg (target, m.release ());
         }
         catch (const std::exception&)
         {
@@ -3309,14 +3367,14 @@ void NativeUi::Impl::StartCover ()
                 ok = DecodeImageBytes (res.body, pixels, w, h);
             if (coverTokenLatest.load () != token)
                 return;
-            WorkerMsg* m = NewWorkerMsg ();
+            WorkerMsgOwner m (NewWorkerMsg ());
             m->kind = WKind::Cover;
             m->token = token;
             m->coverOk = ok;
             m->coverW = w;
             m->coverH = h;
             m->pixels = std::move (pixels);
-            PostWorkerMsg (target, m);
+            PostWorkerMsg (target, m.release ());
         }
         catch (const std::exception&)
         {
@@ -3363,6 +3421,7 @@ void NativeUi::Impl::OnWorker (WorkerMsg* msg)
             else
             {
                 coverFailed = true;
+                Log (L"event=cover ok=0");
             }
             if (hwnd)
                 InvalidateRect (hwnd, nullptr, FALSE);
@@ -3473,7 +3532,7 @@ void NativeUi::Impl::StartAnalysis (bool force)
             Analysis::Result r = Analysis::AnalyzeFile (path, force, &beatCancel);
             if (beatTokenLatest.load () != token)
                 return;
-            WorkerMsg* m = NewWorkerMsg ();
+            WorkerMsgOwner m (NewWorkerMsg ());
             m->kind = WKind::Analysis;
             m->token = token;
             m->analysisOk = r.ok;
@@ -3484,7 +3543,7 @@ void NativeUi::Impl::StartAnalysis (bool force)
             m->cached = r.cached;
             m->keyName = r.keyName;
             m->analysisError = r.error;
-            PostWorkerMsg (target, m);
+            PostWorkerMsg (target, m.release ());
         }
         catch (const std::exception&)
         {
@@ -3625,16 +3684,17 @@ void NativeUi::Impl::StartQrLogin ()
             const Netease::QrKey key = Netease::FetchQrKey ();
             if (qrTokenLatest.load () != token)
                 return;
-            QrMsg* first = NewQrMsg ();
+            QrMsgOwner first (NewQrMsg ());
             first->kind = QrMsgKind::Key;
             first->token = token;
             first->ok = key.ok;
             first->key = key.key;
             first->error = key.error;
-            PostQrMsg (target, first);
+            PostQrMsg (target, first.release ());
             if (! key.ok)
                 return;
             keyPhaseDone = true;
+            InjectTestFault (6); // test-mode: throw in the polling phase
             const std::wstring unikey = key.key;
             while (! qrCancel.load () && qrTokenLatest.load () == token)
             {
@@ -3649,11 +3709,11 @@ void NativeUi::Impl::StartQrLogin ()
                 if (qrTokenLatest.load () != token)
                     return;
                 const Netease::QrStatus pollState = check.status;
-                QrMsg* status = NewQrMsg ();
+                QrMsgOwner status (NewQrMsg ());
                 status->kind = QrMsgKind::Status;
                 status->token = token;
                 status->check = std::move (check);
-                PostQrMsg (target, status);
+                PostQrMsg (target, status.release ());
                 if (pollState == Netease::QrStatus::Confirmed || pollState == Netease::QrStatus::Expired ||
                     pollState == Netease::QrStatus::Error)
                     return;
@@ -3806,6 +3866,7 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
                 qrState = QrState::Error;
                 qrStatus = L"扫码登录失败";
                 qrDetail = check.message.empty () ? std::wstring (L"请稍后重试，或改用粘贴 Cookie 方式。") : check.message;
+                Log (L"event=qr-error " + qrDetail);
                 qrMatrix = QrCode::Matrix ();
                 changed = true;
                 break;
@@ -4146,21 +4207,24 @@ void NativeUi::Impl::CopyDropFileToClipboard ()
 
 void NativeUi::Impl::StartDrag ()
 {
-    if (dragging)
+    if (dragging || oleDragActive_)
         return;
     std::wstring finalPath;
     if (! ValidateDropFile (finalPath))
         return;
+    // oleDragActive_ marks that this stack frame will touch members after DoDragDrop returns;
+    // Destroy()/removed() must not free Impl until CompleteDrag finishes the state write-back.
+    oleDragActive_ = true;
     dragging = true;
-    footerStatus = L"拖拽中… 将文件拖到 FL Studio 轨道或播放列表";
-    InvalidateUi ();
-    if (hwnd)
-        RedrawWindow (hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-    Log (L"event=drag-start file=" + BaseName (finalPath));
     DWORD effect = 0;
     HRESULT hr = E_FAIL;
     try
     {
+        footerStatus = L"拖拽中… 将文件拖到 FL Studio 轨道或播放列表";
+        InvalidateUi ();
+        if (hwnd)
+            RedrawWindow (hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        Log (L"event=drag-start file=" + BaseName (finalPath));
         struct OleScope
         {
             bool initialized = false;
@@ -4207,19 +4271,20 @@ void NativeUi::Impl::StartDrag ()
     catch (...)
     {
     }
+    CompleteDrag (hr, effect); // may free this via CompleteDeferredDestroy; no member access after
+}
+
+void NativeUi::Impl::CompleteDrag (HRESULT hr, DWORD effect)
+{
     dragging = false;
     if (hr == DRAGDROP_S_DROP)
         footerStatus = std::wstring (L"已拖出音频文件") + (effect == DROPEFFECT_COPY ? L" · 复制到目标" : L"");
     else
         footerStatus = L"拖拽已取消";
     InvalidateUi ();
+    oleDragActive_ = false;
     if (destroyPending_)
-    {
-        // A re-entrant EditorView::removed() during the modal drag loop deferred teardown until
-        // here (after state write-back); this callback may free this Impl, so return immediately.
         CompleteDeferredDestroy ();
-        return;
-    }
 }
 
 void NativeUi::Impl::UpdateHover (float x, float y)
@@ -5063,8 +5128,7 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
     {
         if (! lp || ! self->TakeLiveMsg (self->liveWorkerMsgs, reinterpret_cast<const void*> (lp)))
             return 0;
-        std::unique_ptr<WorkerMsg, decltype (&FreeWorkerMsg)> owner (reinterpret_cast<WorkerMsg*> (lp),
-                                                                    &FreeWorkerMsg);
+        WorkerMsgOwner owner (reinterpret_cast<WorkerMsg*> (lp));
         self->OnWorker (owner.get ());
         return 0;
     }
@@ -5072,7 +5136,7 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
     {
         if (! lp || ! self->TakeLiveMsg (self->liveQrMsgs, reinterpret_cast<const void*> (lp)))
             return 0;
-        std::unique_ptr<QrMsg, decltype (&FreeQrMsg)> owner (reinterpret_cast<QrMsg*> (lp), &FreeQrMsg);
+        QrMsgOwner owner (reinterpret_cast<QrMsg*> (lp));
         self->OnQrMessage (owner.get ());
         return 0;
     }
@@ -5160,7 +5224,7 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
             self->footerStatus = L"就绪";
         }
         self->beatCancel = true;
-        JoinThread (self->beatThread);
+        self->JoinThread (self->beatThread, L"beat");
         self->beatCancel = false;
         self->beatToken++;
         self->beatTokenLatest = self->beatToken;
@@ -5198,6 +5262,35 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (Runtime::TestMode ())
             return static_cast<LRESULT> (gLiveWorkerPayloads.load (std::memory_order_relaxed) +
                                          gLiveQrPayloads.load (std::memory_order_relaxed));
+        return 0;
+    case kMsgDragDeferBegin: // test hook: pretend StartDrag's OLE modal loop is on the stack
+        if (! Runtime::TestMode ())
+            return 0;
+        self->oleDragActive_ = true;
+        self->dragging = true;
+        Impl::testDragOwner = self;
+        return 0;
+    case kMsgDragDeferFinish: // test hook: finish the simulated drag and run deferred teardown
+    {
+        if (! Runtime::TestMode ())
+            return 0;
+        Impl* owner = Impl::testDragOwner;
+        Impl::testDragOwner = nullptr;
+        if (owner && owner->oleDragActive_)
+            owner->CompleteDrag (E_FAIL, 0);
+        return 0;
+    }
+    case kMsgPostFailTest: // test hook: force a post failure (lp = target HWND, 0 = null target)
+        if (! Runtime::TestMode ())
+            return 0;
+        self->PostWorkerMsg (reinterpret_cast<HWND> (lp), NewWorkerMsg ());
+        self->PostQrMsg (reinterpret_cast<HWND> (lp), NewQrMsg ());
+        return 0;
+    case kMsgCoverTest: // test hook: start the cover worker (fault injection can throw first)
+        if (! Runtime::TestMode ())
+            return 0;
+        self->trCoverUrl = L"http://127.0.0.1:9/editortest-cover.png";
+        self->StartCover ();
         return 0;
     default:
         break;

@@ -125,8 +125,14 @@ Steinberg::tresult PLUGIN_API EditorView::removed ()
     {
         // The host re-entered removed() while an OLE drag modal loop was still on the stack.
         // Keep the UI alive until DoDragDrop returns and writes its state back; the callback
-        // below then performs the single teardown and CoUninitialize.
+        // below then performs the single teardown and CoUninitialize. Hold a self reference so
+        // a following host release() cannot destroy this view while the drag frame is active.
         deferredRemoved_ = true;
+        if (! selfRefHeld_)
+        {
+            addRef ();
+            selfRefHeld_ = true;
+        }
         return Steinberg::kResultOk;
     }
     if (ui_)
@@ -153,6 +159,11 @@ void EditorView::OnNativeDestroyed ()
     {
         CoUninitialize ();
         comInitialized_ = false;
+    }
+    if (selfRefHeld_)
+    {
+        selfRefHeld_ = false;
+        release (); // may delete this; no member access after
     }
 }
 
