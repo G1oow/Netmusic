@@ -99,7 +99,7 @@ scripts/              bootstrap-toolchain.mjs（工具链安装）、build.mjs +
                       version.mjs（VERSION 解析/生成头与发布命名）、version-resource.mjs（纯 Node COFF VERSIONINFO 对象，支持 VFT_APP 等选项）、
                       package-release.mjs（可自验 setup.exe 安装器打包）、check-release-tag.mjs、check-release-workflow.mjs（workflow 离线静态校验）、
                       release-install-template.md + release-notes-template.md（INSTALL.md / Release Notes 模板）
-.github/workflows/release.yml   GitHub Release 工作流（tag v* 与手动触发，上传/发布 *-setup.exe 与 .sha256；本地静态校验见 check-release-workflow.mjs；v0.1.0 远端已跑通 zip 版流水线，setup.exe 版随下次 tag 触发）
+.github/workflows/release.yml   GitHub Release 工作流（tag v* 与手动触发，上传/发布 *-setup.exe 与 .sha256；本地静态校验见 check-release-workflow.mjs；v0.1.0（zip）与 v0.2.0（setup.exe）远端均已跑通发布）
 src/plugin/           插件 C++ 源码：netmusic.h/.cpp（处理器+控制器）、netmusicentry.cpp（工厂）、projectstate.h/.cpp（工程状态持久化，不含 Cookie）、
                       ui/{nativeui,editor,fonts,drag}.{h,cpp}、net/{json,text,weapi,http,runtime,netease,qrcode,fetch,audio,onnxrt,beatmodel,keymodel,analysis}.{h,cpp}
 tools/probe/          probe.cpp 冒烟宿主
