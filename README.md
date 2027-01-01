@@ -25,13 +25,13 @@ node scripts/bootstrap-toolchain.mjs               # 幂等安装/校验 .toolch
 node scripts/build.mjs                             # 增量构建
 node scripts/build.mjs --force                     # 全量重编
 node scripts/build.mjs --self-test                 # 构建脚本离线自检（版本排序、依赖判定、原子复制、许可清单）
-node scripts/build.mjs --commercial                # 商业构建：不包含非商业研究权重的 skey.onnx
+node scripts/build.mjs --commercial                # 通用许可过滤构建（按资产清单剔除不允许商业再分发的资产；当前无被排除项）
 ```
 
-- 产物：`dist/Netmusic.vst3/Contents/x86_64-win/{Netmusic.vst3,onnxruntime.dll}`、`Contents/Resources/{beat_this_small0.onnx,skey.onnx}`、`Contents/Resources/licenses/*`，以及测试宿主 `build/{probe,nettest,editortest}.exe`。`dist/`、`build/`、`.toolchain/`、`.runtime/` 均不入库。
+- 产物：`dist/Netmusic.vst3/Contents/x86_64-win/{Netmusic.vst3,onnxruntime.dll}`、`Contents/Resources/{beat_this_small0.onnx,keynet.onnx}`、`Contents/Resources/licenses/*`，以及测试宿主 `build/{probe,nettest,editortest}.exe`。`dist/`、`build/`、`.toolchain/`、`.runtime/` 均不入库。
 - 增量构建用 `clang-cl /showIncludes` 记录每个目标依赖的全部头文件，并把编译参数哈希写进 `build/obj/*.obj.deps.json`：源文件、任一所含头（含 `tools/testwav/testwav.h` 与 VST3 SDK 头）或参数变化才重新编译；编译先写 `*.obj.tmp`，成功后原子改名，单个编译失败会终止其余编译子进程并清理全部临时目标，不留半截 `.obj`。
 - 运行时 DLL/模型按「大小 + sha256」比较后再复制（内容相同则跳过），复制在编译链接之后；覆盖目标被宿主占用（例如 FL Studio 仍加载着旧插件）时会打印中文处理指引并以非零退出（不打印裸异常堆栈）。许可文件每次强制复制到 `Contents/Resources/licenses/`，缺任一源文件直接报错退出。
-- 商业构建（`--commercial` 或环境变量 `NETMUSIC_COMMERCIAL_BUILD=1`）：排除 `skey.onnx` 与 `skey-weights-NOTICE.txt`，并删除 bundle 与 `build/models/` 中残留的副本；此时调性分析自动回退内置 DSP，BPM 仍由 Beat This! 模型给出。
+- 商业构建（`--commercial` 或环境变量 `NETMUSIC_COMMERCIAL_BUILD=1`）：按 `scripts/bundle-assets.mjs` 清单的 `redistribution` / `nonCommercialOnly` 标记过滤资产与许可文件，并删除 dist 与 `build/models/` 中残留的被排除/已淘汰资产（旧 S-KEY 模型与 `skey-weights-NOTICE.txt` 无论是否 `--commercial` 都会清除）。当前随包的两个模型（Beat This! small0、MusicalKeyCNN）与 ONNX Runtime 均允许商业再分发，因此 `--commercial` 目前不排除任何资产，保留为通用许可门禁。
 
 ## 在 FL Studio 里加载
 
@@ -53,8 +53,8 @@ dist\Netmusic.vst3\
   Contents\
     x86_64-win\Netmusic.vst3
     x86_64-win\onnxruntime.dll
-    Resources\{beat_this_small0.onnx, skey.onnx（商业构建不含）}
-    Resources\licenses\*.txt
+    Resources\{beat_this_small0.onnx, keynet.onnx}
+    Resources\licenses\{*.txt, *.md}
 ```
 
 ## 测试
@@ -73,7 +73,7 @@ build\nettest.exe selftest          # 后端命令行自检（解析/接口/配�
 build\editortest.exe                # 编辑器与原生 UI 宿主测试（需可交互桌面会话，会创建窗口）
 ```
 
-- `build\nettest.exe <cmd>` 可用子命令：`parse`、`detail`、`url`、`fetch`、`paths`、`config`、`clear-cache`、`cfgtest`、`analyzetest`、`onnxtest`、`rsa`、`aes`、`analyze <wav> [--force]`、`beatgen <out.wav> <bpm> <tonic> <major|minor> [seconds]`、`logmel`、`qr`、`qrkey`、`qrcheck`、`setcookie`、`selftest`（以不带参数运行的 usage 为准）。
+- `build\nettest.exe <cmd>` 可用子命令：`parse`、`detail`、`url`、`fetch`、`paths`、`config`、`clear-cache`、`cfgtest`、`analyzetest`、`onnxtest`、`rsa`、`aes`、`analyze <wav> [--force]`、`beatgen <out.wav> <bpm> <tonic> <major|minor> [seconds]`、`logmel`、`keycqt <wav> [dump.bin]`、`qr`、`qrkey`、`qrcheck`、`setcookie`、`selftest`（以不带参数运行的 usage 为准）。
 - `editortest.exe` 与 `nettest` 的隔离测试会自动使用临时数据目录（`NETMUSIC_DATA_DIR`）与测试模式（`NETMUSIC_EDITOR_TEST=1`），不改动真实 `.runtime/config.json` 与 `.runtime/cache`；`editortest` 结束后会断言真实配置哈希与缓存目录未变。
 - 常用环境变量：
 
@@ -90,7 +90,7 @@ build\editortest.exe                # 编辑器与原生 UI 宿主测试（需�
 
 ## 运行时数据与登录态安全
 
-- 运行时数据只写仓库根的 `.runtime/`（已 gitignore）：`config.json`（**明文**保存登录态 `MUSIC_U` / `__csrf`，以及音质、字体、缩放字段）、`cache\<songId>\<歌手 - 标题> [<档位>].<ext>` 与同目录 `<音频文件名>.meta.txt`（`ext/quality/size/md5` 缓存元数据，缺失或不匹配即视为缓存未命中并重新下载）、分析旁挂缓存 `<音频文件名>.analysis.txt`（`version=3`、`source=model`，只在 BPM 与调性都来自模型时写入）、`logs\plugin.log`（编辑器诊断日志）。
+- 运行时数据只写仓库根的 `.runtime/`（已 gitignore）：`config.json`（**明文**保存登录态 `MUSIC_U` / `__csrf`，以及音质、字体、缩放字段）、`cache\<songId>\<歌手 - 标题> [<档位>].<ext>` 与同目录 `<音频文件名>.meta.txt`（`ext/quality/size/md5` 缓存元数据，缺失或不匹配即视为缓存未命中并重新下载）、分析旁挂缓存 `<音频文件名>.analysis.txt`（`version=4`、`source=model`、`models=<模型指纹>`，只在 BPM 与调性都来自模型时写入）、`logs\plugin.log`（编辑器诊断日志）。
 - 找不到仓库标记（`AGENTS.md`）时回退到 `%LOCALAPPDATA%\NetmusicVST\`；设置抽屉的「运行时目录」会显示当前路径。仓库改名、移动或把 `.vst3` 复制到别处都会改变数据位置（回退时数据不跟随）。
 - 登录态在磁盘上以**明文**保存（本机任何进程/备份均可读）；日志不会记录 Cookie 值（`editortest` 对全日志做明文与 hex 双重扫描断言）。`config.json` 损坏时会被备份为 `config.json.corrupt-<timestamp>` 并在界面提示，不会静默丢登录态。
 - 「清理缓存」只删除 `cache/`（含音频、`.meta.txt` 与 `.analysis.txt`），保留 `config.json`。
@@ -111,11 +111,11 @@ build\editortest.exe                # 编辑器与原生 UI 宿主测试（需�
 | ONNX Runtime 1.22.0 | `Contents\x86_64-win\onnxruntime.dll` | MIT（附 `onnxruntime-LICENSE.txt` 与 `onnxruntime-ThirdPartyNotices.txt`） |
 | Beat This! small0（BPM） | `Contents\Resources\beat_this_small0.onnx` | MIT（代码与权重，附 `beat-this-LICENSE.txt`） |
 | VST3 SDK 3.8.1（头文件/桩） | 编入插件二进制 | MIT（附 `vst3sdk-LICENSE.txt`） |
-| S-KEY（调性） | `Contents\Resources\skey.onnx` | **模型权重仅限非商业研究，禁止商业分发**（附 `skey-weights-NOTICE.txt`） |
+| MusicalKeyCNN（调性） | `Contents\Resources\keynet.onnx` | MIT 声明（附 `musical-key-cnn-LICENSE.txt`、`musical-key-cnn-rs-LICENSE.txt`、`musical-key-cnn-rs-LICENSE-ROSA.txt`、`musical-key-cnn-rs-SOURCE.md`） |
 
-- S-KEY 的上游代码虽是 MIT，但其 README 明确 MIT **不适用于模型权重**；导出为 ONNX 不改变权重许可。因此**默认构建（含 `skey.onnx`）只能用于个人/非商业研究用途**；商业分发请使用 `node scripts/build.mjs --commercial`（或设 `NETMUSIC_COMMERCIAL_BUILD=1`）产出不含 `skey.onnx` 与条款说明的商业构建（调性自动回退 DSP），或先取得 Deezer 对模型权重的商业授权。
-- 模型与运行库缺失、损坏或输入异常（过短/过静/形状不符等）时，BPM 与调性各自回退到内置 DSP 估计（自相关 + 对数正态先验；4096 点 FFT 峰值 chroma + Krumhansl-Kessler 相关），DSP 回退结果不写入模型缓存。
-- 工具链下载的组件以 `scripts/bootstrap-toolchain.mjs` 中固定的 URL/commit 与 sha256 为准（LLVM 23.1.7、xwin 0.10.0 / MSVC 14.44.17.14 / SDK 10.0.26100、VST3 SDK 3.8.1、ONNX Runtime 1.22.0、两个模型与 Beat This! LICENSE）。
+- 两个随包模型与 ONNX Runtime 均允许公开与商业再分发（`scripts/bundle-assets.mjs` 中 `redistribution: 'allowed'`、`commercialUse: true`）；原 S-KEY 模型（权重仅限非商业研究）已淘汰，不再随包分发。MusicalKeyCNN 以 MIT 发布模型权重，但其训练数据含 GiantSteps MTG 与 Beatport EDM Key Dataset（标注 CC BY-SA 4.0）的许可 caveat 见 ADR 0010。
+- 模型与运行库缺失、损坏或输入异常（过短/过静/形状不符/输出非有限等）时，BPM 与调性各自回退到内置 DSP 估计（自相关 + 对数正态先验；4096 点 FFT 峰值 chroma + Krumhansl-Kessler 相关），DSP 回退结果不写入模型缓存（缓存为 `version=4`、`source=model`、`models=beat-this-small0+musical-key-cnn-keynet`，指纹不符自动失效重算）。
+- 工具链下载的组件以 `scripts/bootstrap-toolchain.mjs` 中固定的 URL/commit 与 sha256 为准（LLVM 23.1.7、xwin 0.10.0 / MSVC 14.44.17.14 / SDK 10.0.26100、VST3 SDK 3.8.1、ONNX Runtime 1.22.0、Beat This! small0 与 MusicalKeyCNN 两个模型及其许可快照）。
 
 ## 目录结构
 
@@ -123,10 +123,10 @@ build\editortest.exe                # 编辑器与原生 UI 宿主测试（需�
 CONTEXT.md            术语表
 AGENTS.md             开发/代理约定（工具链、构建、测试、环境变量、模型许可）
 README.md             本文件
-docs/adr/             架构与范围决策（0001–0009）
+docs/adr/             架构与范围决策（0001–0010）
 docs/frontend-design.md  原生前端设计规范
 scripts/              bootstrap-toolchain.mjs（工具链引导）、build.mjs + build-lib.mjs（增量构建/资产复制）、
-                      bundle-assets.mjs（随包运行时/模型/许可单一声明）、notices/skey-weights-NOTICE.txt
+                      bundle-assets.mjs（随包运行时/模型/许可单一声明）
 src/plugin/           插件 C++ 源码（netmusic、projectstate、ui/*、net/*）
 tools/{probe,nettest,editortest,testwav}/  冒烟与测试宿主、合成测试音频
 .toolchain/ .runtime/ dist/ build/  [gitignored] 工具链、运行时数据、产物与中间文件

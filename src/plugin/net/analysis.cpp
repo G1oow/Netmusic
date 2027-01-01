@@ -1,4 +1,4 @@
-// Local BPM / key estimation: Beat This! (BPM) and S-KEY (key) models first, with the DSP
+// Local BPM / key estimation: Beat This! (BPM) and MusicalKeyCNN (key) models first, with the DSP
 // estimator below as the fallback when the models are unavailable.
 #include "analysis.h"
 
@@ -29,7 +29,8 @@ namespace Netmusic::Analysis {
 
 namespace {
 
-constexpr int kSampleRate = 22050;
+constexpr int kSampleRate = 44100; // decode rate: MusicalKeyCNN CQT input
+constexpr int kBeatRate = 22050;   // Beat This! log-mel and the DSP fallback (2:1 downsample)
 constexpr int kFftSize = 1024;     // onset envelope (spectral flux) resolution
 constexpr int kHop = 256;
 constexpr int kChromaSize = 4096;  // longer window so low notes resolve to one semitone
@@ -51,7 +52,10 @@ constexpr float kSilencePeak = 1e-5f;
 constexpr double kMinSignalRms = 1e-3;
 constexpr double kMinOnsetEnergyPerFrame = 0.01;
 constexpr double kMinChromaPeakPerFrame = 0.01;
-constexpr int kCacheVersion = 3;
+constexpr int kCacheVersion = 4;
+// Identity of the model pair that produced a cached result. Bump whenever the bundled models (or
+// their front-end contracts) change so old sidecars can never be served for a different model.
+constexpr const char* kModelFingerprint = "beat-this-small0+musical-key-cnn-keynet";
 
 const wchar_t* const kTonicNames[12] = {L"C",  L"C#", L"D",  L"D#", L"E",  L"F",
                                         L"F#", L"G",  L"G#", L"A",  L"A#", L"B"};
@@ -139,6 +143,17 @@ std::vector<float> HannWindow (int size)
     for (int i = 0; i < size; ++i)
         w[static_cast<size_t> (i)] = 0.5f * (1.f - static_cast<float> (std::cos (2.0 * kPi * i / (size - 1))));
     return w;
+}
+
+// Beat This! and the DSP fallback run at 22050 Hz. The decoder produces 44100 Hz PCM, so taking
+// every second sample matches the previous linear resampler's 2:1 decimation for 44.1 kHz files.
+std::vector<float> DownsampleToBeatRate (const std::vector<float>& mono)
+{
+    const size_t outCount = (mono.size () + 1) / 2;
+    std::vector<float> out (outCount);
+    for (size_t i = 0; i < outCount; ++i)
+        out[i] = mono[i * 2];
+    return out;
 }
 
 // Chroma vector from spectral peaks: a long window keeps low notes in one pitch class, and peak
@@ -477,11 +492,12 @@ bool LoadCache (const std::wstring& audioPath, Result& out)
     if (ec)
         return false;
 
-    // Every required field must be present with a valid value: version / source pin the sidecar to
-    // the model-only v3 format, the rest must be plausible estimates.
-    bool seenVersion = false, seenSource = false, seenSize = false;
+    // Every required field must be present with a valid value: version / source / models pin the
+    // sidecar to the model-only v4 format of the current model pair, the rest must be plausible
+    // estimates.
+    bool seenVersion = false, seenSource = false, seenModels = false, seenSize = false;
     bool seenBpm = false, seenBpmInt = false, seenTonic = false, seenMinor = false;
-    bool validVersion = false, validSource = false, validSize = false;
+    bool validVersion = false, validSource = false, validModels = false, validSize = false;
     bool validBpm = false, validBpmInt = false, validTonic = false, validMinor = false;
     bool duplicate = false;
     double bpm = 0.0;
@@ -509,6 +525,12 @@ bool LoadCache (const std::wstring& audioPath, Result& out)
             duplicate = duplicate || seenSource;
             seenSource = true;
             validSource = value == "model";
+        }
+        else if (key == "models")
+        {
+            duplicate = duplicate || seenModels;
+            seenModels = true;
+            validModels = value == kModelFingerprint;
         }
         else if (key == "size")
         {
@@ -552,11 +574,11 @@ bool LoadCache (const std::wstring& audioPath, Result& out)
             minor = v;
         }
     }
-    if (duplicate || ! seenVersion || ! seenSource || ! seenSize || ! seenBpm || ! seenBpmInt ||
+    if (duplicate || ! seenVersion || ! seenSource || ! seenModels || ! seenSize || ! seenBpm || ! seenBpmInt ||
         ! seenTonic || ! seenMinor)
         return false;
-    if (! validVersion || ! validSource || ! validSize || ! validBpm || ! validBpmInt || ! validTonic ||
-        ! validMinor)
+    if (! validVersion || ! validSource || ! validModels || ! validSize || ! validBpm || ! validBpmInt ||
+        ! validTonic || ! validMinor)
         return false;
     if (std::llabs (bpmInt - static_cast<long long> (std::llround (bpm))) > 1)
         return false;
@@ -584,8 +606,8 @@ void SaveCache (const std::wstring& audioPath, const Result& r)
         return;
     char buf[256];
     std::string body;
-    std::snprintf (buf, sizeof buf, "version=%d\nsource=model\nsize=%llu\n", kCacheVersion,
-                   static_cast<unsigned long long> (size));
+    std::snprintf (buf, sizeof buf, "version=%d\nsource=model\nmodels=%s\nsize=%llu\n", kCacheVersion,
+                   kModelFingerprint, static_cast<unsigned long long> (size));
     body += buf;
     std::snprintf (buf, sizeof buf, "bpm=%.2f\nbpmInt=%d\ntonic=%d\nminor=%d\n", r.bpm, r.bpmInt, r.tonic,
                    r.minor ? 1 : 0);
@@ -655,8 +677,12 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
         }
     }
 
-    // Models first (Beat This! for tempo, S-KEY for key); the DSP estimator fills in whatever the
-    // models cannot provide (missing runtime/model files, very short audio, ...).
+    // Beat This! and the DSP fallback consume 22050 Hz PCM (2:1 decimation); the key model runs on
+    // the decoded 44100 Hz PCM (librosa CQT contract).
+    const std::vector<float> monoBeat = DownsampleToBeatRate (pcm.mono);
+
+    // Models first (Beat This! for tempo, MusicalKeyCNN for key); the DSP estimator fills in
+    // whatever the models cannot provide (missing runtime/model files, very short audio, ...).
     double modelBpm = 0.0;
     int modelTonic = -1;
     bool modelMinor = false;
@@ -667,7 +693,7 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
     // of turning into a UI worker exception.
     try
     {
-        haveBpm = BeatModel::EstimateBpm (pcm.mono, pcm.sampleRate, modelBpm, modelError, cancel);
+        haveBpm = BeatModel::EstimateBpm (monoBeat, kBeatRate, modelBpm, modelError, cancel);
     }
     catch (const std::exception&)
     {
@@ -698,7 +724,7 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
     Estimate est;
     if (! haveBpm || ! haveKey)
     {
-        if (! EstimateTrack (pcm.mono, pcm.sampleRate, est, cancel))
+        if (! EstimateTrack (monoBeat, kBeatRate, est, cancel))
         {
             result.error = (cancel && cancel->load ())
                                ? std::wstring (L"已取消")

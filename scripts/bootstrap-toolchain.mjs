@@ -7,7 +7,7 @@
 //   - xwin 0.10.0 (MSVC CRT + Windows SDK, winsysroot layout): GitHub release; packages via Microsoft CDN
 //   - VST3 SDK 3.8.1 (public.sdk + base + pluginterfaces): steinbergmedia commit archives via gh-proxy.org
 //   - ONNX Runtime 1.22.0: NuGet flatcontainer
-//   - Models: Beat This! small (code and weights MIT) and S-KEY (weights NON-COMMERCIAL RESEARCH ONLY; the upstream code's MIT does not cover the weights)
+//   - Models: Beat This! small (code and weights MIT) and MusicalKeyCNN keynet.onnx (code and weights MIT; CQT front end under rosa/musical-key-cnn-rs MIT)
 // Usage:
 //   node scripts/bootstrap-toolchain.mjs [--self-test]
 // Env overrides (useful for isolated tests / cross-volume cache runs):
@@ -52,8 +52,11 @@ export const ORT_URL = `https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnx
 export const ORT_SHA256 = 'd571e63a2329baacb713f441e65ad75284de354db6e1ac435fe4bebbb417986a';
 
 const BEAT_THIS_HF_REV = '0d66b58ee1b3b42ec5e82334949626295f3ed82b';
-const SKEY_HF_REV = '9d90d2a9ff6679df1d64000f4fa750643f247643';
-// Beat This! is MIT for both code and weights; S-KEY model weights are non-commercial research ONLY (the upstream code's MIT does not cover the weights).
+export const KEYNET_RS_PIN = '013a12ef729cf824a8ba553015257b8181a0685f';
+export const MUSICAL_KEY_CNN_PIN = '61d8fc170f262410f66a12057adffc5aceea0b2c';
+// Both bundled models are MIT for code and weights (MusicalKeyCNN's keynet.pt is exported to
+// keynet.onnx by the MIT-licensed musical-key-cnn-rs project). The non-commercial S-KEY model was
+// removed by issue #21.
 export const MODELS = [
   {
     name: 'beat_this_small0.onnx',
@@ -62,15 +65,41 @@ export const MODELS = [
     licenseNote: '代码与权重均为 MIT',
   },
   {
-    name: 'skey.onnx',
-    url: `https://huggingface.co/musetric/skey-onnx/resolve/${SKEY_HF_REV}/skey.onnx`,
-    sha256: '5113c1378c1007c8559fcb767593366ba9794397b060535eb80a113db50530fc',
-    licenseNote: '模型权重仅限非商业研究，禁止商业分发',
+    name: 'keynet.onnx',
+    url: `https://raw.githubusercontent.com/padenot/musical-key-cnn-rs/${KEYNET_RS_PIN}/models/keynet.onnx`,
+    sha256: '68a2688c211486e3ec71f353bc5d6d8185a4e3450b2823326fc55233497ac3f7',
+    licenseNote: '代码与权重均为 MIT（MusicalKeyCNN keynet.pt 的 ONNX 导出）',
   },
 ];
-export const BEAT_THIS_LICENSE_REL = path.join('licenses', 'beat-this-LICENSE.txt');
-export const BEAT_THIS_LICENSE_URL = `https://huggingface.co/nilsbc/beat-this-onnx/resolve/${BEAT_THIS_HF_REV}/LICENSE`;
-export const BEAT_THIS_LICENSE_SHA256 = '909ab6549794a18e9bb243aacfadda4a5f308436fc2846f350755c53c4f06ae1';
+// Model files from retired manifests that must not linger in .toolchain/models.
+export const LEGACY_MODEL_FILES = ['skey.onnx'];
+export const MODEL_LICENSE_FILES = [
+  {
+    name: 'beat-this-LICENSE.txt',
+    url: `https://huggingface.co/nilsbc/beat-this-onnx/resolve/${BEAT_THIS_HF_REV}/LICENSE`,
+    sha256: '909ab6549794a18e9bb243aacfadda4a5f308436fc2846f350755c53c4f06ae1',
+  },
+  {
+    name: 'musical-key-cnn-LICENSE.txt',
+    url: `https://raw.githubusercontent.com/a1ex90/MusicalKeyCNN/${MUSICAL_KEY_CNN_PIN}/LICENSE`,
+    sha256: 'b067c3dcb70970499fa58350e6327aa806ce3c92bfb01e77ea5df5bb951b125b',
+  },
+  {
+    name: 'musical-key-cnn-rs-LICENSE.txt',
+    url: `https://raw.githubusercontent.com/padenot/musical-key-cnn-rs/${KEYNET_RS_PIN}/LICENSE`,
+    sha256: 'dc3df300579b3d2eb1d1f0b999fdfe60232f592d702f6c52986edf6b46358db4',
+  },
+  {
+    name: 'musical-key-cnn-rs-LICENSE-ROSA.txt',
+    url: `https://raw.githubusercontent.com/padenot/musical-key-cnn-rs/${KEYNET_RS_PIN}/LICENSE-ROSA`,
+    sha256: '4657b3953fe27e2322e1c2188c9a7a33111d6c435a8cae28af8f5704de4f1bf1',
+  },
+  {
+    name: 'musical-key-cnn-rs-SOURCE.md',
+    url: `https://raw.githubusercontent.com/padenot/musical-key-cnn-rs/${KEYNET_RS_PIN}/models/SOURCE.md`,
+    sha256: '8472f3cc9e898afec73e10c7c18eda37d388b1879e4e85274337e9d20d46c9b8',
+  },
+];
 
 const LLVM_KEY_FILES = ['bin/clang-cl.exe', 'bin/lld-link.exe'];
 const ORT_KEY_FILES = ['bin/onnxruntime.dll', 'include/onnxruntime_c_api.h', 'LICENSE'];
@@ -387,7 +416,7 @@ export function allDownloadUrls() {
     ...Object.keys(VST3_REPOS).map((name) => ({ kind: `vst3:${name}`, url: vst3ArchiveUrl(name) })),
     { kind: 'onnxruntime', url: ORT_URL },
     ...MODELS.map((m) => ({ kind: `model:${m.name}`, url: m.url })),
-    { kind: 'beat-this-license', url: BEAT_THIS_LICENSE_URL },
+    ...MODEL_LICENSE_FILES.map((l) => ({ kind: `license:${l.name}`, url: l.url })),
   ];
 }
 
@@ -507,6 +536,13 @@ export function bootstrap(options = {}) {
     if (components.has('models')) {
       const modelsDir = path.join(tc, 'models');
       fs.mkdirSync(modelsDir, { recursive: true });
+      for (const legacy of LEGACY_MODEL_FILES) {
+        const stale = path.join(modelsDir, legacy);
+        if (fs.existsSync(stale)) {
+          fs.rmSync(stale, { force: true });
+          log(`  [obsolete] removed ${legacy}`);
+        }
+      }
       for (const model of MODELS) {
         const dest = path.join(modelsDir, model.name);
         if (isNonEmptyFile(dest) && sha256File(dest) === model.sha256) {
@@ -519,12 +555,16 @@ export function bootstrap(options = {}) {
         if (!isNonEmptyFile(dest) || sha256File(dest) !== model.sha256) throw new Error(`installed model failed sha256: ${model.name}`);
         log(`  [model] ${model.name} (${model.licenseNote})`);
       }
-      const licDest = path.join(tc, BEAT_THIS_LICENSE_REL);
-      if (!(isNonEmptyFile(licDest) && sha256File(licDest) === BEAT_THIS_LICENSE_SHA256)) {
-        const licCache = path.join(cache, 'licenses', 'beat-this-LICENSE.txt');
-        ensureCachedFile({ url: BEAT_THIS_LICENSE_URL, filePath: licCache, sha256: BEAT_THIS_LICENSE_SHA256, proxy, curlRunner, log });
+      for (const license of MODEL_LICENSE_FILES) {
+        const licDest = path.join(tc, 'licenses', license.name);
+        if (isNonEmptyFile(licDest) && sha256File(licDest) === license.sha256) {
+          log(`  [cached] licenses/${license.name}`);
+          continue;
+        }
+        const licCache = path.join(cache, 'licenses', license.name);
+        ensureCachedFile({ url: license.url, filePath: licCache, sha256: license.sha256, proxy, curlRunner, log });
         copyFileAtomic(licCache, licDest);
-        if (sha256File(licDest) !== BEAT_THIS_LICENSE_SHA256) throw new Error('Beat This! LICENSE failed sha256 after install');
+        if (sha256File(licDest) !== license.sha256) throw new Error(`${license.name} failed sha256 after install`);
       }
     }
 
@@ -623,7 +663,7 @@ export function runSelfTest() {
     };
     const dlRoot = path.join(tmp, 'proxy-dl');
     const urls = allDownloadUrls();
-    ok(urls.length === 9, `expected 9 download descriptors (LLVM, xwin, 3 VST3, ORT, 2 models, Beat LICENSE), got ${urls.length}`);
+    ok(urls.length === 13, `expected 13 download descriptors (LLVM, xwin, 3 VST3, ORT, 2 models, 5 model licenses), got ${urls.length}`);
     for (const item of urls) {
       const payload = Buffer.from(`fixture-payload-for-${item.kind}\0with\0bytes`, 'utf8');
       payloads.set(item.url, payload);
@@ -636,7 +676,7 @@ export function runSelfTest() {
       ok(sha256File(target) === crypto.createHash('sha256').update(payload).digest('hex'));
       ok(!fs.existsSync(`${target}.part`), 'no .part left after rename');
     }
-    eq(recordedArgs.length, 9);
+    eq(recordedArgs.length, 13);
     for (let i = 0; i < recordedArgs.length; i++) {
       const a = recordedArgs[i];
       ok(a.includes('--fail') && a.includes('--location') && a.includes('--silent') && a.includes('--show-error'), 'strict curl flags present');
@@ -748,6 +788,21 @@ export function runSelfTest() {
     catch { crossVolumeThrew = true; }
     ok(crossVolumeThrew, 'cross-volume move refuses explicitly instead of EXDEV');
     console.log('ok - same-volume atomic placement and stale temp cleanup');
+
+    // 6) model / license manifest pins (issue #21): both bundled models are MIT, pinned to fixed
+    //    commit URLs with sha256, and the retired non-commercial S-KEY model is no longer fetched.
+    ok(MODELS.length === 2 && MODELS.every((m) => /^[0-9a-f]{64}$/.test(m.sha256) && !m.url.includes('/resolve/main/')));
+    ok(MODELS.some((m) => m.name === 'beat_this_small0.onnx') && MODELS.some((m) => m.name === 'keynet.onnx'),
+      'bundled models are Beat This! small0 + keynet.onnx');
+    ok(!MODELS.some((m) => /skey/i.test(m.name)), 'retired non-commercial S-KEY model is not downloaded');
+    ok(MODEL_LICENSE_FILES.length === 5 && MODEL_LICENSE_FILES.every((l) => /^[0-9a-f]{64}$/.test(l.sha256)),
+      'five model license/provenance snapshots pinned by sha256');
+    ok(MODEL_LICENSE_FILES.some((l) => l.name === 'musical-key-cnn-LICENSE.txt') &&
+       MODEL_LICENSE_FILES.some((l) => l.name === 'musical-key-cnn-rs-LICENSE.txt') &&
+       MODEL_LICENSE_FILES.some((l) => l.name === 'musical-key-cnn-rs-LICENSE-ROSA.txt'),
+      'MusicalKeyCNN + exporter + rosa license snapshots are installed');
+    ok(LEGACY_MODEL_FILES.includes('skey.onnx'), 'legacy S-KEY model is cleaned from .toolchain/models');
+    console.log('ok - model and license manifest pins');
 
     console.log(`SELF-TEST OK (${checks} assertions, 0 network requests)`);
     return checks;

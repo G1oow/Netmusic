@@ -4,8 +4,8 @@
 // Usage: node scripts/build.mjs [--force] [--test] [--commercial] [--self-test]
 //   --force       recompile every source and ignore the .obj dependency metadata
 //   --test        run the windowless and windowed host tests after building
-//   --commercial  (or NETMUSIC_COMMERCIAL_BUILD=1) leave out non-commercial research weights
-//                 (skey.onnx + its notice) and remove stale copies from the bundle / build dirs
+//   --commercial  (or NETMUSIC_COMMERCIAL_BUILD=1) only ship assets allowed for commercial
+//                 redistribution and remove stale restricted copies from the bundle / build dirs
 //   --self-test   offline checks of the incremental, copy, version and license logic
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -18,6 +18,9 @@ import {
   LICENSES_DIR_REL,
   LICENSE_FILES,
   MODEL_ASSETS,
+  MODEL_FINGERPRINT,
+  OBSOLETE_BUNDLE_FILES,
+  OBSOLETE_TEST_FILES,
   RUNTIME_ASSETS,
 } from './bundle-assets.mjs';
 import {
@@ -237,6 +240,13 @@ async function main() {
       console.error(`[build] missing ${a.name} at ${src}\n        run: node scripts/bootstrap-toolchain.mjs`);
       process.exit(2);
     }
+    if (a.sha256) {
+      const digest = crypto.createHash('sha256').update(fs.readFileSync(src)).digest('hex');
+      if (digest !== a.sha256) {
+        console.error(`[build] ${a.name} sha256 mismatch at ${src}\n        expected ${a.sha256}\n        got      ${digest}\n        run: node scripts/bootstrap-toolchain.mjs`);
+        process.exit(2);
+      }
+    }
   }
   const activeLicenses = LICENSE_FILES.filter((l) => !commercial || !l.nonCommercialOnly);
   const licenseSource = (l) =>
@@ -246,6 +256,13 @@ async function main() {
     if (!fs.existsSync(src)) {
       console.error(`[build] missing license file ${l.bundleName} at ${src}\n        run: node scripts/bootstrap-toolchain.mjs`);
       process.exit(2);
+    }
+    if (l.sha256) {
+      const digest = crypto.createHash('sha256').update(fs.readFileSync(src)).digest('hex');
+      if (digest !== l.sha256) {
+        console.error(`[build] license file ${l.bundleName} sha256 mismatch at ${src}\n        expected ${l.sha256}\n        got      ${digest}\n        run: node scripts/bootstrap-toolchain.mjs`);
+        process.exit(2);
+      }
     }
   }
 
@@ -493,6 +510,23 @@ async function main() {
     }
   }
 
+  const prunedObsolete = [];
+  for (const relPath of OBSOLETE_BUNDLE_FILES) {
+    const p = path.join(bundleDir, ...relPath.split('/'));
+    if (fs.existsSync(p)) {
+      rmQuiet(p);
+      prunedObsolete.push(rel(p));
+    }
+  }
+  for (const relPath of OBSOLETE_TEST_FILES) {
+    const p = path.join(repo, ...relPath.split('/'));
+    if (fs.existsSync(p)) {
+      rmQuiet(p);
+      prunedObsolete.push(rel(p));
+    }
+  }
+  if (prunedObsolete.length) console.log(`[build] removed obsolete assets: ${prunedObsolete.join(', ')}`);
+
   fs.mkdirSync(licensesDir, { recursive: true });
   const licenseNames = new Set();
   for (const l of activeLicenses) {
@@ -513,11 +547,7 @@ async function main() {
   console.log(`[build] ok  ${rel(pluginOut)}  (${sizeKb} KB)  in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   console.log(`[build] assets: ${copiedAssets} copied, ${unchangedAssets} unchanged`);
   console.log(`[build] bundle assets: ${activeAssets.map((a) => `${a.name} [${a.licenseLabel}]`).join(', ')}`);
-  if (commercial) {
-    console.log('[build] commercial build: 不包含非商业研究权重模型（skey.onnx），调性分析回退内置 DSP');
-  } else {
-    console.log('[build] 非商业权重模型: 包含 skey.onnx（权重仅限非商业研究，禁止商业分发；商业构建请加 --commercial）');
-  }
+  if (commercial) console.log('[build] commercial build: restricted assets excluded and stale copies removed');
   if (pruned.length) console.log(`[build] removed stale restricted assets: ${pruned.join(', ')}`);
   console.log(`[build] licenses (${activeLicenses.length}): ${activeLicenses.map((l) => l.bundleName).join(', ')} -> ${rel(licensesDir)}`);
 
@@ -674,27 +704,48 @@ async function runSelfTest() {
     ok(isFileLockedError({ message: 'lld-link.exe exited 1', output: 'LNK1104: cannot open file' }), 'LNK1104 is classified as locked');
     ok(!isFileLockedError({ code: 'ENOENT', message: 'not found' }), 'unrelated errors are not classified as locked');
 
-    // 6. asset/license manifest (single source of truth for the bundle)
-    for (const l of LICENSE_FILES.filter((x) => !x.nonCommercialOnly)) {
+    // 6. asset/license manifest (single source of truth for the bundle and #20 packaging)
+    for (const a of [...RUNTIME_ASSETS, ...MODEL_ASSETS]) {
+      ok(/^[a-f0-9]{64}$/.test(a.sha256 || '') && Number.isInteger(a.size) && a.size > 0, `asset pins sha256 + size: ${a.name}`);
+      ok(typeof a.redistribution === 'string' && typeof a.commercialUse === 'boolean', `redistribution flags present: ${a.name}`);
+      ok(Array.isArray(a.licenseFiles) && a.licenseFiles.length > 0, `asset names its license files: ${a.name}`);
+      for (const lf of a.licenseFiles) ok(LICENSE_FILES.some((l) => l.bundleName === lf), `license listed for ${a.name}: ${lf}`);
+      const src = path.join(tc, ...a.source.split('/'));
+      const digest = fs.existsSync(src) ? crypto.createHash('sha256').update(fs.readFileSync(src)).digest('hex') : '';
+      ok(fs.existsSync(src) && digest === a.sha256, `toolchain asset matches manifest sha256: ${a.name}`);
+    }
+    for (const l of LICENSE_FILES) {
       const src = l.repoPath ? path.join(repo, ...l.repoPath.split('/')) : path.join(tc, ...l.toolchainPath.split('/'));
       ok(fs.existsSync(src), `license source present: ${l.bundleName}`);
+      ok(/^[a-f0-9]{64}$/.test(l.sha256 || ''), `license pinned sha256: ${l.bundleName}`);
+      if (l.sha256 && fs.existsSync(src)) {
+        ok(crypto.createHash('sha256').update(fs.readFileSync(src)).digest('hex') === l.sha256,
+          `license source matches sha256: ${l.bundleName}`);
+      }
     }
-    const skey = MODEL_ASSETS.find((m) => m.id === 'skey');
-    ok(Boolean(skey) && skey.redistribution === 'non-commercial-research', 'skey.onnx is declared as non-commercial research');
-    ok(
-      MODEL_ASSETS.filter((m) => m.redistribution !== 'allowed').every((m) => m.id === 'skey'),
-      'skey.onnx is the only restricted model in the manifest',
-    );
-    const commercialModels = MODEL_ASSETS.filter((m) => m.redistribution === 'allowed');
-    ok(!commercialModels.some((m) => m.name === 'skey.onnx'), 'a commercial build excludes skey.onnx');
-    ok(
-      LICENSE_FILES.filter((l) => !l.nonCommercialOnly).every((l) => l.bundleName !== 'skey-weights-NOTICE.txt'),
-      'a commercial build excludes the S-KEY weights notice',
-    );
-    ok(
-      LICENSE_FILES.some((l) => l.nonCommercialOnly && l.bundleName === 'skey-weights-NOTICE.txt'),
-      'the default (non-commercial) build ships the S-KEY weights notice',
-    );
+    ok(MODEL_ASSETS.length === 2 && MODEL_ASSETS.every((m) => m.redistribution === 'allowed' && m.commercialUse === true),
+      'both bundled models allow public + commercial redistribution');
+    ok(MODEL_ASSETS.some((m) => m.role === 'bpm' && m.name === 'beat_this_small0.onnx') &&
+       MODEL_ASSETS.some((m) => m.role === 'key' && m.name === 'keynet.onnx'),
+      'model pair is Beat This! small0 + keynet.onnx');
+    ok(!MODEL_ASSETS.some((m) => m.id === 'skey' || /skey/i.test(m.name)), 'retired S-KEY model is not bundled');
+    ok(OBSOLETE_BUNDLE_FILES.includes('Contents/Resources/skey.onnx') &&
+       OBSOLETE_BUNDLE_FILES.includes('Contents/Resources/licenses/skey-weights-NOTICE.txt'),
+      'obsolete S-KEY bundle files are pruned');
+    ok(!fs.existsSync(path.join(repo, 'scripts', 'notices', 'skey-weights-NOTICE.txt')), 'S-KEY notice removed from the repository');
+    const analysisSrc = fs.readFileSync(path.join(repo, 'src', 'plugin', 'net', 'analysis.cpp'), 'utf8');
+    ok(analysisSrc.includes(`kModelFingerprint = "${MODEL_FINGERPRINT}"`), 'cache model fingerprint matches the manifest');
+    // Synthetic restricted entries prove the commercial filters still exclude restricted assets.
+    const commercialAssets = (list, isCommercial) => (isCommercial ? list.filter((a) => a.redistribution === 'allowed') : list);
+    const commercialLicenses = (list, isCommercial) => (isCommercial ? list.filter((l) => !l.nonCommercialOnly) : list);
+    const fakeModel = { id: 'restricted-x', redistribution: 'non-commercial-research' };
+    const fakeNotice = { bundleName: 'restricted-notice.txt', nonCommercialOnly: true };
+    ok(!commercialAssets([...MODEL_ASSETS, fakeModel], true).some((m) => m.id === 'restricted-x') &&
+       commercialAssets([...MODEL_ASSETS, fakeModel], false).some((m) => m.id === 'restricted-x'),
+      'commercial builds exclude restricted assets while default builds keep them');
+    ok(!commercialLicenses([...LICENSE_FILES, fakeNotice], true).some((l) => l.bundleName === 'restricted-notice.txt') &&
+       commercialLicenses([...LICENSE_FILES, fakeNotice], false).some((l) => l.bundleName === 'restricted-notice.txt'),
+      'commercial builds drop non-commercial-only notices');
 
     console.log(`SELF-TEST OK (${checks} assertions, offline)`);
   } finally {

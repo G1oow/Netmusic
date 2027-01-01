@@ -187,8 +187,8 @@
 - 窄窗堆叠（`beatLayoutStacked`）：当 BPM 数值行三项测量宽度之和超过面板内宽（`560px @150%` 等窄有效宽度）时，调性块移到 BPM 行下方单独成行；此时 BPM/单位/调性/状态/提示/按钮矩形仍两两不相交、位于面板内且不越过页脚。按钮行在超窄面板内按比例收缩；横幅显示时仅页脚带以上的可见矩形可点击（点页脚带不会触发复制）。
 - 按钮行贴面板底部（距底 20）：主按钮 `复制 BPM`（`Accent` 底 + `OnAccent` 字，宽 ≥132，无结果时禁用态沿用解析按钮的暗朱红 `#2D1B1A`/`#8F6865`/`#4A2826`；点击后 1.2s 内文案变为 `已复制 BPM`）+ 次级按钮 `重新分析`（宽 ≥96，分析中显示 `分析中…` 且不可点）。
 - 调性名称：12 个音名（`C, C#, D, D#, E, F, F#, G, G#, A, A#, B`）+ ` 大调` / ` 小调`。
-- 数据来源：本地模型分析（Beat This! / S-KEY，见 ADR 0008；不可用时回退 ADR 0007 的 DSP）。分析在后台线程运行，成功/失败写入日志 `event=analysis ok=1 bpm=<原始两位小数> bpmInt=<取整> tonic=<0-11> minor=<0|1> cached=<0|1> key=<名称>` / `event=analysis ok=0 error=<原因>`；分析结果旁挂缓存文件 `<音频文件名>.analysis.txt`（与音频同目录，`ClearCache` 一并清除），尺寸变化时自动失效重算。
-- BPM 保留 1 位小数展示与复制（`%.1f`，如 `120.1`；缓存与日志另存两位小数原始值 `bpm` 与取整值 `bpmInt`），估计值折叠进 `85–185` BPM 区间以消除半速/倍速歧义；调性由 S-KEY 模型给出，模型不可用时回退 DSP（4096 点 FFT 峰值 chroma + Krumhansl-Kessler 调性轮廓）。
+- 数据来源：本地模型分析（Beat This! / MusicalKeyCNN，见 ADR 0008 / 0010；不可用时回退 ADR 0007 的 DSP）。分析在后台线程运行，成功/失败写入日志 `event=analysis ok=1 bpm=<原始两位小数> bpmInt=<取整> tonic=<0-11> minor=<0|1> cached=<0|1> key=<名称>` / `event=analysis ok=0 error=<原因>`；分析结果旁挂缓存文件 `<音频文件名>.analysis.txt`（`version=4`、`source=model`、`models=<模型指纹>`，与音频同目录，`ClearCache` 一并清除），版本、模型指纹或音频尺寸变化时自动失效重算。
+- BPM 保留 1 位小数展示与复制（`%.1f`，如 `120.1`；缓存与日志另存两位小数原始值 `bpm` 与取整值 `bpmInt`），估计值折叠进 `85–185` BPM 区间以消除半速/倍速歧义；调性由 MusicalKeyCNN 模型给出，模型不可用时回退 DSP（4096 点 FFT 峰值 chroma + Krumhansl-Kessler 调性轮廓）。
 
 ---
 

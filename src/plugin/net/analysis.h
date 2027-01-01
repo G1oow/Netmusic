@@ -1,5 +1,5 @@
-// Local BPM / key estimation for a cached audio file (Media Foundation decode, Beat This! / S-KEY
-// ONNX models first and a built-in DSP fallback).
+// Local BPM / key estimation for a cached audio file (Media Foundation decode, Beat This! for
+// tempo and MusicalKeyCNN for key, with a built-in DSP fallback).
 #pragma once
 
 #include <atomic>
@@ -18,7 +18,7 @@ struct Result
     std::wstring error;   // user facing (Chinese)
     bool cached = false;  // served from the sidecar cache file
     bool bpmFromModel = false; // BPM came from Beat This! (false = DSP fallback)
-    bool keyFromModel = false; // key came from S-KEY (false = DSP fallback)
+    bool keyFromModel = false; // key came from MusicalKeyCNN (false = DSP fallback)
 };
 
 // Analyzes audioPath. A sidecar cache next to the file (analysis.txt) is reused unless force is set.

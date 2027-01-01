@@ -22,8 +22,12 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
@@ -359,6 +363,59 @@ int CmdLogMel (int argc, wchar_t** argv)
         {
             std::swprintf (buf, 64, L"%.4f", mel[static_cast<size_t> (f) * 128 + j]);
             if (j)
+                row += L" ";
+            row += buf;
+        }
+        Print (L"frame" + std::to_wstring (f), row);
+    }
+    return 0;
+}
+// Log-magnitude CQT dump for the key model front end (row-major bin * frames + frame), used to
+// compare against the librosa reference in scratch: nettest keycqt <audioPath> [dump.bin].
+int CmdKeyCqt (int argc, wchar_t** argv)
+{
+    if (argc < 3)
+    {
+        Print (L"error", L"usage: nettest keycqt <audioPath> [dump.bin]");
+        return 2;
+    }
+    Audio::Pcm pcm;
+    std::wstring error;
+    if (! Audio::DecodeMono (argv[2], 44100, pcm, error))
+    {
+        Print (L"error", error);
+        return 1;
+    }
+    int frames = 0;
+    const ULONGLONG cqtStart = GetTickCount64 ();
+    const std::vector<float> cqt = KeyModel::ComputeLogCqt (pcm.mono.data (), pcm.mono.size (), frames);
+    const ULONGLONG cqtMs = GetTickCount64 () - cqtStart;
+    Print (L"frames", std::to_wstring (frames));
+    Print (L"samples", std::to_wstring (pcm.mono.size ()));
+    Print (L"cqtMs", std::to_wstring (cqtMs));
+    if (frames <= 0)
+    {
+        Print (L"error", L"key CQT failed");
+        return 1;
+    }
+    if (argc > 3)
+    {
+        std::ofstream out (argv[3], std::ios::binary | std::ios::trunc);
+        const int32_t frameCount = frames;
+        out.write ("CQT1", 4);
+        out.write (reinterpret_cast<const char*> (&frameCount), 4);
+        out.write (reinterpret_cast<const char*> (cqt.data ()),
+                   static_cast<std::streamsize> (cqt.size () * sizeof (float)));
+        Print (L"dump", std::wstring (argv[3]) + (out ? L" ok" : L" failed"));
+    }
+    wchar_t buf[64];
+    for (int f = 0; f < 2 && f < frames; ++f)
+    {
+        std::wstring row;
+        for (int b = 0; b < 5; ++b)
+        {
+            std::swprintf (buf, 64, L"%.6f", cqt[static_cast<size_t> (b) * frames + f]);
+            if (b)
                 row += L" ";
             row += buf;
         }
@@ -1726,6 +1783,8 @@ int CmdConfigTest ()
 std::atomic<bool> gT08RunEntered {false};
 std::atomic<int> gT08RunEnters {0};
 std::atomic<int> gT08RunExits {0};
+// Deterministic ORT cancellation helper: the observer sets this flag as soon as inference enters.
+std::atomic<bool>* gT08CancelOnEnter = nullptr;
 
 void T08RunObserver (bool entered)
 {
@@ -1733,6 +1792,8 @@ void T08RunObserver (bool entered)
     {
         gT08RunEnters.fetch_add (1);
         gT08RunEntered.store (true);
+        if (gT08CancelOnEnter)
+            gT08CancelOnEnter->store (true, std::memory_order_release);
     }
     else
     {
@@ -1758,7 +1819,7 @@ int CmdAnalyzeTest ()
     const std::filesystem::path exeDir = std::filesystem::path (std::wstring (exeBuf, exeLen)).parent_path ();
     const std::filesystem::path realModels = exeDir / L"models";
     const bool haveModels = std::filesystem::exists (realModels / L"beat_this_small0.onnx", ec) &&
-                            std::filesystem::exists (realModels / L"skey.onnx", ec) &&
+                            std::filesystem::exists (realModels / L"keynet.onnx", ec) &&
                             std::filesystem::exists (exeDir / L"onnxruntime.dll", ec);
     TCheck (ok, L"t08-models-available", haveModels);
     const std::filesystem::path emptyModels = dir / L"empty-models";
@@ -1790,6 +1851,15 @@ int CmdAnalyzeTest ()
     TCheck (ok, L"t08-model-recompute", model.ok && ! model.cached && model.bpmFromModel && model.keyFromModel &&
                                            std::isfinite (model.bpm) && model.tonic == 0 && ! model.minor);
     TCheck (ok, L"t08-model-sidecar-written", std::filesystem::exists (sidecar, ec));
+    {
+        std::ifstream in (sidecar, std::ios::binary);
+        std::ostringstream ss;
+        ss << in.rdbuf ();
+        const std::string body = ss.str ();
+        TCheck (ok, L"t08-model-sidecar-fingerprint",
+                body.find ("version=4\n") != std::string::npos &&
+                    body.find ("models=beat-this-small0+musical-key-cnn-keynet\n") != std::string::npos);
+    }
 
     // 3) Second model run is served from the sidecar.
     const Analysis::Result hit = Analysis::AnalyzeFile (sample.wstring (), false, nullptr);
@@ -1800,12 +1870,17 @@ int CmdAnalyzeTest ()
     // --- corrupted sidecars are rejected and recomputed ----------------------------------
     const uint64_t sampleSize = std::filesystem::file_size (sample, ec);
     const std::string sizeText = std::to_string (static_cast<unsigned long long> (sampleSize));
+    const std::string modelFingerprint = "beat-this-small0+musical-key-cnn-keynet";
     auto sidecarText = [&] (const std::string& bpm, const std::string& bpmInt, const std::string& tonic,
-                            const std::string& minor, const std::string& version = "3",
-                            const std::string& source = "model", const std::string& size = std::string ()) {
+                            const std::string& minor, const std::string& version = "4",
+                            const std::string& source = "model",
+                            const std::string& models = "beat-this-small0+musical-key-cnn-keynet",
+                            const std::string& size = std::string ()) {
         std::string body = "version=" + version + "\n";
         if (! source.empty ())
             body += "source=" + source + "\n";
+        if (! models.empty ())
+            body += "models=" + models + "\n";
         body += "size=" + (size.empty () ? sizeText : size) + "\n";
         body += "bpm=" + bpm + "\n";
         if (! bpmInt.empty ())
@@ -1830,22 +1905,30 @@ int CmdAnalyzeTest ()
         {L"tonic-range", sidecarText ("120.00", "120", "12", "0")},
         {L"minor-invalid", sidecarText ("120.00", "120", "0", "2")},
         {L"missing-minor", sidecarText ("120.00", "120", "0", "")},
-        {L"missing-source", sidecarText ("120.00", "120", "0", "0", "3", "")},
-        {L"version-2", sidecarText ("120.00", "120", "0", "0", "2")},
-        {L"size-mismatch", sidecarText ("120.00", "120", "0", "0", "3", "model", sizeText + "0")},
+        {L"missing-source", sidecarText ("120.00", "120", "0", "0", "4", "")},
+        {L"missing-models", sidecarText ("120.00", "120", "0", "0", "4", "model", "")},
+        {L"models-wrong-old-skey", sidecarText ("120.00", "120", "0", "0", "4", "model", "beat-this-small0+skey")},
+        {L"models-wrong-keynet-only", sidecarText ("120.00", "120", "0", "0", "4", "model", "beat-this-small0+keynet")},
+        {L"version-3", sidecarText ("120.00", "120", "0", "0", "3")},
+        {L"size-mismatch", sidecarText ("120.00", "120", "0", "0", "4", "model", modelFingerprint, sizeText + "0")},
         {L"garbage-bpm", sidecarText ("120abc", "120", "0", "0")},
         {L"duplicate-bpm",
-         "version=3\nsource=model\nsize=" + sizeText +
+         "version=4\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
              "\nbpm=nan\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
         {L"duplicate-source",
-         "version=3\nsource=dsp\nsource=model\nsize=" + sizeText +
+         "version=4\nsource=dsp\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
              "\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
         {L"duplicate-version",
-         "version=2\nversion=3\nsource=model\nsize=" + sizeText +
+         "version=3\nversion=4\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
+             "\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
+        {L"duplicate-models",
+         "version=4\nsource=model\nmodels=beat-this-small0+keynet\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
              "\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
         {L"nul-bpm-suffix", sidecarText (std::string ("120.00\0junk", 11), "120", "0", "0")},
         {L"nul-size-suffix",
-         sidecarText ("120.00", "120", "0", "0", "3", "model", sizeText + std::string ("\0x", 2))},
+         sidecarText ("120.00", "120", "0", "0", "4", "model", modelFingerprint, sizeText + std::string ("\0x", 2))},
+        {L"nul-models-suffix",
+         sidecarText ("120.00", "120", "0", "0", "4", "model", modelFingerprint + std::string ("\0x", 2))},
         {L"oversized", sidecarText ("120.00", "120", "0", "0") + std::string (5000, 'x')},
     };
     for (const BadCache& bad : badCases)
@@ -1902,14 +1985,14 @@ int CmdAnalyzeTest ()
                                           dcDsp.error.find (L"安静") != std::wstring::npos);
     TCheck (ok, L"t08-dc-dsp-no-cache", ! std::filesystem::exists (dcSidecar, ec));
 
-    // --- 2 s short audio: S-KEY skips quietly (no Conv shape error), DSP key fills in -----
+    // --- 2 s short audio: MusicalKeyCNN skips quietly (below the 3 s gate), DSP key fills in ----
     setModels (realModels);
     const std::filesystem::path shortWav = dir / L"short-2s.wav";
     TCheck (ok, L"t08-short-generated", TestWav::Write (shortWav, 120.0, 0, false, 2.0));
     {
         Audio::Pcm pcm;
         std::wstring decErr;
-        const bool decoded = Audio::DecodeMono (shortWav.wstring (), 22050, pcm, decErr, nullptr);
+        const bool decoded = Audio::DecodeMono (shortWav.wstring (), 44100, pcm, decErr, nullptr);
         TCheck (ok, L"t08-short-decoded", decoded);
         int tonic = -1;
         bool minor = false;
@@ -1926,13 +2009,13 @@ int CmdAnalyzeTest ()
                                                    shortRes.keyName == L"C 大调");
     TCheck (ok, L"t08-short-no-sidecar", ! std::filesystem::exists (shortSidecar, ec));
 
-    // The calibrated S-KEY lower bound (3 s) still runs the real model.
+    // The 3 s gate still runs the real MusicalKeyCNN model (C major on the synthetic triad).
     const std::filesystem::path boundWav = dir / L"bound-3s.wav";
     TCheck (ok, L"t08-bound-generated", TestWav::Write (boundWav, 120.0, 0, false, 3.0));
     {
         Audio::Pcm pcm;
         std::wstring decErr;
-        const bool decoded = Audio::DecodeMono (boundWav.wstring (), 22050, pcm, decErr, nullptr);
+        const bool decoded = Audio::DecodeMono (boundWav.wstring (), 44100, pcm, decErr, nullptr);
         int tonic = -1;
         bool minor = false;
         std::wstring keyErr;
@@ -1975,7 +2058,7 @@ int CmdAnalyzeTest ()
     {
         Audio::Pcm pcm;
         std::wstring decErr;
-        const bool decoded = Audio::DecodeMono (longWav.wstring (), 22050, pcm, decErr, nullptr);
+        const bool decoded = Audio::DecodeMono (longWav.wstring (), 44100, pcm, decErr, nullptr);
         TCheck (ok, L"t08-cancel-key-decoded", decoded);
         gT08RunEntered.store (false);
         gT08RunEnters.store (0);
@@ -1986,21 +2069,52 @@ int CmdAnalyzeTest ()
         std::wstring keyErr;
         bool keyOk = true;
         ULONGLONG returnedAt = 0;
+        // Deterministic ORT-Run cancellation: the observer flips cancel right as inference enters,
+        // so the RunOptions watcher terminates the call before the fast key model can finish.
+        gT08CancelOnEnter = &cancel;
+        const ULONGLONG cancelAt = GetTickCount64 ();
         std::thread worker ([&] () {
             keyOk = KeyModel::EstimateKey (pcm.mono, pcm.sampleRate, tonic, minor, keyErr, &cancel);
             returnedAt = GetTickCount64 ();
         });
-        const ULONGLONG waitStart = GetTickCount64 ();
-        while (! gT08RunEntered.load () && GetTickCount64 () - waitStart < 15000)
-            Sleep (1);
-        const bool entered = gT08RunEntered.load ();
-        const ULONGLONG cancelAt = GetTickCount64 ();
-        cancel.store (true);
         worker.join ();
-        TCheck (ok, L"t08-cancel-key-entered", entered);
+        gT08CancelOnEnter = nullptr;
+        TCheck (ok, L"t08-cancel-key-entered", gT08RunEnters.load () >= 1);
         TCheck (ok, L"t08-cancel-key-cancelled", ! keyOk && keyErr == L"已取消");
         TCheck (ok, L"t08-cancel-key-exited", gT08RunExits.load () == gT08RunEnters.load ());
-        TCheck (ok, L"t08-cancel-key-fast", entered && returnedAt - cancelAt < 2000);
+        TCheck (ok, L"t08-cancel-key-fast", returnedAt - cancelAt < 2000);
+        Print (L"t08-cancel-key-ms", std::to_wstring (returnedAt - cancelAt));
+    }
+    // Cancellation inside the CQT front end (before any inference is entered): a background kick
+    // flips cancel while the transform runs on 100 s of audio and the call returns promptly.
+    {
+        Audio::Pcm pcm;
+        std::wstring decErr;
+        const bool decoded = Audio::DecodeMono (longWav.wstring (), 44100, pcm, decErr, nullptr);
+        TCheck (ok, L"t08-cancel-key-cqt-decoded", decoded);
+        gT08RunEntered.store (false);
+        gT08RunEnters.store (0);
+        gT08RunExits.store (0);
+        std::atomic<bool> cancel {false};
+        std::atomic<ULONGLONG> cancelAt {0};
+        int tonic = -1;
+        bool minor = false;
+        std::wstring keyErr;
+        bool keyOk = true;
+        ULONGLONG returnedAt = 0;
+        std::thread worker ([&] () {
+            keyOk = KeyModel::EstimateKey (pcm.mono, pcm.sampleRate, tonic, minor, keyErr, &cancel);
+            returnedAt = GetTickCount64 ();
+        });
+        Sleep (5);
+        cancelAt.store (GetTickCount64 ());
+        cancel.store (true);
+        worker.join ();
+        const ULONGLONG stopMs = cancelAt.load () > 0 ? returnedAt - cancelAt.load () : 999999;
+        TCheck (ok, L"t08-cancel-key-cqt-cancelled", ! keyOk && keyErr == L"已取消");
+        TCheck (ok, L"t08-cancel-key-cqt-no-inference", gT08RunEnters.load () == 0);
+        TCheck (ok, L"t08-cancel-key-cqt-fast", stopMs < 2000);
+        Print (L"t08-cancel-key-cqt-ms", std::to_wstring (stopMs));
     }
     Onnx::SetRunObserverForTest (nullptr);
 
@@ -2185,6 +2299,35 @@ std::string MakeBeatTwoOutputModel (bool secondWrongType)
     return model;
 }
 
+// Key-model-shaped constant model: input "spectrogram" [1,1,105,T], output "logits" [1,24] filled
+// with the given value. Used to prove NaN/Inf logits are rejected and fall back to the DSP key
+// estimator without poisoning the cache.
+std::string MakeConstant24Model (float value)
+{
+    std::string raw (24 * sizeof (float), '\0');
+    for (size_t i = 0; i < 24; ++i)
+        std::memcpy (&raw[i * sizeof (float)], &value, sizeof (float));
+    // TensorProto{dims=1:[1,24], data_type=2:[1 (FLOAT)], raw_data=9}
+    std::string tensor =
+        OnnxProto::VarintField (1, 1) + OnnxProto::VarintField (1, 24) + OnnxProto::VarintField (2, 1) +
+        OnnxProto::BytesField (9, raw);
+    // AttributeProto{name=1:"value", t=5:TensorProto, type=20:TENSOR(4)}
+    std::string attr = OnnxProto::BytesField (1, "value") + OnnxProto::BytesField (5, tensor) +
+                       OnnxProto::VarintField (20, 4);
+    std::string node = OnnxProto::BytesField (2, "logits") + OnnxProto::BytesField (4, "Constant") +
+                       OnnxProto::BytesField (5, attr);
+    std::string graph;
+    graph += OnnxProto::BytesField (1, node);
+    graph += OnnxProto::BytesField (2, "g");
+    graph += OnnxProto::BytesField (11, OnnxValueInfo ("spectrogram", 1, 4));
+    graph += OnnxProto::BytesField (12, OnnxValueInfo ("logits", 1, 0));
+    std::string model;
+    model += OnnxProto::VarintField (1, 7);
+    model += OnnxProto::BytesField (7, graph);
+    model += OnnxProto::BytesField (8, OnnxProto::VarintField (2, 13));
+    return model;
+}
+
 bool WriteBinaryFile (const std::filesystem::path& path, const std::string& data)
 {
     std::error_code ec;
@@ -2220,7 +2363,7 @@ int CmdOnnxTest ()
     const std::filesystem::path realModels = exeDir / L"models";
     const std::filesystem::path realDll = exeDir / L"onnxruntime.dll";
     const bool haveAssets = std::filesystem::exists (realModels / L"beat_this_small0.onnx", ec) &&
-                            std::filesystem::exists (realModels / L"skey.onnx", ec) &&
+                            std::filesystem::exists (realModels / L"keynet.onnx", ec) &&
                             std::filesystem::exists (realDll, ec);
     TCheck (ok, L"t09-assets-available", haveAssets);
     if (! haveAssets)
@@ -2460,7 +2603,7 @@ int CmdOnnxTest ()
         const std::filesystem::path badTypeModels = dir / L"badtype-models";
         std::filesystem::create_directories (badTypeModels, ec);
         WriteBinaryFile (badTypeModels / L"beat_this_small0.onnx", MakeBeatTwoOutputModel (true));
-        WriteBinaryFile (badTypeModels / L"skey.onnx", MakeOnnxModel ("audio", 2, OnnxTestModel::CastInt64));
+        WriteBinaryFile (badTypeModels / L"keynet.onnx", MakeOnnxModel ("spectrogram", 4, OnnxTestModel::CastInt64));
         const std::filesystem::path fbWav = dir / L"t09-fallback-type.wav";
         TestWav::Write (fbWav, 120.0, 0, false, 8.0);
         const std::filesystem::path fbSidecar (fbWav.wstring () + L".analysis.txt");
@@ -2475,7 +2618,7 @@ int CmdOnnxTest ()
         const std::filesystem::path badShapeModels = dir / L"badshape-models";
         std::filesystem::create_directories (badShapeModels, ec);
         WriteBinaryFile (badShapeModels / L"beat_this_small0.onnx", MakeBeatTwoOutputModel (false));
-        WriteBinaryFile (badShapeModels / L"skey.onnx", MakeOnnxModel ("audio", 2, OnnxTestModel::ReduceMeanAll));
+        WriteBinaryFile (badShapeModels / L"keynet.onnx", MakeOnnxModel ("spectrogram", 4, OnnxTestModel::ReduceMeanAll));
         const std::filesystem::path fbWav = dir / L"t09-fallback-shape.wav";
         TestWav::Write (fbWav, 120.0, 0, false, 8.0);
         const std::filesystem::path fbSidecar (fbWav.wstring () + L".analysis.txt");
@@ -2485,6 +2628,85 @@ int CmdOnnxTest ()
         TCheck (ok, L"t09-badshape-fallback-values",
                 std::isfinite (r.bpm) && r.bpm > 0.0 && r.tonic >= 0 && r.tonic <= 11);
         TCheck (ok, L"t09-badshape-fallback-no-cache", ! std::filesystem::exists (fbSidecar, ec));
+    }
+    // --- per-dimension fallback: a failing key model must not drag BPM (and vice versa) ---------
+    auto copyModel = [&] (const std::filesystem::path& dirPath, const wchar_t* name) {
+        std::filesystem::create_directories (dirPath, ec);
+        std::error_code cec;
+        std::filesystem::copy_file (realModels / name, dirPath / name,
+                                    std::filesystem::copy_options::overwrite_existing, cec);
+        return ! cec && std::filesystem::exists (dirPath / name, cec);
+    };
+    {
+        // NaN key logits: BPM still from Beat This!, key falls back to DSP, nothing cached.
+        const std::filesystem::path nanModels = dir / L"key-nan-models";
+        const bool staged = copyModel (nanModels, L"beat_this_small0.onnx") &&
+                            WriteBinaryFile (nanModels / L"keynet.onnx",
+                                             MakeConstant24Model (std::numeric_limits<float>::quiet_NaN ()));
+        TCheck (ok, L"t09-key-nan-models-written", staged);
+        const std::filesystem::path fbWav = dir / L"t09-key-nan.wav";
+        TestWav::Write (fbWav, 120.0, 0, false, 8.0);
+        const std::filesystem::path fbSidecar (fbWav.wstring () + L".analysis.txt");
+        SetEnvironmentVariableW (L"NETMUSIC_MODELS_DIR", nanModels.c_str ());
+        const Analysis::Result r = Analysis::AnalyzeFile (fbWav.wstring (), false, nullptr);
+        TCheck (ok, L"t09-key-nan-fallback-ok", r.ok && ! r.cached && r.bpmFromModel && ! r.keyFromModel);
+        TCheck (ok, L"t09-key-nan-fallback-values",
+                std::isfinite (r.bpm) && r.bpm > 0.0 && r.tonic >= 0 && r.tonic <= 11);
+        TCheck (ok, L"t09-key-nan-fallback-no-cache", ! std::filesystem::exists (fbSidecar, ec));
+    }
+    {
+        // Inf key logits: same isolated fallback.
+        const std::filesystem::path infModels = dir / L"key-inf-models";
+        const bool staged = copyModel (infModels, L"beat_this_small0.onnx") &&
+                            WriteBinaryFile (infModels / L"keynet.onnx",
+                                             MakeConstant24Model (std::numeric_limits<float>::infinity ()));
+        TCheck (ok, L"t09-key-inf-models-written", staged);
+        const std::filesystem::path fbWav = dir / L"t09-key-inf.wav";
+        TestWav::Write (fbWav, 120.0, 0, false, 8.0);
+        const std::filesystem::path fbSidecar (fbWav.wstring () + L".analysis.txt");
+        SetEnvironmentVariableW (L"NETMUSIC_MODELS_DIR", infModels.c_str ());
+        const Analysis::Result r = Analysis::AnalyzeFile (fbWav.wstring (), false, nullptr);
+        TCheck (ok, L"t09-key-inf-fallback-ok", r.ok && ! r.cached && r.bpmFromModel && ! r.keyFromModel);
+        TCheck (ok, L"t09-key-inf-fallback-no-cache", ! std::filesystem::exists (fbSidecar, ec));
+    }
+    {
+        // Truncated / non-ONNX keynet file and a completely missing keynet file.
+        const std::filesystem::path truncModels = dir / L"key-truncated-models";
+        TCheck (ok, L"t09-key-truncated-models-written",
+                copyModel (truncModels, L"beat_this_small0.onnx") &&
+                    WriteBinaryFile (truncModels / L"keynet.onnx", "not an onnx model"));
+        const std::filesystem::path fbWav = dir / L"t09-key-truncated.wav";
+        TestWav::Write (fbWav, 120.0, 0, false, 8.0);
+        const std::filesystem::path fbSidecar (fbWav.wstring () + L".analysis.txt");
+        SetEnvironmentVariableW (L"NETMUSIC_MODELS_DIR", truncModels.c_str ());
+        const Analysis::Result r = Analysis::AnalyzeFile (fbWav.wstring (), false, nullptr);
+        TCheck (ok, L"t09-key-truncated-fallback-ok", r.ok && ! r.cached && r.bpmFromModel && ! r.keyFromModel);
+        TCheck (ok, L"t09-key-truncated-fallback-no-cache", ! std::filesystem::exists (fbSidecar, ec));
+
+        const std::filesystem::path missingModels = dir / L"missing-key-models";
+        TCheck (ok, L"t09-missing-key-models-written", copyModel (missingModels, L"beat_this_small0.onnx"));
+        const std::filesystem::path missingWav = dir / L"t09-key-missing.wav";
+        TestWav::Write (missingWav, 120.0, 0, false, 8.0);
+        const std::filesystem::path missingSidecar (missingWav.wstring () + L".analysis.txt");
+        SetEnvironmentVariableW (L"NETMUSIC_MODELS_DIR", missingModels.c_str ());
+        const Analysis::Result mr = Analysis::AnalyzeFile (missingWav.wstring (), false, nullptr);
+        TCheck (ok, L"t09-key-missing-fallback-ok", mr.ok && ! mr.cached && mr.bpmFromModel && ! mr.keyFromModel);
+        TCheck (ok, L"t09-key-missing-fallback-no-cache", ! std::filesystem::exists (missingSidecar, ec));
+    }
+    {
+        // BPM model fails while the real keynet.onnx is present: key still comes from MusicalKeyCNN.
+        const std::filesystem::path beatBadModels = dir / L"beat-bad-models";
+        TCheck (ok, L"t09-beat-bad-models-written",
+                copyModel (beatBadModels, L"keynet.onnx") &&
+                    WriteBinaryFile (beatBadModels / L"beat_this_small0.onnx", MakeBeatTwoOutputModel (true)));
+        const std::filesystem::path fbWav = dir / L"t09-beat-bad.wav";
+        TestWav::Write (fbWav, 120.0, 0, false, 8.0);
+        const std::filesystem::path fbSidecar (fbWav.wstring () + L".analysis.txt");
+        SetEnvironmentVariableW (L"NETMUSIC_MODELS_DIR", beatBadModels.c_str ());
+        const Analysis::Result r = Analysis::AnalyzeFile (fbWav.wstring (), false, nullptr);
+        TCheck (ok, L"t09-beat-bad-key-kept", r.ok && ! r.cached && ! r.bpmFromModel && r.keyFromModel &&
+                                                r.tonic == 0 && ! r.minor && r.keyName == L"C 大调");
+        TCheck (ok, L"t09-beat-bad-no-cache", ! std::filesystem::exists (fbSidecar, ec));
     }
     SetEnvironmentVariableW (L"NETMUSIC_MODELS_DIR", realModels.c_str ());
 
@@ -2522,14 +2744,14 @@ int CmdOnnxTest ()
     {
         std::wstring err;
         Onnx::Session session;
-        const bool loaded = session.Load ((realModels / L"skey.onnx").wstring (), err);
+        const bool loaded = session.Load ((realModels / L"keynet.onnx").wstring (), err);
         TCheck (ok, L"t09-deferred-session-loaded", loaded);
         Onnx::Shutdown ();
         TCheck (ok, L"t09-deferred-api-null", Onnx::Api () == nullptr);
         TCheck (ok, L"t09-deferred-still-mapped", copyOk && ! exclusiveOpen (copyDll));
         Onnx::Session blocked;
         std::wstring blockErr;
-        const bool blockedLoaded = blocked.Load ((realModels / L"skey.onnx").wstring (), blockErr);
+        const bool blockedLoaded = blocked.Load ((realModels / L"keynet.onnx").wstring (), blockErr);
         TCheck (ok, L"t09-deferred-load-blocked", ! blockedLoaded && blockErr == L"模型运行库已卸载");
         TCheck (ok, L"t09-deferred-load-no-reload", Onnx::EnvCreationCountForTest () == envAfterShutdown + 1);
         TCheck (ok, L"t09-deferred-still-mapped-2", copyOk && ! exclusiveOpen (copyDll));
@@ -2593,6 +2815,117 @@ int CmdOnnxTest ()
     return ok ? 0 : 1;
 }
 
+// Automated reference alignment for the MusicalKeyCNN front end (issue #21): the deterministic
+// synthetic signal below was run through librosa 1.1.0 cqt(sr=44100, hop_length=8820, n_bins=105,
+// bins_per_octave=24, fmin=65) + onnxruntime keynet.onnx in the scratch venv; the CQT probes,
+// global mean/L2 and model logits are asserted against that reference.
+int CmdKeyParityTest ()
+{
+    bool ok = true;
+    wchar_t exeBuf[1024] = {};
+    const DWORD exeLen = GetModuleFileNameW (nullptr, exeBuf, 1024);
+    const std::filesystem::path exeDir = std::filesystem::path (std::wstring (exeBuf, exeLen)).parent_path ();
+    const std::filesystem::path modelPath = exeDir / L"models" / L"keynet.onnx";
+    std::error_code ec;
+    const bool haveAssets = std::filesystem::exists (modelPath, ec) && std::filesystem::exists (exeDir / L"onnxruntime.dll", ec);
+    TCheck (ok, L"t21-keynet-assets", haveAssets);
+    if (! haveAssets)
+    {
+        Print (L"keyparity", L"FAIL");
+        return 1;
+    }
+
+    constexpr int kSamples = 88200; // 2 s at 44.1 kHz -> 11 CQT frames
+    constexpr double kTwoPi = 6.28318530717958647692;
+    std::vector<float> mono (kSamples);
+    for (int i = 0; i < kSamples; ++i)
+    {
+        const double t = static_cast<double> (i) / 44100.0;
+        const double s = std::sin (kTwoPi * 0.37 * t);
+        const double env = 0.55 + 0.45 * s * s;
+        const double sig = env * (0.42 * std::sin (kTwoPi * 130.8128 * t) +
+                                  0.31 * std::sin (kTwoPi * 155.5635 * t + 0.2) +
+                                  0.23 * std::sin (kTwoPi * 195.9977 * t + 0.7) +
+                                  0.12 * std::sin (kTwoPi * (261.6256 + 0.8 * t) * t));
+        mono[static_cast<size_t> (i)] = static_cast<float> (sig);
+    }
+    int frames = 0;
+    const std::vector<float> cqt = KeyModel::ComputeLogCqt (mono.data (), mono.size (), frames, nullptr);
+    TCheck (ok, L"t21-key-cqt-shape", frames == 11 && cqt.size () == static_cast<size_t> (105 * 11));
+    if (frames == 11 && cqt.size () == static_cast<size_t> (105 * 11))
+    {
+        struct Probe
+        {
+            int bin;
+            int frame;
+            double expected;
+        };
+        const Probe probes[] = {
+            {2, 0, 0.36195782},   {2, 5, 0.00033169},   {17, 2, 0.00041694},  {33, 7, 0.13216360},
+            {47, 10, 0.91771281}, {60, 0, 0.20219783},  {81, 4, 0.00026810},  {90, 8, 0.00009271},
+            {104, 10, 0.04545910}, {0, 10, 0.09915026}, {40, 5, 0.42036515},  {70, 3, 0.00039963},
+        };
+        double maxProbeErr = 0.0;
+        for (const Probe& p : probes)
+        {
+            const double got = cqt[static_cast<size_t> (p.bin) * static_cast<size_t> (frames) +
+                                   static_cast<size_t> (p.frame)];
+            maxProbeErr = std::max (maxProbeErr, std::fabs (got - p.expected));
+        }
+        TCheck (ok, L"t21-key-cqt-probes", maxProbeErr <= 5e-4);
+        double sum = 0.0;
+        double sumSq = 0.0;
+        for (float v : cqt)
+        {
+            sum += v;
+            sumSq += static_cast<double> (v) * static_cast<double> (v);
+        }
+        const double mean = sum / static_cast<double> (cqt.size ());
+        const double l2 = std::sqrt (sumSq);
+        TCheck (ok, L"t21-key-cqt-mean-l2",
+                std::fabs (mean - 0.28644395) <= 1e-4 && std::fabs (l2 - 23.05794706) <= 1e-3);
+
+        // Reference logits from librosa.cqt + ONNX Runtime on the same synthetic signal.
+        const float reference[24] = {1.1141967f, 0.7693151f, 0.7514572f, 0.4922056f, 1.0476816f, 0.8199543f,
+                                     0.9313462f, 0.5101959f, 1.0641586f, 0.8045139f, 0.9160783f, 0.6973784f,
+                                     0.2805416f, 0.2942521f, 0.0322235f, 0.1253451f, 0.1438833f, 0.0751239f,
+                                     0.1083219f, 0.2600390f, 0.0967884f, 0.1716131f, 0.0921813f, 0.3251353f};
+        Onnx::Session session;
+        std::wstring err;
+        const bool loaded = session.Load (modelPath.wstring (), err);
+        TCheck (ok, L"t21-keynet-model-loaded", loaded);
+        if (loaded)
+        {
+            const int64_t shape[4] = {1, 1, 105, static_cast<int64_t> (frames)};
+            std::vector<std::vector<float>> outputs;
+            std::vector<std::vector<int64_t>> shapes;
+            const bool ran = session.Run ("spectrogram", cqt.data (), shape, 4, {{1, 24}}, outputs, shapes, err, nullptr);
+            TCheck (ok, L"t21-keynet-run", ran && outputs.size () == 1 && outputs[0].size () == 24);
+            if (ran && outputs.size () == 1 && outputs[0].size () == 24)
+            {
+                double maxLogitDiff = 0.0;
+                int best = 0;
+                for (int i = 0; i < 24; ++i)
+                {
+                    maxLogitDiff =
+                        std::max (maxLogitDiff, std::fabs (static_cast<double> (outputs[0][static_cast<size_t> (i)] - reference[i])));
+                    if (outputs[0][static_cast<size_t> (i)] > outputs[0][static_cast<size_t> (best)])
+                        best = i;
+                }
+                TCheck (ok, L"t21-keynet-logits-tolerance", maxLogitDiff <= 0.01);
+                TCheck (ok, L"t21-keynet-argmax", best == 0);
+                wchar_t buf[192];
+                std::swprintf (buf, 192, L"maxCqtProbeErr=%.6f maxLogitDiff=%.6f argmax=%d", maxProbeErr, maxLogitDiff, best);
+                Print (L"keyparity-stats", buf);
+                if (maxLogitDiff > 0.01 || best != 0)
+                    Print (L"keyparity-debug", err);
+            }
+        }
+    }
+    Print (L"keyparity", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
 int CmdSelfTest ()
 {
     const int crypto = CmdCryptoTest ();
@@ -2603,10 +2936,11 @@ int CmdSelfTest ()
     const int redirect = CmdRedirectTest ();
     const int fetch = CmdFetchTest ();
     const int onnx = CmdOnnxTest ();
+    const int keyParity = CmdKeyParityTest ();
     const int analyze = CmdAnalyzeTest ();
     const int cfg = CmdConfigTest ();
     const bool ok = crypto == 0 && parse == 0 && http == 0 && cancel == 0 && env == 0 && redirect == 0 &&
-                    fetch == 0 && onnx == 0 && analyze == 0 && cfg == 0;
+                    fetch == 0 && onnx == 0 && keyParity == 0 && analyze == 0 && cfg == 0;
     Print (L"selftest", ok ? L"ok" : L"FAIL");
     return ok ? 0 : 1;
 }
@@ -2620,7 +2954,7 @@ int main ()
     wchar_t** argv = CommandLineToArgvW (GetCommandLineW (), &argc);
     if (! argv || argc < 2)
     {
-        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache [--yes]|cfgtest|analyzetest|onnxtest|rsa|aes|analyze|beatgen|logmel|qr|qrkey|qrcheck|selftest ...");
+        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache [--yes]|cfgtest|analyzetest|onnxtest|rsa|aes|analyze|beatgen|logmel|keycqt|qr|qrkey|qrcheck|selftest ...");
         if (argv)
             LocalFree (argv);
         return 2;
@@ -2653,6 +2987,8 @@ int main ()
         rc = CmdBeatGen (argc, argv);
     else if (cmd == L"logmel")
         rc = CmdLogMel (argc, argv);
+    else if (cmd == L"keycqt")
+        rc = CmdKeyCqt (argc, argv);
     else if (cmd == L"qr")
         rc = CmdQr (argc, argv);
     else if (cmd == L"qrkey")
