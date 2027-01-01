@@ -14,6 +14,14 @@
 *.pdb
 *.ilk
 *.res
+*.tmp
+*.pgm
+
+# 构建/测试临时日志与下载残留
+*.log
+*.part
+*.obj.tmp
+*.deps.json.tmp
 
 # Node
 node_modules/

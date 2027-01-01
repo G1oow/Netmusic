@@ -133,7 +133,7 @@
 
 | 区块 | 位置/高度 | 关键尺寸 |
 |---|---|---|
-| 顶栏 `Topbar` | `y=0..48` | 品牌 X=16；竖分隔线 X=brandRight+12；**页签 `解析` / `节拍`** 紧随分隔线（每个宽 ≥58、高 28、间距 6，激活页签 `Surface` 底 + `BorderStrong` 1px 边框 + 底部 2px 朱红条，悬停 `Elevated`）；版本标注 `VST3 // 0.1.0` 位于页签右侧 12（与左侧缩放步进器重叠时隐藏）；`设置` 按钮高 28、宽 ≥58；登录状态块距设置 8；缩放步进器位于登录状态块左侧 10，`−`/`+` 按钮 24×24，数值框（等宽 `100%`）宽 ≥42、高 28 |
+| 顶栏 `Topbar` | `y=0..48` | 品牌 X=16；竖分隔线 X=brandRight+12；**页签 `解析` / `节拍`** 紧随分隔线（每个宽 ≥58、高 28、间距 6，激活页签 `Surface` 底 + `BorderStrong` 1px 边框 + 底部 2px 朱红条，悬停 `Elevated`）；版本标注 `VST3 // 0.1.0` 位于页签右侧 12（与左侧缩放步进器重叠时隐藏）；`设置` 按钮高 28、宽 ≥58；登录状态块距设置 8；缩放步进器位于登录状态块左侧 10，`−`/`+` 按钮 24×24，数值框（等宽 `100%`）宽 ≥42、高 28。**窄窗/高缩放降级**：顶栏按可用 DIP 宽度在方案表中自动选第一套放得下的方案（隐藏品牌与版本 → 紧凑页签/设置/缩放按钮 → 登录块缩短或隐藏 → 紧凑间距），保证页签、缩放步进器、设置与登录块矩形两两不相交；有效宽度过小（如 `560×460 @150%`、320px、240px）时退化为按权重分配的结构性不相交应急布局（`topbarEmergency`），可见控件永不被遮挡，点击命中与实际可见矩形一致 |
 | 搜索行 `Search` | `top=62`，高 `38` | 输入框最小宽 `110`、高 `38`；`URL` 前缀宽 `40`；`×` 清除热区 `24×24`；`粘贴` 宽 ≥62；`解析` 宽 ≥78；三块水平间距各 `6`；原生 `EDIT` 覆盖框内绝大部分（左=前缀+2、右=框右−30、上下各缩 4，高 30 DIP）；该 EDIT 以 `ES_MULTILINE | ES_AUTOHSCROLL`（无 `ES_WANTRETURN`）模拟单行并用 `EM_SETRECTNP` 垂直居中文本（左右内边距 8/6 DIP、上内边距 `(h − tmHeight)/2`），空态占位文案由 EDIT 子类 `WM_PAINT` 用同一字体与格式矩形自绘（仅未聚焦且为空时显示），不再使用原生 cue banner；**悬停整框（含原生 EDIT 区域）时边框切换为 `Pal::Accent` 1.5px 并叠加 3 层外扩 1px 橙红光晕**（偏移 1/2/3 DIP，`WithAlpha(Pal::Accent, 0.34/0.17/0.07)`） |
 | 状态条 `Status`（仅 `busy`） | 紧接搜索行下 `+12`，高 `52` | 左侧 `3px` 朱红竖条；进度轨位于 `top+35..38`（高 `3px`）；取消按钮高 `26` |
 | 横幅 `Banner`（可选） | 状态条/搜索行下 | 最小高 `36`，上限 `150`；左侧 `3px` 语义色条 + 58px 标签列；右侧关闭热区 `22×20` |
@@ -168,6 +168,7 @@
   - 状态文案：`Loading`「正在获取登录二维码…」；`Waiting`「请扫码登录」+ 用 App 扫一扫并在手机确认的说明；`Scanned`「已扫码，请在手机上确认」；`Confirmed`「扫码登录成功」+ 已保存到 `config.json`；`Expired`「二维码已过期」；`Error`「获取二维码失败」+ 服务端/风控原因（如 8821 行为验证、-462 环境风险）。
   - 确认成功：写入 `config.cookie` → 保存 `.runtime/config.json` → Cookie 编辑框与顶栏「已设置登录态」同步更新；保存状态行显示 `扫码登录成功 · 已保存登录态`（`Success`），日志 `event=qr-login ok=1`。
 - 抽屉布局与滚动：QR 状态变化与抽屉开关先 `layoutDirty = true` → `EnsureLayout()` → `UpdateChildren()`（避免 D2D 色块与原生子窗口错位），关闭抽屉重置 QR 状态并重算布局；原生子控件（Cookie `EDIT`、关闭态 `ComboBox`、URL `EDIT`）上的 `WM_MOUSEWHEEL` 在抽屉打开时转发给抽屉滚动（展开的 ComboBox 仍优先滚列表），滚动变化记录 `event=drawer-scroll y=<n> max=<n>`。
+- 子控件完整可见才显示：抽屉打开且滑入动画结束后，原生子控件（Cookie EDIT、关闭态 ComboBox）仅当其完整矩形（扣除 `drawerScroll` 后）位于抽屉主体 `[rDrawerHeader.bottom, H]` 内时才以原生窗口显示；部分露出时隐藏原生控件、改由 D2D 在 `bodyClip` 内绘制预览，因此任何滚动位置下抽屉头部与「关闭」按钮都不会被遮挡、始终可点。抽屉内次级按钮与「改用粘贴 Cookie」引导按钮的命中测试同样要求完整位于该区间（部分被裁或落在窗口外不可点）。隐藏/收起当前持焦的抽屉子控件时把焦点交还插件内：解析页聚焦链接 EDIT，否则聚焦宿主子窗口（`ReturnDrawerFocusToPlugin`），关闭抽屉后 `GetFocus()` 仍在插件子窗口内。
 - 内容超出窗口高度时支持鼠标滚轮滚动，右侧显示 `3px` 滑块。关闭抽屉会取消并重置扫码流程（日志 `event=qr-cancel`）。
 
 ### 4.7 界面缩放（`config.zoom`）
@@ -176,13 +177,14 @@
 - 有效缩放系数 `scale = (dpi / 96) × (zoom / 100)`，统一作用于：布局 `W/H = px / scale`、鼠标坐标换算 `px / scale`、`MoveDip` 原生控件定位与尺寸、`HFONT` 字号（`MulDiv(sizeDip, EffDpi, 96)`）、D2D 渲染目标 `SetDpi(EffDpi)`、Combo 行高与 EDIT 内边距。
 - 顶栏控件（`rZoomOut` / `rZoomValue` / `rZoomIn`）：悬停/按下沿用次级按钮态（`Elevated` / `Surface` + 按下 `+1px`）；到达边界（`80%`/`150%`）时对应按钮文字降为 `TextTertiary` 且不响应点击。
 - 点击即时生效（`ApplyZoom`：重算 `SyncScale` → `ApplyControlMetrics` → `ApplyFonts` → `EnsureLayout` → `UpdateChildren` → 重绘），footer 提示 `界面缩放 N%`，日志 `event=zoom value=<N> layout=<W>x<H> px=<pxW>x<pxH>`；保存失败回退并显示错误横幅。
-- 极端组合（最小窗口 `560×460` + 高缩放）允许内容受窗口高度裁剪；调大宿主窗口即可完整显示。
+- 宽度方向防重叠：顶栏按 §4.2 方案降级、节拍页按 §4.8 切换堆叠布局，`560×460 @150%` 等最小窗口 + 高缩放组合下页签/缩放步进器/设置/登录块与 BPM/调性/状态/提示/按钮矩形两两不相交；窗口高度不足时主内容区按可用高度收缩/裁剪（不重叠摆放），调大宿主窗口即可完整显示；抽屉内容超出高度时用滚轮滚动查看。
 
 ### 4.8 节拍页（`page == 1`，顶栏「节拍」页签）
 
 - 进入方式：顶栏页签切换（`SwitchPage(1)`，日志 `event=page value=1`）。节拍页**不显示**搜索行、状态条、曲目卡与拖拽区；URL 原生 `EDIT` 隐藏（`UpdateChildren` 仅在 `page == 0` 显示链接框），`焦点` 回到宿主窗口。横幅（Banner）与页脚在节拍页照常显示。
 - 面板 `rBeatPanel`：`{pad, contentTop, W-pad, contentBottom}`，最小高 `232`；`Surface` 底 + `Border` 1px 边框 + 左侧 2px 朱红竖条 + 7px 角标。
 - 面板内自上而下：`02 // BEAT & KEY`（左）/ `LOCAL ANALYSIS`（右）→ 曲目标题行（`标题 — 歌手`，单行省略）→ 1px 分隔线 → 大号等宽 BPM 数值（`46px / 800`，1 位小数如 `120.1`，无结果时 `--`）+ `BPM` 单位标注 → 右侧 `KEY // 调性` 标签与调性值（`20px / 700`，如 `C 大调`、`F# 小调`）→ 状态行（未解析 / 本地分析中… / 分析完成 · 本地模型估计，半速/倍速可能有两种解读，请与曲目核对 / 分析失败：<原因>，颜色分别 `TextTertiary` / `TextSecondary` / `Success` / `Danger`）→ 提示行（`按钮把 BPM（1 位小数）写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。`）。
+- 窄窗堆叠（`beatLayoutStacked`）：当 BPM 数值行三项测量宽度之和超过面板内宽（`560px @150%` 等窄有效宽度）时，调性块移到 BPM 行下方单独成行；此时 BPM/单位/调性/状态/提示/按钮矩形仍两两不相交、位于面板内且不越过页脚。按钮行在超窄面板内按比例收缩；横幅显示时仅页脚带以上的可见矩形可点击（点页脚带不会触发复制）。
 - 按钮行贴面板底部（距底 20）：主按钮 `复制 BPM`（`Accent` 底 + `OnAccent` 字，宽 ≥132，无结果时禁用态沿用解析按钮的暗朱红 `#2D1B1A`/`#8F6865`/`#4A2826`；点击后 1.2s 内文案变为 `已复制 BPM`）+ 次级按钮 `重新分析`（宽 ≥96，分析中显示 `分析中…` 且不可点）。
 - 调性名称：12 个音名（`C, C#, D, D#, E, F, F#, G, G#, A, A#, B`）+ ` 大调` / ` 小调`。
 - 数据来源：本地模型分析（Beat This! / S-KEY，见 ADR 0008；不可用时回退 ADR 0007 的 DSP）。分析在后台线程运行，成功/失败写入日志 `event=analysis ok=1 bpm=<原始两位小数> bpmInt=<取整> tonic=<0-11> minor=<0|1> cached=<0|1> key=<名称>` / `event=analysis ok=0 error=<原因>`；分析结果旁挂缓存文件 `<音频文件名>.analysis.txt`（与音频同目录，`ClearCache` 一并清除），尺寸变化时自动失效重算。
@@ -263,6 +265,7 @@
   - `Delete` → 回放 `WM_KEYDOWN VK_DELETE`；
   - `Enter` → 链接框经 `PostMessageW(hwnd, kMsgLinkEnter, …)` 在钩子外调用 `StartResolve()`（避免在钩子内同步启动工作线程）；Cookie 多行框回放 `WM_CHAR '\r'` 插入换行；
   - 命中后返回 `1` 吞掉原始按键，宿主收不到该键；焦点不在本插件输入框时直接 `CallNextHookEx` 放行。链接框的 `WM_CHAR '\r'/'\n'/'\t'` 被 `SubclassProc` 拦截，保持单行语义。
+- 钩子细节：修饰键用 `GetKeyState(VK_CONTROL/VK_MENU)` 判定（外部释放 Ctrl 后立即恢复普通字符输入，不卡在组合键状态）；输入法组字中（`ImmGetCompositionStringW` 的 `GCS_COMPSTR`/`GCS_COMPATTR` 非空，或候选窗/候选列表打开）`Backspace`/`Enter` 直接放行给 IME，不吞键也不回放，组字结束或 IME 已消费该键后恢复保护；`SubclassProc` 与钩子共用同一动作表，钩子回放不会重复插入字符（IME 回车/退格与外部 Ctrl 释放均有回归断言）。
 - 链接框 `Enter` 触发 `StartResolve()`；`Esc` 关闭抽屉/隐藏横幅。
 - 链接框拦截 `WM_PASTE`：读取剪贴板文本并用 `SanitizeSingleLine` 清洗为单行（换行/制表转空格 + Trim）后再 `EM_REPLACESEL`。
 - 「粘贴」按钮（`PasteLinkAction`）：读取剪贴板 `CF_UNICODETEXT`，清洗后填入 URL 框，焦点与插入符置尾；剪贴板为空或不可读时显示提示横幅并聚焦输入框。
@@ -299,11 +302,13 @@
 
 - 字体族动态枚举（`fonts.cpp`，`EnumFontFamiliesExW`），切换后通过 `ApplyFonts()` 重建 `HFONT` 与 `IDWriteTextFormat` 缓存；`UiGraphics::ResolveFamily()` 将 GDI 单字重家族名解析为 DirectWrite 家族 + 字重（`event=font-family resolved=<家族> weight=<n> requested=<设定值>`）。
 - 封面：后台线程 WinHTTP 下载 + WIC 解码（BGRA 预乘），主线程建位图并居中方形裁切（`PushAxisAlignedClip`）；无封面时显示 `Pal::InputWell` 底 + 对角细线 + `COVER` 标注。
+- 封面渲染域与恢复：封面位图按渲染域隔离（主窗口渲染目标与离屏快照目标各自建立位图，重建目标时释放缓存），宽图水平居中裁切、竖图垂直居中裁切（不拉伸）；主窗口真实像素读回与离屏快照像素一致；`EndDraw` 非 `D2DERR_RECREATE_TARGET` 失败会记录日志并释放渲染目标与封面缓存，下一帧重建后恢复绘制，`D2DERR_RECREATE_TARGET` 路径同样重建恢复。
 - 快照与回归验证（`build/editortest.exe`）：
   - 设置 `NETMUSIC_BRIDGE_LOG` 记录 `native-create/layout/fonts/controls/native-ready/keyboard-hook/open-settings/saveSettings/clearCache/fetchResult/drag-*/copy-file/zoom/snapshot` 等事件；
   - `NETMUSIC_SNAPSHOT` 写出待机态 PNG（`build/native-ui-snapshot.png`）；
   - 通过真实 `IComponent::setState` 恢复隔离 cache 目录内的合成 WAV（`applyLocalTrackOnMain`，`event=state-restore ok=1 cache=1 hasTrack=1`，不使用已删除的 `kMsgPreviewTrack` 后门）触发解析成功态，两次采样 `build/native-ui-active.png` 应不同，验证斜纹滚动生效；
   - 验证原生 `EDIT`/`ComboBox` 数量与抽屉开关可见性、`CF_HDROP` 数据对象（`Drag::CreateDataObject` 与单击复制后的剪贴板 `CF_HDROP`）；
+  - 原生子控件真实像素验证（`CaptureNativeChildPixels`）：对真实子窗口 HWND 取 `PrintWindow`（回退 `WM_PRINTCLIENT`）像素，断言控件处于可见状态、哨兵色未被覆盖、与背景的对比墨迹像素达到阈值（关闭态质量 ComboBox、显示中的分享链接 EDIT，以及 `WM_DRAWITEM` owner-draw 字段的实心深底 + 亮色文字）；它与**离屏快照**（`NETMUSIC_SNAPSHOT` 经 WIC 写出的 PNG）严格区分——离屏快照只渲染 D2D 内容（封面、自绘文本与色块），不包含原生 EDIT/ComboBox 像素，也不包含 Cookie 文本，因此不能用离屏快照替代原生子控件的真实像素断言。
   - 字体解析：断言日志 `event=font-family resolved=<家族> weight=<字重> requested=<设定字体>`；当前配置为 `MiSans Heavy` 时断言 `resolved=MiSans weight=900`（防止 GDI 单字重家族名在 DirectWrite 静默回退默认字体）；
   - URL 框：原生 `EDIT` 高度 ≥ 28 px 且 `ES_MULTILINE | ES_AUTOHSCROLL`、无 `ES_WANTRETURN`；`EM_GETRECT().left ≥ 6`、`top ≥ 3`（垂直居中 + 左右边距）；长链接 `EM_GETLINECOUNT == 1`（不换行）；点击前缀/边距（宿主 `WLinkBox` 命中）后 `GetFocus() == editLink`；`WM_CHAR 0x01` 触发全选；宿主窗口挂 `Ctrl+A`/`Backspace`/`Delete`/`Enter` 加速键时用 `SendInput` 注入，断言全选与退格/删除生效、Enter 触发 `event=fetchResult`，且加速键回调命中 0 次（验证线程 `WH_KEYBOARD` 钩子先于宿主抢占）；`SetCursorPos` 到 EDIT 上并发送 `WM_MOUSEMOVE` 后快照与待机快照不同（橙色 Glow 生效），移到别处+`WM_MOUSELEAVE` 后快照恢复；打开设置抽屉时链接 `EDIT` 隐藏（`visibleLinkEdits == 0`、`GetWindowRgn == ERROR` 无残留区域）且文本保留，抽屉打开期间快照随 URL 文本变化（证明文本改由 D2D 绘制、不会被原生控件盖住抽屉），关闭后链接 `EDIT` 恢复可见；点击抽屉遮罩上的 URL 框关闭抽屉并在动画结束后聚焦 `editLink`；字体 ComboBox 展开后向组合框/下拉列表发送 `WM_MOUSEWHEEL` 会改变 `LB_GETTOPINDEX`；
   - 单击拖拽区中心：日志出现 `event=copy-file ok=1`，不出现 `event=drag-start`，剪贴板 `CF_HDROP` 暴露缓存路径；
@@ -326,3 +331,6 @@
 - [ ] 节拍页：页签切换走 `SwitchPage()` 并隐藏解析页原生控件；BPM/调性只来自本地分析线程（token 防串台、销毁时 join）；`复制 BPM` 写入 `CF_UNICODETEXT` 并记录 `event=copy-bpm`；新增颜色仅引用 `Pal::*` 或既有禁用/暗红派生色。
 - [ ] 设置抽屉扫码登录：按钮 `WQrLogin` 在 `ComputeLayout()`/`HitTest()` 与绘制同步；二维码仅由本地 `QrCode::Encode()` 生成（内容 `https://music.163.com/login?codekey=<unikey>`），QR 走旧版明文 `/api/login/qrcode/*`（`QrHeaders()` 固定 `Cookie: os=pc; appver=2.9.7` + Chrome/125，不发送已保存登录态；weapi 通道会在 802→803 触发 8821），803 时从 `Set-Cookie` 取 `MUSIC_U`/`__csrf` 写 `config.json` 并同步编辑框/顶栏；`qrToken` 防串台、关闭抽屉/重试取消 worker 并不阻塞 UI 线程（未结束则 detach），销毁时有界等待后回收；每次抽屉/QR 状态变化先 `EnsureLayout()` 再 `UpdateChildren()`，原生子控件滚轮转发给抽屉；Cookie 值不写日志，快照 PNG 不包含 Cookie 文本；扫码登录由真实按钮点击 + 本地 HTTP 脚本化序列覆盖 803/8821/800/编码失败/非 200 风控码/小窗高缩放引导点击，已删测试消息 ID（`0x63`/`0x67`/`0x69`/`0x6B`）在 TestMode 与非测试生产模式下均断言返回 0 且不改变状态或配置、插件二进制扫描不含假 Cookie/旧测试曲目哨兵。
 - [ ] 确认 `git status` 未纳入 `.toolchain/`、`.runtime/`、`dist/`、`build/`。
+- [ ] 窄窗高缩放：顶栏降级方案与节拍页堆叠布局在 5 宽度 × 8 缩放 × 2 页面下矩形两两不相交、不越过页脚，命中与可见矩形一致。
+- [ ] 抽屉：原生子控件仅完整位于 `[header.bottom, H]` 时显示；任意滚动位置关闭按钮可点；关闭/隐藏持焦子控件后焦点留在插件子窗口内；输入法组字期间 Backspace/Enter 不被钩子吞掉。
+- [ ] 原生子控件真实像素断言与离屏快照断言都通过，不把离屏快照当作原生子控件或 Cookie 内容的覆盖证据。

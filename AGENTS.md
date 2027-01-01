@@ -6,11 +6,11 @@ VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FL
 ## 硬约束
 
 - **依赖与工具链只允许装在仓库目录内**：全部放 `/.toolchain/`（已 gitignore）。禁止 winget / VS 安装器 / 全局 npm 等写入系统目录（本机也无管理员权限）。
-- **运行时数据只放 `/.runtime/`**（已 gitignore）：`config.json`（含**明文**登录态 `MUSIC_U`）、`cache/<songId>/<歌手 - 标题>.<ext>`、同目录分析旁挂缓存 `<音频文件名>.analysis.txt`、`logs/plugin.log`（编辑器诊断日志，追加写入）。找不到仓库标记时回退 `%LOCALAPPDATA%\NetmusicVST\`。
-- **Git**：远端只允许 `main` 与 `dev`；提交只在 `dev`；推送任何分支（含 `dev`）均需用户当次明确同意；推送 `main`、force push、删分支/标签必须当次确认。不建其它分支。
+- **运行时数据只放 `/.runtime/`**（已 gitignore）：`config.json`（含**明文**登录态 `MUSIC_U`，字段 `cookie` / `quality`（`lossless`|`exhigh`|`standard`）/ `font` / `zoom`；JSON 损坏时备份为 `config.json.corrupt-<timestamp>` 并提示，不静默丢登录态）、`cache/<songId>/<歌手 - 标题> [<档位>].<ext>`（档位标签 `lossless` / `320k` / `128k` / `<N>k` / `<ext>-<N>k`）与同目录 `<音频文件名>.meta.txt`（`ext/quality/size/md5` 缓存元数据；缺失、档位不符或大小/MD5 不符即视为缓存未命中并重下）、同目录分析旁挂缓存 `<音频文件名>.analysis.txt`（见节拍分析）、`logs/plugin.log`（编辑器诊断日志，追加写入）。找不到仓库标记（`AGENTS.md`）时回退 `%LOCALAPPDATA%\NetmusicVST\`；`NETMUSIC_DATA_DIR` 可覆盖数据目录（隔离测试用；生产环境同样生效，慎设）。
+- **Git**：远端只允许 `main` 与 `dev`；提交只在本地 `dev`；推送任何分支（含 `dev`）、任何 PR/MR 与任何远端 Issue 操作均需用户当次明确同意（ADR 0005 的「免确认自动推 dev」授权已废止，见该 ADR）；推送 `main`、force push、删分支/标签必须当次确认。不建其它分支。
 - **不修改 `1.js`**：网易云接口参考实现，原样保留在仓库根。
 - 提交前检查 `git status`，确认 `.toolchain/`、`.runtime/`、`dist/`、`build/` 未被纳入。
-- **模型许可**：`beat_this_small0.onnx`（MIT）与 `onnxruntime.dll`（MIT）可随插件分发；`skey.onnx` 的模型权重仅限**非商业研究**用途（Deezer `deezer/skey` README 明确 MIT 不适用于权重），不得用于商业分发，商业版须移除该模型（调性自动回退 DSP）或取得 Deezer 授权。
+- **模型许可**：`beat_this_small0.onnx`（MIT）与 `onnxruntime.dll`（MIT）可随插件分发；`skey.onnx` 的模型权重仅限**非商业研究**用途（Deezer `deezer/skey` README 明确 MIT 不适用于权重），不得用于商业分发，商业版须移除该模型（调性自动回退 DSP）或取得 Deezer 授权。bundle 的 `Contents/Resources/licenses/` 由 `scripts/bundle-assets.mjs` 单一声明驱动并强制复制（ONNX Runtime LICENSE + ThirdPartyNotices、VST3 SDK MIT、Beat This! MIT；默认非商业构建另附 `skey-weights-NOTICE.txt`），任一许可文件缺失构建直接报错退出；`node scripts/build.mjs --commercial`（或 `NETMUSIC_COMMERCIAL_BUILD=1`）不复制并删除 `skey.onnx` 与 S-KEY 条款说明的残留副本。
 
 ## 工具链（repo-local，`.toolchain/`）
 
@@ -22,7 +22,7 @@ VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FL
 | MSVC CRT + Windows SDK（`/winsysroot` 布局） | xwin `0.10.0`（MSVC 14.44.17.14、SDK 10.0.26100） | `.toolchain/xwin/` → `VC/Tools/MSVC/14.44.17.14/{include,lib/x64}`、`Windows Kits/10/{Include,Lib}/10.0.26100/{ucrt,um,shared,winrt}` | `xwin 0.10.0 splat --use-winsysroot-style --preserve-ms-arch-notation --disable-symlinks --arch x86_64`；归档 sha256 固定，完成判定要求关键 MSVC/SDK 头/库齐全 + `.netmusic-xwin-complete.json` 标记有效 |
 | VST3 SDK（include 根） | SDK 3.8.1（固定 commit：`vst3_public_sdk` `586dc5e6`、`vst3_base` `fcf9da0b`、`vst3_pluginterfaces` `4f547e8e`） | `.toolchain/vst3sdk/` → `public.sdk/…`, `base/…`, `pluginterfaces/…` | steinbergmedia 三子仓 `<commit>.tar.gz`（经 `gh-proxy.org`，commit 与 sha256 双固定）；解压后顶层目录重排为 `.toolchain/vst3sdk/{public.sdk,base,pluginterfaces}`，完成判定校验三目录关键文件 + `.netmusic-vst3-pins.json` 固定版本标记有效 |
 | ONNX Runtime（`onnxruntime.dll`，MIT） | 1.22.0 `win-x64` | `.toolchain/onnxruntime/{bin/onnxruntime.dll,include/}` | NuGet `Microsoft.ML.OnnxRuntime`（`bootstrap-toolchain.mjs` 解包） |
-| 分析模型（ONNX）与许可 | `beat_this_small0.onnx` 10.5 MB（**代码与权重 MIT**）、`skey.onnx` 0.34 MB（**代码 MIT、权重仅限非商业研究**） | `.toolchain/models/`；Beat This! 许可在 `.toolchain/licenses/beat-this-LICENSE.txt` | HuggingFace `nilsbc/beat-this-onnx`、`musetric/skey-onnx`（固定 commit URL + sha256 校验；模型原 sha256 不变；MIT LICENSE 固定到 `nilsbc/beat-this-onnx` commit `0d66b58e` 并校验 sha256） |
+| 分析模型（ONNX）与许可 | `beat_this_small0.onnx` 10.5 MB（**代码与权重 MIT**）、`skey.onnx` 0.34 MB（**模型权重仅限非商业研究，禁止商业分发**；上游代码的 MIT 不适用于权重） | `.toolchain/models/`；Beat This! 许可在 `.toolchain/licenses/beat-this-LICENSE.txt` | HuggingFace `nilsbc/beat-this-onnx`、`musetric/skey-onnx`（固定 commit URL + sha256 校验；模型原 sha256 不变；MIT LICENSE 固定到 `nilsbc/beat-this-onnx` commit `0d66b58e` 并校验 sha256） |
 
 运行时前提：Windows 自带组件——Direct2D / DirectWrite / WIC（`d2d1.dll` / `dwrite.dll` / `windowscodecs.dll`）与 Media Foundation（`mfplat.dll` / `mfreadwrite.dll`，FLAC/MP3 解码，Win10+ 系统组件）；插件不需要 WebView2 Runtime。**bundle 内附带 `onnxruntime.dll`（MIT，12.4 MB）与两个 ONNX 模型（10.9 MB）**（`Contents/x86_64-win/onnxruntime.dll`、`Contents/Resources/*.onnx`，见 ADR 0008）；`onnxruntime.dll` 由插件运行时 `LoadLibraryExW` 从插件目录动态加载（不链接 import lib、不装系统组件），缺失/失败时回退内置 DSP（见 ADR 0007）。
 
@@ -30,16 +30,23 @@ VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FL
 
 ```powershell
 node scripts/bootstrap-toolchain.mjs [--self-test]  # 幂等安装；--self-test 离线自检不下载
-node scripts/build.mjs [--force]       # build/obj/*.obj → dist/Netmusic.vst3 + build/{probe,nettest,editortest}.exe
+node scripts/build.mjs [--force] [--test] [--commercial] [--self-test]
+  # 增量构建 dist/Netmusic.vst3 与 build/{probe,nettest,editortest}.exe；
+  # --force 全量重编；--commercial 排除非商业权重模型；--test 构建后依次跑
+  # probe / nettest selftest / editortest；--self-test 离线自检构建脚本逻辑
+node scripts/build.mjs --test          # 统一测试命令（构建 + 上述三项测试，全部通过才退出 0）
 build\probe.exe                        # 冒烟宿主：导出符号→工厂→类信息→createInstance→总线→接口→process 直通
-build\nettest.exe <cmd>                # 后端：parse/detail/url/fetch/paths/config/clear-cache/rsa/aes/analyze/beatgen/logmel/qr/qrkey/qrcheck/setcookie
-build\editortest.exe                   # 编辑器宿主：createView("editor")→attached(HWND)→原生 UI 渲染/布局/字体/控件/设置抽屉/快照 + CF_HDROP + URL 聚焦/全选/退格/删除/回车 + 单击复制 + 缩放 + 节拍页（分析/复制 BPM）+ 扫码登录（二维码/状态/确认持久化）
+build\nettest.exe <cmd>                # 后端：parse/detail/url/fetch/paths/config/clear-cache/cfgtest/analyzetest/onnxtest/rsa/aes/analyze/beatgen/logmel/qr/qrkey/qrcheck/setcookie/selftest（以无参数 usage 为准）
+build\editortest.exe                   # 编辑器宿主（自动设 NETMUSIC_EDITOR_TEST=1 与隔离 NETMUSIC_DATA_DIR）：createView→attached→原生 UI 渲染/布局/字体/控件/设置抽屉/快照/真实像素/遮罩/键盘钩子/IME + CF_HDROP + 单击复制 + 缩放 + 节拍页 + 扫码登录 + 工程状态与多实例回归
 ```
 
-- 产物：`dist/Netmusic.vst3/Contents/x86_64-win/Netmusic.vst3`（纯原生 UI）+ 同目录 `onnxruntime.dll` + `Contents/Resources/{beat_this_small0.onnx,skey.onnx}`（`build.mjs` 每次从 `.toolchain/` 复制；模型缺失直接报错退出）。`dist/` 与 `build/` 均不入库。
+- 产物：`dist/Netmusic.vst3/Contents/x86_64-win/Netmusic.vst3`（纯原生 UI）+ 同目录 `onnxruntime.dll` + `Contents/Resources/{beat_this_small0.onnx,skey.onnx}`（`build/models/`、`build/onnxruntime.dll` 为测试副本）+ `Contents/Resources/licenses/<许可文件>`。`build.mjs` 按 `scripts/bundle-assets.mjs` 清单复制，目标内容相同（大小 + sha256）则跳过复制，**缺源模型或许可文件直接报错退出**；复制位于编译链接之后，覆盖/链接目标被宿主占用时输出中文处理指引并以非零退出。`dist/` 与 `build/` 均不入库。
 - `editortest.exe` 设置 `NETMUSIC_BRIDGE_LOG=build\editortest-bridge.log`（插件把 `attached/com/native-create/layout/fonts/controls/native-ready/open-settings/saveSettings/clearCache/fetchResult/drag-*/snapshot/page/beat-page/analysis-start/analysis/copy-bpm` 等事件写入该日志）与 `NETMUSIC_SNAPSHOT=build\native-ui-snapshot.png`（首帧后用 WIC 写出 PNG），并验证原生 EDIT/ComboBox 控件、设置抽屉开关、字体数量、快照非空、CF_HDROP 与节拍页（合成 120 BPM C 大调 WAV → `event=analysis ok=1` → 点击复制按钮 → 剪贴板 `120.0`，快照 `build\native-ui-beat.png`）。
 - `editortest.exe` 另外验证设置抽屉扫码登录（全部真实 UI 路径，不再用状态注入钩子）：通过真实 `WM_LBUTTONDOWN/UP` 点击抽屉按钮并配合本地回环 HTTP（测试模式 `NETMUSIC_API_BASE`）驱动 `801→802→803`（多行 `Set-Cookie` 首行为带逗号 `Expires` 的无关 Cookie）断言隔离 `config.json` 写入正确 `MUSIC_U`/`__csrf`、Cookie 编辑框回填、顶栏登录态更新、`event=qr-login ok=1` 且全日志不含 Cookie 值明文或 hex；`801→802→8821`（及 HTTP 非 200 body 带 `8821`/`-462`）进入 `Error` 且 `qrRiskControl=1`（标题「触发风控验证（8821）」/「触发风控拦截（-462）」），抽屉自动滚动使「改用粘贴 Cookie」按钮（`WQrCookieGuide`/`rQrCookieBtn`）完整落入 `[header.bottom, H]`（含 `560×460 @150%` 小窗高缩放），真实点击后日志 `event=qr-cookie-guide focus=1 visible=1` 且 `GetFocus()==editCookie`；`801→800` 过期与刷新重取 key；超长 unikey 编码失败（`event=qr-key ok=0 encode-failed`）进入终态 `Error` 并取消 worker（轮询数恒 0）；连续刷新两次并立即关开抽屉只生效最新代际且无布局残留；向 Cookie EDIT 发 `WM_MOUSEWHEEL` 断言 `event=drawer-scroll` 且子控件上移，关闭重开布局/位置一致；已移除 `kMsgPreviewTrack`(0x63)/`kMsgBeatTest`(0x67)/`kMsgQrTest`(0x69)/`kMsgQrStart`(0x6B) 与 `ApplyQrTestHook`（在 TestMode 与生产模式下发送这些 ID 均返回 0、不改变曲目/QR/页面/配置），插件二进制扫描不含假 Cookie 与旧测试曲目哨兵（旧预览/节拍测试改经真实 `IComponent::setState` 恢复隔离 cache 内合成 WAV；保留 TestMode 门控的 `kMsgQueueBeatResultTest` `0x7E` 仅做 T13 乱序队列测试）。扫码状态统一经 UI 线程 `OnQrMessage`（`DrainQrPending` 队列与已注册 `kMsgQr` 共用），拒绝非当前 `qrToken` 与 `Idle`/`Confirmed`/`Error` 终态后的消息。
 - 在 FL 里加载：FL Plugin Manager 添加自定义 VST3 搜索路径 `<repo>\dist`（一次性）。注意该自定义路径必须登记为 VST3 类型：FL 的界面添加搜索路径默认当作 VST2（`plugclass=0`，只扫 `.dll`），需把注册表 `HKCU\SOFTWARE\Image-Line\Shared\Plugin search paths\List\<n>\plugclass` 改为 7（与 `C:\Program Files\Common Files\VST3\` 那条一致）并 `selected=1`，然后重新扫描；扫描日志在 `G:\FL25\setting\FL Studio\Support\Logs\PluginManager v1.8.1.5589.log`，插件记录写到 `...\Plugin database\Installed\Effects\VST3\Netmusic.fst`。
+- 构建脚本行为：编译输出先写 `<name>.obj.tmp`，成功后原子改名为 `<name>.obj` 并写 `<name>.obj.deps.json`（`/showIncludes` 记录的全部头文件 + 编译参数哈希），源文件、任一所含头文件（含测试辅助头与第三方 SDK 头）更新或参数哈希变化才重编（`--force` 全量）。单个编译失败会终止其余编译子进程、清理全部 `*.obj.tmp` 并以非零退出（旧 `.obj` 保持原样，不留半截目标）。MSVC 工具集与 Windows SDK 版本目录按数值版本排序取最高有效版本。`--self-test` 离线自检版本排序、依赖判定、`/showIncludes` 解析、原子复制与许可/资产清单逻辑。
+- 环境变量：`NETMUSIC_DATA_DIR`（数据目录覆盖）、`NETMUSIC_EDITOR_TEST=1`（测试模式：启用测试钩子消息与 API 基址覆盖；生产不设时所有测试钩子被忽略）、`NETMUSIC_API_BASE`（**仅当测试模式开启且为 `http://` 回环地址时生效，生产与任意非回环地址一律忽略**）、`NETMUSIC_BRIDGE_LOG`（编辑器诊断日志路径）、`NETMUSIC_SNAPSHOT`（首帧 PNG 输出路径）、`NETMUSIC_MODELS_DIR`、`NETMUSIC_ONNXRUNTIME_DLL`（模型/运行库路径覆盖，指向空目录可强制 DSP 回退）、`NETMUSIC_TOOLCHAIN_DIR` / `NETMUSIC_TOOLCHAIN_CACHE_DIR`（工具链与缓存在仓库外时由引导脚本使用）。
+- 测试后门收敛：已删除 `kMsgPreviewTrack`(0x63)/`kMsgBeatTest`(0x67)/`kMsgQrTest`(0x69)/`kMsgQrStart`(0x6B) 与 `ApplyQrTestHook`；保留的测试钩子消息（`kMsgZoom` 0x64、`kMsgPage` 0x66、`kMsgLayoutRects` 0x75、`kMsgQueueBeatResultTest` 0x7E 等）全部受 `Runtime::TestMode()`（`NETMUSIC_EDITOR_TEST=1`）门控，非测试模式返回 0 且无副作用/无日志；`editortest` 含生产门控断言（不设测试模式时钩子被忽略、真实 `.runtime` 配置与缓存不被改动）。
 
 编译/链接要点（`scripts/build.mjs`）：
 - 编译：`clang-cl /c /std:c++20 /EHsc /MT /O2 /utf-8`，`/imsvc` 指向 xwin 的 MSVC + ucrt/um/shared/winrt；`/I .toolchain/vst3sdk`；`/DRELEASE=1`（`base/source/fdebug.h` 强制要求 DEVELOPMENT/RELEASE/NDEBUG 之一）。
@@ -52,7 +59,7 @@ build\editortest.exe                   # 编辑器宿主：createView("editor")�
 - 设置抽屉扫码登录：`01 登录态 Cookie` 标签行右侧「扫码登录 / 刷新二维码」按钮（`WQrLogin`，高 22、宽 ≥72，`Loading` 禁用）；`StartQrLogin()` 在后台线程调用 `Netease::FetchQrKey` 取 `unikey`，`QrCode::Encode(QrLoginUrl(key))` 生成矩阵，抽屉内以 D2D 自绘 144×144 白底方框（`#FFFFFF` + 4 模块静区 + `#0C0C0D` 模块）与右侧状态文案；线程随后每 2 秒调用 `CheckQrLogin`（801 等待 / 802 已扫码 / 803 成功 / 800 过期 / 错误），结果经 `PostMessageW(kMsgQr)` 回 UI 线程，`qrToken` 丢弃过期消息；803 时在 UI 线程写 `config.cookie`、保存 `config.json`、同步 Cookie 编辑框与顶栏登录态（日志 `event=qr-login ok=1`）。关闭抽屉、重试、销毁时取消并 join 线程；日志 `event=qr-start/qr-key/qr-status/qr-cancel`，**不记录 Cookie 值**。QR 状态变化与抽屉开关先 `layoutDirty = true` → `EnsureLayout()` → `UpdateChildren()` 防色块错位；原生子控件（Cookie EDIT、关闭态 ComboBox；URL EDIT 在抽屉打开期间整体隐藏，改由 D2D 绘制文本，因原生子窗口 + 宿主 `WS_CLIPCHILDREN` 会让区域裁剪残留旧像素盖住抽屉）的 `WM_MOUSEWHEEL` 在抽屉打开时转发给抽屉滚动（`event=drawer-scroll`）。
 - OLE 拖拽源在 `src/plugin/ui/drag.cpp`：`HdropDataObject : IDataObject`（`CF_HDROP` + `Preferred DropEffect=COPY`，`EnumFormatEtc` 支持）与 `IDropSource`，`DoDragFiles()` 在 UI 线程跑 `DoDragDrop`；`CopyFilesToClipboard()` 以同样的 `CF_HDROP` + `Preferred DropEffect=COPY` 写入剪贴板。仅允许拖拽/复制 `.runtime\cache\` 下的文件。
 - 字体列表 `src/plugin/ui/fonts.cpp`：`EnumFontFamiliesExW`（`DEFAULT_CHARSET`，过滤 `@` 竖排名，排序去重）。
-- 节拍分析：`src/plugin/net/audio.{h,cpp}`（Media Foundation `IMFSourceReader` 解 FLAC/MP3/WAV → 单声道 float，线性插值重采样到 22050 Hz，最多前 12 分钟，支持取消）、`onnxrt.{h,cpp}`（运行时从插件目录 `LoadLibraryExW` 加载 `onnxruntime.dll`；`FindModel` 依次查 `NETMUSIC_MODELS_DIR` / `<module>\..\Resources` / `<module>\models`）、`beatmodel.{h,cpp}`（自研 log-mel：22050 Hz / n_fft 1024 / hop 441 / 128 mel / 30–11000 Hz / Slaney mel 且**无**面积归一化 / `log1p(1000·x)`；Beat This! small0 分块 1500 帧、border 6、`keep_first` 聚合；±3 帧局部极大峰值 + 相邻合并 + 最小二乘拟合 beat 序号→帧得 BPM，折叠进 `85–185`）、`keymodel.{h,cpp}`（S-KEY：22050 Hz 单声道峰值归一化输入 → 24 类 argmax → tonic + 大小调）与 `analysis.{h,cpp}`（模型优先，缺 DLL/模型或失败时回退原 DSP：1024 点 FFT 谱通量 → 去均值 → 自相关 + 对数正态先验 → 抛物线插值；4096 点 FFT 峰值 chroma → Krumhansl-Kessler 相关；模型推理取前 240 秒；结果旁挂缓存 `<音频文件名>.analysis.txt`，`version=2`，音频尺寸变化即失效）。
+- 节拍分析：`src/plugin/net/audio.{h,cpp}`（Media Foundation `IMFSourceReader` 解 FLAC/MP3/WAV → 单声道 float，线性插值重采样到 22050 Hz，最多前 12 分钟，支持取消）、`onnxrt.{h,cpp}`（运行时从插件目录 `LoadLibraryExW` 加载 `onnxruntime.dll`；`FindModel` 依次查 `NETMUSIC_MODELS_DIR` / `<module>\..\Resources` / `<module>\models`）、`beatmodel.{h,cpp}`（自研 log-mel：22050 Hz / n_fft 1024 / hop 441 / 128 mel / 30–11000 Hz / Slaney mel 且**无**面积归一化 / `log1p(1000·x)`；Beat This! small0 分块 1500 帧、border 6、`keep_first` 聚合；±3 帧局部极大峰值 + 相邻合并 + 最小二乘拟合 beat 序号→帧得 BPM，折叠进 `85–185`）、`keymodel.{h,cpp}`（S-KEY：22050 Hz 单声道峰值归一化输入 → 24 类 argmax → tonic + 大小调；模型权重仅限非商业研究，商业构建 `--commercial` 不含该模型）与 `analysis.{h,cpp}`（模型优先，缺 DLL/模型或失败时 BPM 与调性各自回退原 DSP：1024 点 FFT 谱通量 → 去均值 → 自相关 + 对数正态先验 → 抛物线插值；4096 点 FFT 峰值 chroma → Krumhansl-Kessler 相关；模型推理取前 240 秒；结果旁挂缓存 `<音频文件名>.analysis.txt`，`version=3`、`source=model`，只在 BPM 与调性都来自模型时写入，DSP 回退结果不写缓存，旧版本/损坏/尺寸不符一律未命中重算）。
 - 扫码登录后端：`src/plugin/net/qrcode.{h,cpp}`（自研 QR 编码器：字节模式 / 纠错 M / 版本 5–8，最多 152 字节，含 Reed-Solomon、8 掩码惩罚打分、对齐/时序/格式/版本信息）、`netease.{h,cpp}` 新增 `QrLoginUrl / FetchQrKey / CheckQrLogin`（旧版明文通道 `/api/login/qrcode/unikey`、`/api/login/qrcode/client/login`，表单 `type=1` / `key=...&type=1`；`QrHeaders()` 固定 `Cookie: os=pc; appver=2.9.7` + Chrome/125 UA，不发送已保存登录态——weapi 通道（空 csrf_token）在 802→803 确认时会被风控 8821 拦截，明文通道实测取 key 200、轮询 801；803 从 `Set-Cookie` 取 `MUSIC_U`+`__csrf`，JSON `cookie` 字段兜底，`8821`/`-462` 转中文错误文案）、`http.{h,cpp}` 的 `Result::rawHeaders` + `SetCookieValue` 响应头解析；`nettest qr/qrkey/qrcheck/setcookie` 为对应测试命令。
 
 ## 身份信息（勿改）
@@ -66,17 +73,18 @@ build\editortest.exe                   # 编辑器宿主：createView("editor")�
 ```
 CONTEXT.md            术语表（只放领域术语）
 AGENTS.md             本文件
-docs/adr/             架构与范围决策（0001 技术栈、0002 工具链、0003 运行时数据、0004 MVP 范围、0005 分支与推送、0006 原生 UI、0007 本地节拍分析、0008 本地模型分析、0009 扫码登录）
+README.md             项目简介、使用流程、构建/测试/商业构建命令与模型许可说明
+docs/adr/             架构与范围决策（0001 技术栈（UI 被 0006 取代）、0002 工具链（部分修订）、0003 运行时数据、0004 MVP 范围、0005 分支与推送（免确认推 dev 已废止）、0006 原生 UI、0007 本地节拍分析（DSP 回退）、0008 本地模型分析、0009 扫码登录）
 docs/frontend-design.md  前端设计规范（设计令牌、排版、布局尺寸、组件、动效与交互规范）
-scripts/              bootstrap-toolchain.mjs（工具链安装）、build.mjs（插件 + probe/nettest/editortest 构建）
-src/plugin/           插件 C++ 源码：netmusic.h/.cpp（处理器+控制器）、netmusicentry.cpp（工厂）、
+scripts/              bootstrap-toolchain.mjs（工具链安装）、build.mjs + build-lib.mjs（增量构建/版本选择/原子复制）、bundle-assets.mjs（随包运行时/模型/许可单一声明）、notices/skey-weights-NOTICE.txt
+src/plugin/           插件 C++ 源码：netmusic.h/.cpp（处理器+控制器）、netmusicentry.cpp（工厂）、projectstate.h/.cpp（工程状态持久化，不含 Cookie）、
                       ui/{nativeui,editor,fonts,drag}.{h,cpp}、net/{json,text,weapi,http,runtime,netease,qrcode,fetch,audio,onnxrt,beatmodel,keymodel,analysis}.{h,cpp}
 tools/probe/          probe.cpp 冒烟宿主
 tools/nettest/        nettest.cpp 后端命令行测试
 tools/editortest/     editortest.cpp 编辑器/原生 UI/拖拽/节拍页/扫码登录宿主测试
 tools/testwav/        testwav.h 合成节拍/调性测试音频（nettest beatgen 与 editortest 共用）
-.toolchain/           [gitignored] 工具链 + onnxruntime/（DLL+头+许可）+ models/（beat_this_small0.onnx、skey.onnx）
-.runtime/             [gitignored] config.json + cache/ + logs/
+.toolchain/           [gitignored] 工具链 + onnxruntime/（DLL+头+许可）+ models/（beat_this_small0.onnx、skey.onnx）+ licenses/（Beat This! LICENSE 等）
+.runtime/             [gitignored] config.json + cache/<songId>/<歌手 - 标题> [<档位>].<ext>（附 .meta.txt / .analysis.txt）+ logs/
 dist/ build/          [gitignored] 产物与中间文件
 1.js                  网易云接口参考（只读）
 ```

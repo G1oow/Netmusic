@@ -1,6 +1,8 @@
 # 便携工具链：仓库内 clang-cl + xwin，不装 VS/CMake/JUCE
 
-<!-- status: accepted -->
+<!-- status: accepted (partially amended by 0006 and 0008) -->
+
+> 状态：部分修订（ADR 0006 / 0008）。界面已改为原生 Direct2D/DirectWrite 自绘，不再使用 WebView2 与 `WebView2Loader.dll`；bundle 已随包附带 ONNX Runtime 与 ONNX 模型（「不打包第三方 DLL」的旧约束取消，见 ADR 0008）。工具链本体仍有效：LLVM `clang-cl` + `lld-link`、`xwin` 提供 MSVC CRT 与 Windows SDK、VST3 SDK 以 include 根引入、依赖只装仓库内 `.toolchain/`、用仓库内 Node 脚本（`bootstrap-toolchain.mjs` / `build.mjs`）编排而不引入 CMake/Ninja/JUCE。
 
 本机没有管理员权限、没有 VS Build Tools，且用户要求依赖与工具链只允许安装在本仓库目录内，因此不能用 VS 安装器（它会写系统目录）。改为把整套工具链放进仓库 `/.toolchain/`（gitignore）：**LLVM 官方 Windows 便携包（clang-cl + lld-link + llvm-lib + llvm-rc）提供 MSVC ABI 编译能力，`xwin` 把 MSVC CRT 与 Windows SDK 的头/库拉取到仓库内，VST3 SDK 用 `steinbergmedia/vst3_public_sdk`，WebView2 用 NuGet 的 `Microsoft.Web.WebView2`（头文件 + WebView2Loader）**。构建编排用仓库内 Node 脚本直接调用 clang-cl（不做 CMake/Ninja/JUCE）。
 

@@ -7,7 +7,7 @@
 //   - xwin 0.10.0 (MSVC CRT + Windows SDK, winsysroot layout): GitHub release; packages via Microsoft CDN
 //   - VST3 SDK 3.8.1 (public.sdk + base + pluginterfaces): steinbergmedia commit archives via gh-proxy.org
 //   - ONNX Runtime 1.22.0: NuGet flatcontainer
-//   - Models: Beat This! small (code and weights MIT) and S-KEY (code MIT; weights non-commercial research ONLY)
+//   - Models: Beat This! small (code and weights MIT) and S-KEY (weights NON-COMMERCIAL RESEARCH ONLY; the upstream code's MIT does not cover the weights)
 // Usage:
 //   node scripts/bootstrap-toolchain.mjs [--self-test]
 // Env overrides (useful for isolated tests / cross-volume cache runs):
@@ -53,7 +53,7 @@ export const ORT_SHA256 = 'd571e63a2329baacb713f441e65ad75284de354db6e1ac435fe4b
 
 const BEAT_THIS_HF_REV = '0d66b58ee1b3b42ec5e82334949626295f3ed82b';
 const SKEY_HF_REV = '9d90d2a9ff6679df1d64000f4fa750643f247643';
-// Beat This! is MIT for both code and weights; S-KEY code is MIT but its weights allow non-commercial research only.
+// Beat This! is MIT for both code and weights; S-KEY model weights are non-commercial research ONLY (the upstream code's MIT does not cover the weights).
 export const MODELS = [
   {
     name: 'beat_this_small0.onnx',
@@ -65,7 +65,7 @@ export const MODELS = [
     name: 'skey.onnx',
     url: `https://huggingface.co/musetric/skey-onnx/resolve/${SKEY_HF_REV}/skey.onnx`,
     sha256: '5113c1378c1007c8559fcb767593366ba9794397b060535eb80a113db50530fc',
-    licenseNote: '代码 MIT；权重仅限非商业研究，禁止商业分发',
+    licenseNote: '模型权重仅限非商业研究，禁止商业分发',
   },
 ];
 export const BEAT_THIS_LICENSE_REL = path.join('licenses', 'beat-this-LICENSE.txt');
