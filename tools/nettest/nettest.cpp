@@ -182,14 +182,28 @@ int CmdResolve (int argc, wchar_t** argv)
         Print (L"error", err);
     return finalUrl.empty () ? 1 : 0;
 }
-int CmdPaths ()
+int CmdPaths (int argc, wchar_t** argv)
 {
-    Print (L"moduleDir", Runtime::ModuleDir ().wstring ());
-    Print (L"repoRoot", Runtime::RepoRoot ().wstring ());
-    Print (L"fallback", Runtime::IsFallback () ? L"true" : L"false");
-    Print (L"dataDir", Runtime::DataDir ().wstring ());
-    Print (L"cacheDir", Runtime::CacheDir ().wstring ());
-    Print (L"configPath", Runtime::ConfigPath ().wstring ());
+    Path moduleDir = Runtime::ModuleDir ();
+    for (int i = 2; i < argc; ++i)
+    {
+        if (std::wstring (argv[i]) == L"--module-dir" && i + 1 < argc)
+            moduleDir = Path (argv[++i]);
+    }
+    const Path repoRoot = Runtime::RepoRootForModuleDir (moduleDir);
+    const Path localAppData = Runtime::LocalAppDataDir ();
+    const Path defaultDataDir = Runtime::DefaultDataDirForModuleDir (moduleDir);
+    const std::wstring overrideDir = Runtime::EnvString (L"NETMUSIC_DATA_DIR");
+    const Path dataDir = ! overrideDir.empty () ? Path (overrideDir) : defaultDataDir;
+    Print (L"moduleDir", moduleDir.wstring ());
+    Print (L"repoRoot", repoRoot.wstring ());
+    Print (L"fallback", repoRoot.empty () ? L"true" : L"false");
+    Print (L"mode", ! overrideDir.empty () ? L"override" : (repoRoot.empty () ? L"installed" : L"repo"));
+    Print (L"localAppData", localAppData.wstring ());
+    Print (L"defaultDataDir", defaultDataDir.wstring ());
+    Print (L"dataDir", dataDir.wstring ());
+    Print (L"cacheDir", (dataDir / L"cache").wstring ());
+    Print (L"configPath", (dataDir / L"config.json").wstring ());
     return 0;
 }
 
@@ -2926,6 +2940,89 @@ int CmdKeyParityTest ()
     return ok ? 0 : 1;
 }
 
+int CmdDataDirTest ()
+{
+    bool ok = true;
+    EnvGuard dataDirGuard (L"NETMUSIC_DATA_DIR");
+    SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", nullptr);
+    const auto sameDir = [] (const Path& a, const Path& b) {
+        return _wcsicmp (NormDirKey (a).c_str (), NormDirKey (b).c_str ()) == 0;
+    };
+    auto writeMarker = [] (const Path& file) {
+        FILE* f = nullptr;
+        if (_wfopen_s (&f, file.c_str (), L"wb") == 0 && f)
+            std::fclose (f);
+    };
+    wchar_t tmp[1024] = {};
+    const DWORD n = GetTempPathW (1024, tmp);
+    const Path base = Path (std::wstring (tmp, n)) /
+                      (L"netmusic-datadir-" + std::to_wstring (GetCurrentProcessId ()) + L"-" +
+                       std::to_wstring (GetTickCount64 ()));
+    std::error_code ec;
+
+    // 1) repo-standard dist build keeps <root>/.runtime
+    const Path fakeRepo = base / L"repo";
+    const Path repoModule = fakeRepo / L"dist" / L"Netmusic.vst3" / L"Contents" / L"x86_64-win";
+    std::filesystem::create_directories (repoModule, ec);
+    writeMarker (fakeRepo / L"AGENTS.md");
+    TCheck (ok, L"datadir-repo-root-recognized", sameDir (Runtime::RepoRootForModuleDir (repoModule), fakeRepo));
+    TCheck (ok, L"datadir-repo-dist-keeps-runtime",
+            sameDir (Runtime::DefaultDataDirForModuleDir (repoModule), fakeRepo / L".runtime"));
+
+    // 2) installed/extracted copy under a parent that happens to contain AGENTS.md -> LocalAppData
+    const Path strayParent = base / L"stray-parent";
+    const Path strayModule = strayParent / L"extracted" / L"Netmusic.vst3" / L"Contents" / L"x86_64-win";
+    std::filesystem::create_directories (strayModule, ec);
+    writeMarker (strayParent / L"AGENTS.md");
+    TCheck (ok, L"datadir-stray-agents-not-repo",
+            Runtime::RepoRootForModuleDir (strayModule).empty () &&
+                sameDir (Runtime::DefaultDataDirForModuleDir (strayModule), Runtime::LocalAppDataDir ()));
+
+    // 3) no marker at all -> LocalAppData
+    const Path plainModule = base / L"plain" / L"Netmusic.vst3" / L"Contents" / L"x86_64-win";
+    std::filesystem::create_directories (plainModule, ec);
+    TCheck (ok, L"datadir-no-marker-installed",
+            Runtime::RepoRootForModuleDir (plainModule).empty () &&
+                sameDir (Runtime::DefaultDataDirForModuleDir (plainModule), Runtime::LocalAppDataDir ()));
+
+    // 4) this test host runs from build/ (outside dist/Netmusic.vst3) -> installed rules
+    wchar_t exeBuf[1024] = {};
+    const DWORD exeLen = GetModuleFileNameW (nullptr, exeBuf, 1024);
+    Path repo = Path (std::wstring (exeBuf, exeLen)).parent_path ();
+    for (int depth = 0; depth < 12 && ! repo.empty () && ! std::filesystem::exists (repo / L"AGENTS.md", ec); ++depth)
+    {
+        const Path parent = repo.parent_path ();
+        if (parent == repo)
+        {
+            repo.clear ();
+            break;
+        }
+        repo = parent;
+    }
+    TCheck (ok, L"datadir-repo-root-found", ! repo.empty () && std::filesystem::exists (repo / L"AGENTS.md", ec));
+    if (! repo.empty ())
+    {
+        const Path realRepoModule = repo / L"dist" / L"Netmusic.vst3" / L"Contents" / L"x86_64-win";
+        TCheck (ok, L"datadir-real-repo-dist",
+                sameDir (Runtime::RepoRootForModuleDir (realRepoModule), repo) &&
+                    sameDir (Runtime::DefaultDataDirForModuleDir (realRepoModule), repo / L".runtime"));
+        TCheck (ok, L"datadir-build-dir-installed",
+                Runtime::RepoRootForModuleDir (repo / L"build").empty () &&
+                    sameDir (Runtime::DefaultDataDirForModuleDir (repo / L"build"), Runtime::LocalAppDataDir ()));
+    }
+
+    // 5) NETMUSIC_DATA_DIR still overrides DataDir()
+    const Path overrideDir = base / L"override";
+    SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", overrideDir.c_str ());
+    TCheck (ok, L"datadir-env-override", sameDir (Runtime::DataDir (), overrideDir));
+    SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", nullptr);
+    TCheck (ok, L"datadir-env-restored", ! sameDir (Runtime::DataDir (), overrideDir));
+
+    std::filesystem::remove_all (base, ec);
+    Print (L"datadirtest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
 int CmdSelfTest ()
 {
     const int crypto = CmdCryptoTest ();
@@ -2939,8 +3036,9 @@ int CmdSelfTest ()
     const int keyParity = CmdKeyParityTest ();
     const int analyze = CmdAnalyzeTest ();
     const int cfg = CmdConfigTest ();
+    const int dataDir = CmdDataDirTest ();
     const bool ok = crypto == 0 && parse == 0 && http == 0 && cancel == 0 && env == 0 && redirect == 0 &&
-                    fetch == 0 && onnx == 0 && keyParity == 0 && analyze == 0 && cfg == 0;
+                    fetch == 0 && onnx == 0 && keyParity == 0 && analyze == 0 && cfg == 0 && dataDir == 0;
     Print (L"selftest", ok ? L"ok" : L"FAIL");
     return ok ? 0 : 1;
 }
@@ -2972,7 +3070,7 @@ int main ()
     else if (cmd == L"resolve")
         rc = CmdResolve (argc, argv);
     else if (cmd == L"paths")
-        rc = CmdPaths ();
+        rc = CmdPaths (argc, argv);
     else if (cmd == L"config")
         rc = CmdConfig ();
     else if (cmd == L"clear-cache")

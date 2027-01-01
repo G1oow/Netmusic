@@ -10,6 +10,7 @@
 #include "runtime.h"
 #include "text.h"
 #include "projectstate.h"
+#include "netmusic_version.h"
 
 #include <objbase.h>
 #include <mmsystem.h>
@@ -1499,6 +1500,8 @@ struct NativeUi::Impl
     std::vector<std::wstring> fontNames;  // display names, index 0 = "系统默认"
     std::vector<std::wstring> fontValues; // config values, index 0 = ""
     std::wstring dataDir;
+    std::wstring dataDirNote;
+    bool dataDirWarn = false;
     bool fontsLoaded = false;
 
     std::wstring footerStatus = L"就绪";
@@ -1687,6 +1690,7 @@ struct NativeUi::Impl
     D2D1_RECT_F rFontHint {};
     D2D1_RECT_F rDataLabel {};
     D2D1_RECT_F rDataBox {};
+    D2D1_RECT_F rDataNote {};
     D2D1_RECT_F rSaveBtn {};
     D2D1_RECT_F rClearCacheBtn {};
     D2D1_RECT_F rSaveStatus {};
@@ -2249,8 +2253,10 @@ struct NativeUi::Impl
         const float tabBeatTextW = gfx.Measure (L"节拍", fTab, 200.f).width;
         const float brandW = gfx.Measure (L"NETMUSIC", gfx.Format (14.5f, 800, 8), 200.f).width;
         IDWriteTextFormat* fVer = gfx.Format (10.f, 400, 8 | 32);
-        const float verFullW = gfx.Measure (L"VST3 // 0.1.0", fVer, 240.f).width;
-        const float verShortW = gfx.Measure (L"0.1.0", fVer, 120.f).width;
+        const std::wstring versionShort = NETMUSIC_VERSION_STRING;
+        const std::wstring versionFull = L"VST3 // " + versionShort;
+        const float verFullW = gfx.Measure (versionFull, fVer, 240.f).width;
+        const float verShortW = gfx.Measure (versionShort, fVer, 120.f).width;
         IDWriteTextFormat* fAuth = gfx.Format (11.f, 400, 0);
         const float authFullW = 5.f + 8.f + gfx.Measure (authFullText, fAuth, 400.f).width + 18.f;
         const float authShortW = 5.f + 8.f + gfx.Measure (authShortText, fAuth, 400.f).width + 18.f;
@@ -2411,13 +2417,13 @@ struct NativeUi::Impl
             if (gapLeft + verFullW + 4.f <= gapRight)
             {
                 topbarVersionMode = 2;
-                topbarVersionText = L"VST3 // 0.1.0";
+                topbarVersionText = versionFull;
                 rTopVersion = {gapLeft, 0.f, gapLeft + verFullW + 4.f, topH};
             }
             else if (gapLeft + verShortW + 4.f <= gapRight)
             {
                 topbarVersionMode = 1;
-                topbarVersionText = L"0.1.0";
+                topbarVersionText = versionShort;
                 rTopVersion = {gapLeft, 0.f, gapLeft + verShortW + 4.f, topH};
             }
             else
@@ -2825,7 +2831,10 @@ struct NativeUi::Impl
         by += labelH + 6.f;
         const float dataH = std::max (30.f, gfx.Measure (dataDir, fMono, bw - 18.f).height + 14.f);
         rDataBox = {bx, by, bx + bw, by + dataH};
-        by += dataH + 16.f;
+        by += dataH + 6.f;
+        const float dataNoteH = dataDirNote.empty () ? 0.f : std::max (14.f, gfx.Measure (dataDirNote, fHint, bw).height);
+        rDataNote = {bx, by, bx + bw, by + dataNoteH};
+        by += dataNoteH + 16.f;
 
         rSaveBtn = {bx, by, bx + (bw - 10.f) * 0.56f, by + 34.f};
         rClearCacheBtn = {rSaveBtn.right + 10.f, by, bx + bw, by + 34.f};
@@ -3520,6 +3529,40 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
     pxH = heightPx;
     config = Config::Load ();
     dataDir = Runtime::DataDir ().wstring ();
+    {
+        const std::wstring envDataDir = Runtime::EnvString (L"NETMUSIC_DATA_DIR");
+        const bool writable = Runtime::DataDirWritable ();
+        dataDirWarn = false;
+        if (! writable)
+        {
+            dataDirNote = L"目录不可写：登录态、缓存与日志可能无法保存";
+            dataDirWarn = true;
+        }
+        else if (! envDataDir.empty ())
+            dataDirNote = L"由 NETMUSIC_DATA_DIR 指定（测试/自定义）";
+        else if (Runtime::IsFallback ())
+            dataDirNote = L"安装版默认数据目录（含明文登录态，请勿分享）";
+        else
+            dataDirNote = L"开发构建：仓库 .runtime 目录";
+        const std::wstring mode = ! envDataDir.empty () ? L"override" : (Runtime::IsFallback () ? L"installed" : L"repo");
+        auto wideHex = [] (const std::wstring& w) {
+            const std::string u8 = Text::ToUtf8 (w);
+            static const char kDigits[] = "0123456789abcdef";
+            std::string hex;
+            hex.reserve (u8.size () * 2);
+            for (unsigned char c : u8)
+            {
+                hex.push_back (kDigits[c >> 4]);
+                hex.push_back (kDigits[c & 0xF]);
+            }
+            return hex;
+        };
+        const std::string pathHex = wideHex (dataDir);
+        const std::string noteHex = wideHex (dataDirNote);
+        Log (L"event=data-dir mode=" + mode + L" writable=" + (writable ? L"1" : L"0") + L" warn=" +
+             (dataDirWarn ? L"1" : L"0") + L" pathHex=" + std::wstring (pathHex.begin (), pathHex.end ()) +
+             L" noteHex=" + std::wstring (noteHex.begin (), noteHex.end ()));
+    }
 
     gfx.SetLogger ([this] (const std::wstring& line) { Log (line); });
     if (! gfx.Init ())
@@ -7530,6 +7573,9 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
     dataTextR.top += 7.f;
     dataTextR.bottom -= 7.f;
     DrawUiText (gfx, rt, dataDir, dataTextR, fMono, Pal::TextSecondary);
+    if (! dataDirNote.empty ())
+        DrawUiText (gfx, rt, dataDirNote, shifted (rDataNote), gfx.Format (10.5f, 400, 2 | 8),
+                    dataDirWarn ? Pal::Danger : Pal::TextTertiary);
 
     D2D1_RECT_F sr = shifted (rSaveBtn);
     const bool saveHover = hover == WSave;

@@ -151,6 +151,20 @@ export const LICENSE_FILES = [
   },
 ];
 
+// Selects the license/notice files that must ship with `activeAssets` out of `allAssets`:
+// a license referenced by at least one active asset is included, a license referenced only by
+// excluded assets is dropped, and a license no asset references (e.g. the VST3 SDK notice) is
+// always included. `nonCommercialOnly` files are only allowed when `allowNonCommercialOnly`.
+export function selectLicensesForAssets(allAssets, activeAssets, licenseFiles, { allowNonCommercialOnly = true } = {}) {
+  const activeSet = new Set(activeAssets);
+  return licenseFiles.filter((l) => {
+    if (l.nonCommercialOnly && !allowNonCommercialOnly) return false;
+    const referencedBy = allAssets.filter((a) => (a.licenseFiles || []).includes(l.bundleName));
+    if (referencedBy.length === 0) return true;
+    return referencedBy.some((a) => activeSet.has(a));
+  });
+}
+
 // Files shipped by earlier manifests (the non-commercial S-KEY key model) that must be removed
 // from dist/ and build/ so a stale copy can never end up in a release zip.
 export const OBSOLETE_BUNDLE_FILES = [

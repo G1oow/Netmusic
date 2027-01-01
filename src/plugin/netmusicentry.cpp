@@ -3,6 +3,7 @@
 #include "netmusic.h"
 
 #include "net/onnxrt.h"
+#include "netmusic_version.h"
 
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/vsttypes.h"
@@ -45,7 +46,7 @@ SMTG_EXPORT_SYMBOL IPluginFactory* PLUGIN_API GetPluginFactory ()
 
         static PClassInfo2 componentClass (kNetmusicProcessorUID, PClassInfo::kManyInstances,
                                            kVstAudioEffectClass, "Netmusic", 0, "Fx", nullptr,
-                                           "0.1.0", kVstVersionString);
+                                           NETMUSIC_VERSION_UTF8, kVstVersionString);
         gPluginFactory->registerClass (&componentClass, Netmusic::Plugin::createInstance);
     }
     else

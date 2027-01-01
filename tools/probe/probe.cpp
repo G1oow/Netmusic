@@ -11,6 +11,9 @@
 #include "pluginterfaces/vst/vstspeaker.h"
 
 #include <windows.h>
+#include <winver.h>
+
+#include "netmusic_version.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -29,6 +32,36 @@ using ExitDllProc = bool (*) ();
 using GetFactoryProc = IPluginFactory* (*) ();
 
 int gFailures = 0;
+
+std::wstring WidenPath (const char* path)
+{
+    if (! path)
+        return {};
+    const int n = MultiByteToWideChar (CP_ACP, 0, path, -1, nullptr, 0);
+    if (n <= 1)
+        return {};
+    std::wstring out (static_cast<size_t> (n - 1), L'\0');
+    MultiByteToWideChar (CP_ACP, 0, path, -1, out.data (), n);
+    return out;
+}
+
+bool ReadVersionString (const std::wstring& file, const wchar_t* key, std::wstring& out)
+{
+    DWORD dummy = 0;
+    const DWORD size = GetFileVersionInfoSizeW (file.c_str (), &dummy);
+    if (size == 0)
+        return false;
+    std::vector<unsigned char> buf (size);
+    if (! GetFileVersionInfoW (file.c_str (), 0, size, buf.data ()))
+        return false;
+    void* ptr = nullptr;
+    UINT len = 0;
+    const std::wstring sub = std::wstring (L"\\StringFileInfo\\040904b0\\") + key;
+    if (! VerQueryValueW (buf.data (), sub.c_str (), &ptr, &len) || ! ptr)
+        return false;
+    out.assign (static_cast<const wchar_t*> (ptr), len > 0 ? len - 1 : 0);
+    return true;
+}
 
 void check (bool ok, const char* what)
 {
@@ -578,7 +611,25 @@ int main (int argc, char** argv)
     check (std::memcmp (audioClassUid, kExpectedUid, sizeof (TUID)) == 0,
            "audio effect UID is 9C4F1A27-7B3E4D52-8A61-C0D9E243B7F1");
     check (std::strcmp (audioSubCategories, "Fx") == 0, "audio effect subCategories is Fx");
-    check (std::strcmp (audioVersion, "0.1.0") == 0, "audio effect version is 0.1.0");
+    check (std::strcmp (audioVersion, NETMUSIC_VERSION_UTF8) == 0,
+           "audio effect version matches the repo VERSION file");
+    {
+        const std::wstring modulePath = WidenPath (path);
+        std::wstring fv, pv, pn, cn, ofn;
+        const bool have = ! modulePath.empty () && ReadVersionString (modulePath, L"FileVersion", fv) &&
+                          ReadVersionString (modulePath, L"ProductVersion", pv) &&
+                          ReadVersionString (modulePath, L"ProductName", pn) &&
+                          ReadVersionString (modulePath, L"CompanyName", cn) &&
+                          ReadVersionString (modulePath, L"OriginalFilename", ofn);
+        std::printf ("[probe] versioninfo FileVersion=\"%ls\" ProductVersion=\"%ls\" ProductName=\"%ls\" "
+                     "CompanyName=\"%ls\" OriginalFilename=\"%ls\"\n",
+                     fv.c_str (), pv.c_str (), pn.c_str (), cn.c_str (), ofn.c_str ());
+        check (have, "module exposes a VERSIONINFO resource");
+        check (fv == NETMUSIC_VERSION_STRING && pv == NETMUSIC_VERSION_STRING,
+               "VERSIONINFO FileVersion/ProductVersion match the repo VERSION file");
+        check (pn == NETMUSIC_PRODUCT_NAME && cn == NETMUSIC_VENDOR_NAME && ofn == L"Netmusic.vst3",
+               "VERSIONINFO ProductName/CompanyName/OriginalFilename match the plugin identity");
+    }
 
     IComponent* comp = nullptr;
     tresult r = factory->createInstance (audioClassUid, IComponent::iid,

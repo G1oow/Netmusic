@@ -1,4 +1,7 @@
-// Runtime data location (.runtime in repo, or %LOCALAPPDATA%\NetmusicVST fallback) and config.
+// Runtime data location: repo-standard dist build keeps the repo's .runtime, every other
+// installation (copied into a VST3 folder, extracted release, custom scan path) always uses
+// %LOCALAPPDATA%\NetmusicVST regardless of stray AGENTS.md files in parent directories, and
+// config storage. NETMUSIC_DATA_DIR overrides DataDir() for isolated tests.
 #pragma once
 
 #include <filesystem>
@@ -10,10 +13,17 @@ using Path = std::filesystem::path;
 
 namespace Runtime {
 Path ModuleDir ();
+// Repo root only when |moduleDir| is inside <root>/dist/Netmusic.vst3/ (root has AGENTS.md).
+// An AGENTS.md in some unrelated parent of an installed/extracted copy is never treated as a repo.
+Path RepoRootForModuleDir (const Path& moduleDir);
 Path RepoRoot ();
-Path DefaultDataDir (); // real data dir (repo .runtime or %LOCALAPPDATA% fallback), ignores NETMUSIC_DATA_DIR
+Path LocalAppDataDir (); // %LOCALAPPDATA%\NetmusicVST
+Path DefaultDataDirForModuleDir (const Path& moduleDir);
+Path DefaultDataDir (); // real data dir for this module, ignores NETMUSIC_DATA_DIR
 Path DataDir ();
-bool IsFallback ();
+bool IsFallback (); // true when the module is not a repo dist build (installed/extracted copy)
+// True when the active DataDir can be created and written to (login state, cache, logs).
+bool DataDirWritable ();
 Path CacheDir ();
 Path ConfigPath ();
 

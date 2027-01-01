@@ -71,7 +71,7 @@ std::wstring ReadEnv (const wchar_t* name)
     return std::wstring (buf, n);
 }
 
-Path LocalAppDataDir ()
+Path ComputeLocalAppDataDir ()
 {
     PWSTR p = nullptr;
     Path result;
@@ -424,14 +424,37 @@ Path ModuleDir ()
     return Path (std::wstring (buf, n)).parent_path ();
 }
 
-Path RepoRoot ()
+Path LocalAppDataDir ()
 {
-    Path dir = ModuleDir ();
-    for (int depth = 0; depth < 8 && ! dir.empty (); ++depth)
+    return ComputeLocalAppDataDir ();
+}
+
+Path RepoRootForModuleDir (const Path& moduleDir)
+{
+    if (moduleDir.empty ())
+        return {};
+    Path dir = moduleDir.lexically_normal ();
+    // Only the repo's own standard build output (<root>/dist/Netmusic.vst3/...) counts as a
+    // development build. Installed/extracted copies may sit under any parent directory that
+    // happens to contain an AGENTS.md — those must still use %LOCALAPPDATA%\NetmusicVST.
+    for (int depth = 0; depth < 12 && ! dir.empty (); ++depth)
     {
         std::error_code ec;
-        if (std::filesystem::exists (dir / L"AGENTS.md", ec))
-            return dir;
+        if (std::filesystem::exists (dir / L"AGENTS.md", ec) && ! ec)
+        {
+            const Path rel = moduleDir.lexically_normal ().lexically_relative (dir);
+            std::wstring key = rel.wstring ();
+            for (auto& c : key)
+            {
+                c = static_cast<wchar_t> (std::towlower (c));
+                if (c == L'\\')
+                    c = L'/';
+            }
+            constexpr wchar_t kBundlePrefix[] = L"dist/netmusic.vst3/";
+            const size_t prefixLen = (sizeof kBundlePrefix / sizeof kBundlePrefix[0]) - 1;
+            if (key.size () > prefixLen && key.compare (0, prefixLen, kBundlePrefix) == 0)
+                return dir;
+        }
         const Path parent = dir.parent_path ();
         if (parent == dir)
             break;
@@ -440,17 +463,27 @@ Path RepoRoot ()
     return {};
 }
 
+Path RepoRoot ()
+{
+    return RepoRootForModuleDir (ModuleDir ());
+}
+
 bool IsFallback ()
 {
     return RepoRoot ().empty ();
 }
 
-Path DefaultDataDir ()
+Path DefaultDataDirForModuleDir (const Path& moduleDir)
 {
-    const Path root = RepoRoot ();
+    const Path root = RepoRootForModuleDir (moduleDir);
     if (! root.empty ())
         return root / L".runtime";
     return LocalAppDataDir ();
+}
+
+Path DefaultDataDir ()
+{
+    return DefaultDataDirForModuleDir (ModuleDir ());
 }
 
 Path DataDir ()
@@ -460,6 +493,33 @@ Path DataDir ()
     if (! overrideDir.empty ())
         return Path (overrideDir);
     return DefaultDataDir ();
+}
+
+bool DataDirWritable ()
+{
+    const Path dir = DataDir ();
+    if (dir.empty ())
+        return false;
+    std::error_code ec;
+    std::filesystem::create_directories (dir, ec);
+    if (ec)
+        return false;
+    const Path probe = dir / (L".netmusic-write-test-" + std::to_wstring (GetCurrentProcessId ()) + L".tmp");
+    {
+        std::ofstream out (probe, std::ios::binary | std::ios::trunc);
+        if (! out)
+            return false;
+        out.put ('x');
+        if (! out)
+        {
+            out.close ();
+            std::error_code rmEc;
+            std::filesystem::remove (probe, rmEc);
+            return false;
+        }
+    }
+    const bool removed = std::filesystem::remove (probe, ec);
+    return removed && ! ec;
 }
 
 Path CacheDir ()

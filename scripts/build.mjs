@@ -22,6 +22,7 @@ import {
   OBSOLETE_BUNDLE_FILES,
   OBSOLETE_TEST_FILES,
   RUNTIME_ASSETS,
+  selectLicensesForAssets,
 } from './bundle-assets.mjs';
 import {
   compareVersionNamesDesc,
@@ -34,6 +35,8 @@ import {
   staleReason,
   stripShowIncludes,
 } from './build-lib.mjs';
+import { generatedVersionHeader, loadVersion, PROJECT_NAME, parseVersion } from './version.mjs';
+import { buildVersionObject } from './version-resource.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tc = path.join(repo, '.toolchain');
@@ -227,6 +230,7 @@ async function main() {
     `/I${path.join(repo, 'src', 'plugin', 'ui')}`,
     `/I${path.join(repo, 'src', 'plugin', 'net')}`,
     `/I${path.join(tc, 'onnxruntime', 'include')}`,
+    `/I${path.join(repo, 'build', 'generated')}`,
   ];
 
   //--- assets (single-source manifest: scripts/bundle-assets.mjs) -----------
@@ -248,7 +252,18 @@ async function main() {
       }
     }
   }
-  const activeLicenses = LICENSE_FILES.filter((l) => !commercial || !l.nonCommercialOnly);
+  const activeLicenses = selectLicensesForAssets(allAssets, activeAssets, LICENSE_FILES, {
+    allowNonCommercialOnly: !commercial,
+  });
+  const activeLicenseNames = new Set(activeLicenses.map((l) => l.bundleName));
+  for (const a of activeAssets) {
+    for (const lf of a.licenseFiles || []) {
+      if (!activeLicenseNames.has(lf)) {
+        console.error(`[build] active asset ${a.name} requires license ${lf}, which is not shippable in this build mode`);
+        process.exit(2);
+      }
+    }
+  }
   const licenseSource = (l) =>
     l.repoPath ? path.join(repo, ...l.repoPath.split('/')) : path.join(tc, ...l.toolchainPath.split('/'));
   for (const l of activeLicenses) {
@@ -268,6 +283,7 @@ async function main() {
 
   //--- output layout ---------------------------------------------------------
   const buildDir = path.join(repo, 'build', 'obj');
+  const generatedDir = path.join(repo, 'build', 'generated');
   const distDir = path.join(repo, 'dist');
   const bundleDir = path.join(distDir, BUNDLE_DIR_NAME);
   const binDir = path.join(bundleDir, 'Contents', 'x86_64-win');
@@ -276,9 +292,26 @@ async function main() {
   const pluginOut = path.join(binDir, 'Netmusic.vst3');
   const testModelsDir = path.join(repo, 'build', 'models');
   fs.mkdirSync(buildDir, { recursive: true });
+  fs.mkdirSync(generatedDir, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(resourcesDir, { recursive: true });
   fs.mkdirSync(testModelsDir, { recursive: true });
+
+  //--- single version source (VERSION) -> generated header + VERSIONINFO object ----------------
+  const projectVersion = loadVersion(repo);
+  const versionHeaderPath = path.join(generatedDir, 'netmusic_version.h');
+  const versionHeaderText = generatedVersionHeader(projectVersion, 'G1oow');
+  if (!fs.existsSync(versionHeaderPath) || fs.readFileSync(versionHeaderPath, 'utf8') !== versionHeaderText) {
+    fs.writeFileSync(`${versionHeaderPath}.tmp`, versionHeaderText);
+    fs.renameSync(`${versionHeaderPath}.tmp`, versionHeaderPath);
+  }
+  const versionObjPath = path.join(generatedDir, 'netmusic-version.obj');
+  const versionObjBytes = buildVersionObject(projectVersion);
+  if (!fs.existsSync(versionObjPath) || !fs.readFileSync(versionObjPath).equals(versionObjBytes)) {
+    fs.writeFileSync(`${versionObjPath}.tmp`, versionObjBytes);
+    fs.renameSync(`${versionObjPath}.tmp`, versionObjPath);
+  }
+  console.log(`[build] version ${projectVersion.version} (${PROJECT_NAME}, VERSIONINFO resource embedded)`);
 
   //--- compile: dependency-file incremental, atomic .obj ---------------------
   const argsHashFor = (src) =>
@@ -414,7 +447,7 @@ async function main() {
       '/nologo', '/DLL', '/MACHINE:X64', '/OPT:REF', '/OPT:ICF', '/NOIMPLIB',
       `/OUT:${pluginOut}`,
       `/LIBPATH:${msvcLib}`, `/LIBPATH:${ucrtLib}`, `/LIBPATH:${umLib}`,
-      ...results.map((r) => r.obj), ...systemLibs,
+      ...results.map((r) => r.obj), versionObjPath, ...systemLibs,
     ],
     'Netmusic.vst3',
   );
@@ -735,17 +768,59 @@ async function runSelfTest() {
     ok(!fs.existsSync(path.join(repo, 'scripts', 'notices', 'skey-weights-NOTICE.txt')), 'S-KEY notice removed from the repository');
     const analysisSrc = fs.readFileSync(path.join(repo, 'src', 'plugin', 'net', 'analysis.cpp'), 'utf8');
     ok(analysisSrc.includes(`kModelFingerprint = "${MODEL_FINGERPRINT}"`), 'cache model fingerprint matches the manifest');
-    // Synthetic restricted entries prove the commercial filters still exclude restricted assets.
-    const commercialAssets = (list, isCommercial) => (isCommercial ? list.filter((a) => a.redistribution === 'allowed') : list);
-    const commercialLicenses = (list, isCommercial) => (isCommercial ? list.filter((l) => !l.nonCommercialOnly) : list);
-    const fakeModel = { id: 'restricted-x', redistribution: 'non-commercial-research' };
+    // Synthetic restricted entries prove the commercial filters still exclude restricted assets
+    // and that license selection follows the active asset references.
+    const fakeModel = { id: 'restricted-x', redistribution: 'non-commercial-research', licenseFiles: ['restricted-notice.txt'] };
     const fakeNotice = { bundleName: 'restricted-notice.txt', nonCommercialOnly: true };
-    ok(!commercialAssets([...MODEL_ASSETS, fakeModel], true).some((m) => m.id === 'restricted-x') &&
-       commercialAssets([...MODEL_ASSETS, fakeModel], false).some((m) => m.id === 'restricted-x'),
+    const fakeSdk = { bundleName: 'always-LICENSE.txt', nonCommercialOnly: false };
+    const activeDefault = [...RUNTIME_ASSETS, ...MODEL_ASSETS, fakeModel];
+    const activeCommercial = activeDefault.filter((a) => a.redistribution === 'allowed');
+    ok(activeCommercial.every((a) => a.redistribution === 'allowed') && activeDefault.some((a) => a.id === 'restricted-x'),
       'commercial builds exclude restricted assets while default builds keep them');
-    ok(!commercialLicenses([...LICENSE_FILES, fakeNotice], true).some((l) => l.bundleName === 'restricted-notice.txt') &&
-       commercialLicenses([...LICENSE_FILES, fakeNotice], false).some((l) => l.bundleName === 'restricted-notice.txt'),
-      'commercial builds drop non-commercial-only notices');
+    const commercialLicenses = selectLicensesForAssets(
+      activeDefault,
+      activeCommercial,
+      [...LICENSE_FILES, fakeNotice, fakeSdk],
+      { allowNonCommercialOnly: false },
+    );
+    ok(commercialLicenses.some((l) => l.bundleName === 'always-LICENSE.txt') &&
+       LICENSE_FILES.filter((l) => !l.nonCommercialOnly && ![...RUNTIME_ASSETS, ...MODEL_ASSETS].some((a) => (a.licenseFiles || []).includes(l.bundleName)))
+         .every((l) => commercialLicenses.some((c) => c.bundleName === l.bundleName)),
+      'license selection keeps notices unreferenced by any asset (VST3 SDK) in commercial builds');
+    ok(!commercialLicenses.some((l) => l.bundleName === 'restricted-notice.txt'),
+      'a license referenced only by an excluded asset and non-commercial-only notices are dropped in commercial builds');
+    const defaultLicenses = selectLicensesForAssets(activeDefault, activeDefault, [...LICENSE_FILES, fakeNotice, fakeSdk]);
+    ok(defaultLicenses.some((l) => l.bundleName === 'restricted-notice.txt') &&
+       defaultLicenses.length === LICENSE_FILES.length + 2,
+      'default builds keep the restricted asset license and non-commercial notices');
+    ok([...RUNTIME_ASSETS, ...MODEL_ASSETS].every((a) => (a.licenseFiles || []).every((lf) =>
+       LICENSE_FILES.some((l) => l.bundleName === lf && !l.nonCommercialOnly))),
+      'every bundled asset license is shippable in commercial builds');
+
+    // 7. single version source: VERSION parses, header/object generation is deterministic and carries the version
+    const parsedVersion = parseVersion('8.9.10');
+    ok(parsedVersion.version === '8.9.10' && parsedVersion.major === 8 && parsedVersion.minor === 9 && parsedVersion.patch === 10,
+      'parseVersion accepts major.minor.patch');
+    let badVersion = '';
+    try { parseVersion('v1.2'); } catch (err) { badVersion = err.message; }
+    ok(badVersion.includes('major.minor.patch'), 'parseVersion rejects malformed versions with a Chinese error');
+    const repoVersion = loadVersion(repo);
+    const header = generatedVersionHeader(repoVersion, 'G1oow');
+    ok(header.includes(`#define NETMUSIC_VERSION_STRING L"${repoVersion.version}"`) &&
+       header.includes('#define NETMUSIC_VERSION_MAJOR ') &&
+       header.includes('#define NETMUSIC_PRODUCT_NAME L"Netmusic"'),
+      'generated version header exposes the repo VERSION string');
+    const objA = buildVersionObject(repoVersion, 'G1oow');
+    const objB = buildVersionObject(repoVersion, 'G1oow');
+    ok(objA.equals(objB), 'VERSIONINFO COFF object generation is deterministic');
+    ok(objA.readUInt16LE(0) === 0x8664 && objA.readUInt16LE(2) === 2 &&
+       objA.subarray(20, 28).toString('ascii') === '.rsrc$01' &&
+       objA.subarray(60, 68).toString('ascii') === '.rsrc$02',
+      'VERSIONINFO object is an AMD64 COFF with .rsrc$01/.rsrc$02 sections');
+    ok(objA.includes(Buffer.from(`${repoVersion.version}\0`, 'utf16le')) &&
+       objA.includes(Buffer.from('Netmusic\0', 'utf16le')) &&
+       objA.includes(Buffer.from('G1oow\0', 'utf16le')),
+      'VERSIONINFO payload embeds the version and identity strings as UTF-16');
 
     console.log(`SELF-TEST OK (${checks} assertions, offline)`);
   } finally {

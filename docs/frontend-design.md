@@ -133,7 +133,7 @@
 
 | 区块 | 位置/高度 | 关键尺寸 |
 |---|---|---|
-| 顶栏 `Topbar` | `y=0..48` | 品牌 X=16；竖分隔线 X=brandRight+12；**页签 `解析` / `节拍`** 紧随分隔线（每个宽 ≥58、高 28、间距 6，激活页签 `Surface` 底 + `BorderStrong` 1px 边框 + 底部 2px 朱红条，悬停 `Elevated`）；版本标注 `VST3 // 0.1.0` 位于页签右侧 12（与左侧缩放步进器重叠时隐藏）；`设置` 按钮高 28、宽 ≥58；登录状态块距设置 8；缩放步进器位于登录状态块左侧 10，`−`/`+` 按钮 24×24，数值框（等宽 `100%`）宽 ≥42、高 28。**窄窗/高缩放降级**：顶栏按可用 DIP 宽度在方案表中自动选第一套放得下的方案（隐藏品牌与版本 → 紧凑页签/设置/缩放按钮 → 登录块缩短或隐藏 → 紧凑间距），保证页签、缩放步进器、设置与登录块矩形两两不相交；有效宽度过小（如 `560×460 @150%`、320px、240px）时退化为按权重分配的结构性不相交应急布局（`topbarEmergency`），可见控件永不被遮挡，点击命中与实际可见矩形一致 |
+| 顶栏 `Topbar` | `y=0..48` | 品牌 X=16；竖分隔线 X=brandRight+12；**页签 `解析` / `节拍`** 紧随分隔线（每个宽 ≥58、高 28、间距 6，激活页签 `Surface` 底 + `BorderStrong` 1px 边框 + 底部 2px 朱红条，悬停 `Elevated`）；版本标注（文案取自构建生成的 `NETMUSIC_VERSION_STRING` 宏，不在源码硬编码版本）：放得下时 `VST3 // <版本>`（当前 `VST3 // 0.1.0`），放不下退化为纯版本号，再放不下则隐藏（不参与命中测试）；左边缘为最后一个页签右 `+12`（紧凑页签时 `+8`），右边缘与缩放步进器左留 `8` 余量；字号 `10px / 400`、等宽 `Consolas`、垂直居中（flags `8 | 32`），颜色 `Pal::TextTertiary`；`设置` 按钮高 28、宽 ≥58；登录状态块距设置 8；缩放步进器位于登录状态块左侧 10，`−`/`+` 按钮 24×24，数值框（等宽 `100%`）宽 ≥42、高 28。**窄窗/高缩放降级**：顶栏按可用 DIP 宽度在方案表中自动选第一套放得下的方案（隐藏品牌与版本 → 紧凑页签/设置/缩放按钮 → 登录块缩短或隐藏 → 紧凑间距），保证页签、缩放步进器、设置与登录块矩形两两不相交；有效宽度过小（如 `560×460 @150%`、320px、240px）时退化为按权重分配的结构性不相交应急布局（`topbarEmergency`），可见控件永不被遮挡，点击命中与实际可见矩形一致 |
 | 搜索行 `Search` | `top=62`，高 `38` | 输入框最小宽 `110`、高 `38`；`URL` 前缀宽 `40`；`×` 清除热区 `24×24`；`粘贴` 宽 ≥62；`解析` 宽 ≥78；三块水平间距各 `6`；原生 `EDIT` 覆盖框内绝大部分（左=前缀+2、右=框右−30、上下各缩 4，高 30 DIP）；该 EDIT 以 `ES_MULTILINE | ES_AUTOHSCROLL`（无 `ES_WANTRETURN`）模拟单行并用 `EM_SETRECTNP` 垂直居中文本（左右内边距 8/6 DIP、上内边距 `(h − tmHeight)/2`），空态占位文案由 EDIT 子类 `WM_PAINT` 用同一字体与格式矩形自绘（仅未聚焦且为空时显示），不再使用原生 cue banner；**悬停整框（含原生 EDIT 区域）时边框切换为 `Pal::Accent` 1.5px 并叠加 3 层外扩 1px 橙红光晕**（偏移 1/2/3 DIP，`WithAlpha(Pal::Accent, 0.34/0.17/0.07)`） |
 | 状态条 `Status`（仅 `busy`） | 紧接搜索行下 `+12`，高 `52` | 左侧 `3px` 朱红竖条；进度轨位于 `top+35..38`（高 `3px`）；取消按钮高 `26` |
 | 横幅 `Banner`（可选） | 状态条/搜索行下 | 最小高 `36`，上限 `150`；左侧 `3px` 语义色条 + 58px 标签列；右侧关闭热区 `22×20` |
@@ -162,18 +162,19 @@
 ### 4.6 设置抽屉（`Drawer`）
 
 - 宽度 `min(346, W * 0.88)`，头部高 `48`，主体水平内边距 `18`。
-- 自顶向下：`01 登录态 Cookie`（标签行右侧 `扫码按钮`；编辑框高 84 + 提示；扫码激活时提示下方追加二维码块）→ `02 音质档位`（Combo 高 34 + 提示）→ `03 界面字体`（Combo 高 34 + 提示）→ `04 运行时目录`（只读等宽框）→ 按钮行（`保存设置` 56% / `清理缓存` 44%，间距 10，高 34）→ 保存状态文本。
+- 自顶向下：`01 登录态 Cookie`（标签行右侧 `扫码按钮`；编辑框高 84 + 提示；扫码激活时提示下方追加二维码块）→ `02 音质档位`（Combo 高 34 + 提示）→ `03 界面字体`（Combo 高 34 + 提示）→ `04  运行时目录`（标签 + 只读等宽路径框 + 下方数据目录提示行，见下）→ 按钮行（`保存设置` 56% / `清理缓存` 44%，间距 10，高 34）→ 保存状态文本。
+- 运行时数据目录块（`04  运行时目录`）：标签左对齐 `11.5px / 700` `Pal::TextPrimary`；其下只读等宽框 `rDataBox`（圆角 `2`、底 `Pal::InputWell`、`1px` `Pal::Border`，高 `max(30, 文本高 + 14)`，文本 `10.5px / 400` 等宽 `Consolas` `Pal::TextSecondary`，左右内边距 `9`、上下 `7`，不可编辑也不参与命中测试）；框下提示行 `rDataNote`（提示为空时不占位，高 `max(14, 文本高)`，`10.5px / 400` 单行省略 + 垂直居中，默认 `Pal::TextTertiary`，**不可写时改 `Pal::Danger`**）。提示与模式在插件创建时计算一次并写日志 `event=data-dir mode=<override|installed|repo> writable=<0|1> warn=<0|1> pathHex=<hex> noteHex=<hex>`（UTF-8 hex，不落明文路径）。四种提示文案：不可写 `目录不可写：登录态、缓存与日志可能无法保存`（`warn=1`）；`override`（`NETMUSIC_DATA_DIR` 生效）`由 NETMUSIC_DATA_DIR 指定（测试/自定义）`；`installed`（安装/分发版，数据目录 `%LOCALAPPDATA%\NetmusicVST`）`安装版默认数据目录（含明文登录态，请勿分享）`；`repo`（开发构建，仓库 `.runtime`）`开发构建：仓库 .runtime 目录`。
 - 扫码登录按钮（`WQrLogin`）：位于 `01 登录态 Cookie` 标签行右侧，高 22、宽 ≥72；次级按钮态（`Bg` 底 + `BorderStrong` 1px 框，悬停 `Elevated` + `Accent` 框 + `TextPrimary` 字，按下 `+1px`）。文案：`Idle` 为 `扫码登录`，`Loading` 为 `获取中…`（禁用态 `TextTertiary`，不响应点击），其它激活状态为 `刷新二维码`。点击触发 `StartQrLogin()`（后台线程取 `unikey` 并每 2s 轮询），日志 `event=qr-start`。
 - 扫码登录块（仅 `qrState != Idle` 时占位）：`Waiting` / `Scanned` 且二维码可用时显示 `144×144` 白底方框（`#FFFFFF` 底 + `BorderStrong` 1px 框 + 4 模块静区 + `#0C0C0D` 深色模块，与右侧 12px 间距文案列并排）；`Loading` / `Expired` / `Confirmed` / `Error` 或编码失败时不显示方框，只占一块状态文案（`rQrStatus`：状态标题 + 说明）。状态标题语义色：等待 `TextPrimary`、已扫码 `Accent`、成功 `Success`、过期 `Warning`、失败 `Danger`、加载中 `TextSecondary`；说明统一 `10.5px / 400` `TextSecondary`，块高度随文案撑开抽屉滚动高度。
   - 状态文案：`Loading`「正在获取登录二维码…」；`Waiting`「请扫码登录」+ 用 App 扫一扫并在手机确认的说明；`Scanned`「已扫码，请在手机上确认」；`Confirmed`「扫码登录成功」+ 已保存到 `config.json`；`Expired`「二维码已过期」；`Error`「获取二维码失败」+ 服务端/风控原因（如 8821 行为验证、-462 环境风险）。
-  - 确认成功：写入 `config.cookie` → 保存 `.runtime/config.json` → Cookie 编辑框与顶栏「已设置登录态」同步更新；保存状态行显示 `扫码登录成功 · 已保存登录态`（`Success`），日志 `event=qr-login ok=1`。
+  - 确认成功：写入 `config.cookie` → 保存到运行时数据目录的 `config.json`（开发构建为仓库 `.runtime`，安装版为 `%LOCALAPPDATA%\NetmusicVST`）→ Cookie 编辑框与顶栏「已设置登录态」同步更新；保存状态行显示 `扫码登录成功 · 已保存登录态`（`Success`），日志 `event=qr-login ok=1`。
 - 抽屉布局与滚动：QR 状态变化与抽屉开关先 `layoutDirty = true` → `EnsureLayout()` → `UpdateChildren()`（避免 D2D 色块与原生子窗口错位），关闭抽屉重置 QR 状态并重算布局；原生子控件（Cookie `EDIT`、关闭态 `ComboBox`、URL `EDIT`）上的 `WM_MOUSEWHEEL` 在抽屉打开时转发给抽屉滚动（展开的 ComboBox 仍优先滚列表），滚动变化记录 `event=drawer-scroll y=<n> max=<n>`。
 - 子控件完整可见才显示：抽屉打开且滑入动画结束后，原生子控件（Cookie EDIT、关闭态 ComboBox）仅当其完整矩形（扣除 `drawerScroll` 后）位于抽屉主体 `[rDrawerHeader.bottom, H]` 内时才以原生窗口显示；部分露出时隐藏原生控件、改由 D2D 在 `bodyClip` 内绘制预览，因此任何滚动位置下抽屉头部与「关闭」按钮都不会被遮挡、始终可点。抽屉内次级按钮与「改用粘贴 Cookie」引导按钮的命中测试同样要求完整位于该区间（部分被裁或落在窗口外不可点）。隐藏/收起当前持焦的抽屉子控件时把焦点交还插件内：解析页聚焦链接 EDIT，否则聚焦宿主子窗口（`ReturnDrawerFocusToPlugin`），关闭抽屉后 `GetFocus()` 仍在插件子窗口内。
 - 内容超出窗口高度时支持鼠标滚轮滚动，右侧显示 `3px` 滑块。关闭抽屉会取消并重置扫码流程（日志 `event=qr-cancel`）。
 
 ### 4.7 界面缩放（`config.zoom`）
 
-- 范围 `80–150`（整数百分比，步进 `10`，默认 `100`），保存在 `.runtime\config.json` 的 `"zoom"` 字段；非法值回退 `100`。
+- 范围 `80–150`（整数百分比，步进 `10`，默认 `100`），保存在运行时数据目录的 `config.json` 的 `"zoom"` 字段；非法值回退 `100`。
 - 有效缩放系数 `scale = (dpi / 96) × (zoom / 100)`，统一作用于：布局 `W/H = px / scale`、鼠标坐标换算 `px / scale`、`MoveDip` 原生控件定位与尺寸、`HFONT` 字号（`MulDiv(sizeDip, EffDpi, 96)`）、D2D 渲染目标 `SetDpi(EffDpi)`、Combo 行高与 EDIT 内边距。
 - 顶栏控件（`rZoomOut` / `rZoomValue` / `rZoomIn`）：悬停/按下沿用次级按钮态（`Elevated` / `Surface` + 按下 `+1px`）；到达边界（`80%`/`150%`）时对应按钮文字降为 `TextTertiary` 且不响应点击。
 - 点击即时生效（`ApplyZoom`：重算 `SyncScale` → `ApplyControlMetrics` → `ApplyFonts` → `EnsureLayout` → `UpdateChildren` → 重绘），footer 提示 `界面缩放 N%`，日志 `event=zoom value=<N> layout=<W>x<H> px=<pxW>x<pxH>`；保存失败回退并显示错误横幅。
@@ -277,7 +278,7 @@
 - 激活态（解析成功且缓存文件存在）提供两种交互：
   - **单击**：`WM_LBUTTONDOWN` 记录按下点并捕获鼠标；`WM_LBUTTONUP` 时位移未超过系统拖动阈值（`SM_CXDRAG` / `SM_CYDRAG`）→ `CopyDropFileToClipboard()` 调用 `Drag::CopyFilesToClipboard` 将缓存音频以 `CF_HDROP` + `Preferred DropEffect = COPY` 写入剪贴板（等价资源管理器「复制文件」，可在 FL Studio 轨道/播放列表 `Ctrl+V` 粘贴）；footer 提示 `已复制音频文件到剪贴板 · 在 FL Studio 轨道按 Ctrl+V 粘贴`，铭牌标签 `COPIED` 显示 1.2s，日志 `event=copy-file ok=1 file=<名>`。
   - **按住拖拽**：`WM_MOUSEMOVE` 位移超过阈值 → 释放捕获并 `StartDrag()` 走 OLE 拖拽（`Drag::DoDragFiles`），数据格式 `CF_HDROP` + `Preferred DropEffect = COPY`。
-  - 两条路径共用 `ValidateDropFile()`：文件必须存在且位于 `.runtime\cache\` 目录内，否则拒绝并横幅提示。
+  - 两条路径共用 `ValidateDropFile()`：文件必须存在且位于运行时数据目录 `cache\` 之内（以 `CacheDir()` 归一路径前缀 + 分隔符边界、大小写不敏感比较；开发构建即仓库 `.runtime\cache`，安装版为 `%LOCALAPPDATA%\NetmusicVST\cache`），否则拒绝并横幅提示。
 - 拖拽期间 `dragging=true`：斜纹加速至 `72 px/s`，铭牌标签变为 `DRAGGING`，底部状态提示同步更新；悬停标签 `CLICK / DRAG`。
 - 宿主动作说明：VST3 与 FL Studio 不提供「直接写入宿主空轨道/Playlist」接口，单击落地为本地剪贴板文件（`CF_HDROP`），不模拟宿主窗口操作。
 
