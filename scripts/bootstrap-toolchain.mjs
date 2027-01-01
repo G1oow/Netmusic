@@ -1,157 +1,771 @@
 #!/usr/bin/env node
-// Reproduces the repo-local toolchain in /.toolchain (gitignored), idempotent.
+// Reproduces the repo-local toolchain in /.toolchain (gitignored), idempotent and self-healing.
 // Nothing is installed outside this repository: no admin rights, no system installers.
-// Sources (2026-12 verified):
-//   - LLVM 23.1.7 win64 (clang-cl/lld-link): NJU GitHub-release mirror (fast in CN; ~18 MB/s)
-//   - xwin 0.10.0 (MSVC CRT + Windows SDK, /winsysroot layout): GitHub releases; packages via Microsoft CDN
-//   - VST3 SDK (public.sdk + pluginterfaces + base): steinbergmedia repos via gh-proxy.org
-// Usage: node scripts/bootstrap-toolchain.mjs
+// All versions, commit pins and archive sha256 values below were verified against the exact URLs.
+// Sources:
+//   - LLVM 23.1.7 win64 (.tar.xz, sha256 matches GitHub attestation): GitHub release via gh-proxy.org
+//   - xwin 0.10.0 (MSVC CRT + Windows SDK, winsysroot layout): GitHub release; packages via Microsoft CDN
+//   - VST3 SDK 3.8.1 (public.sdk + base + pluginterfaces): steinbergmedia commit archives via gh-proxy.org
+//   - ONNX Runtime 1.22.0: NuGet flatcontainer
+//   - Models: Beat This! small (code and weights MIT) and S-KEY (code MIT; weights non-commercial research ONLY)
+// Usage:
+//   node scripts/bootstrap-toolchain.mjs [--self-test]
+// Env overrides (useful for isolated tests / cross-volume cache runs):
+//   NETMUSIC_TOOLCHAIN_DIR, NETMUSIC_TOOLCHAIN_CACHE_DIR
+import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-// Windows system proxy (curl.exe ignores the WinINET settings that PowerShell honours).
-function systemProxy() {
-  if (process.env.HTTPS_PROXY || process.env.HTTP_PROXY) return process.env.HTTPS_PROXY || process.env.HTTP_PROXY;
-  if (process.platform !== 'win32') return '';
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const DEFAULT_TC_DIR = path.join(repo, '.toolchain');
+export const DEFAULT_CACHE_DIR = path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'netmusic-toolchain-cache');
+
+export const GH_PROXY = 'https://gh-proxy.org/';
+export const LLVM_VERSION = '23.1.7';
+export const LLVM_URL = `${GH_PROXY}https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang%2Bllvm-23.1.7-x86_64-pc-windows-msvc.tar.xz`;
+export const LLVM_SHA256 = '3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0';
+
+export const XWIN_VERSION = '0.10.0';
+export const XWIN_URL = `https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VERSION}/xwin-${XWIN_VERSION}-x86_64-pc-windows-msvc.tar.gz`;
+export const XWIN_SHA256 = '96e83665ef5c1406aabd0be603a8d08e67e604f36fda630b6807ee948a614e26';
+export const XWIN_MARKER = '.netmusic-xwin-complete.json';
+export const VST3_MARKER = '.netmusic-vst3-pins.json';
+
+// Target subdirectories relative to <toolchain>/vst3sdk (no repeated vst3sdk prefix).
+export const VST3_REPOS = {
+  vst3_public_sdk: 'public.sdk',
+  vst3_base: 'base',
+  vst3_pluginterfaces: 'pluginterfaces',
+};
+export const VST3_PINS = {
+  vst3_public_sdk: { commit: '586dc5e6c8012c3e4b01c79389375cbe96bdb1da', sha256: '71319491b771068b8e2c5374c22830a339677e9d54c4cd33af4a0aa210e4c838' },
+  vst3_base: { commit: 'fcf9da0bd27a16f7f03773a3a39822f28f5c8477', sha256: '3753d45a79b5e324c2843d74a18c8f1117fe0b1118fa9312658aecf6360ec603' },
+  vst3_pluginterfaces: { commit: '4f547e8e102b47de4a8b8aaf343c73b700786372', sha256: 'ee70777eebb8450fc04fae2a6dd452f723d12bfb8222af443b8c1f8a9259089a' },
+};
+
+export const ORT_VERSION = '1.22.0';
+export const ORT_URL = `https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg`;
+export const ORT_SHA256 = 'd571e63a2329baacb713f441e65ad75284de354db6e1ac435fe4bebbb417986a';
+
+const BEAT_THIS_HF_REV = '0d66b58ee1b3b42ec5e82334949626295f3ed82b';
+const SKEY_HF_REV = '9d90d2a9ff6679df1d64000f4fa750643f247643';
+// Beat This! is MIT for both code and weights; S-KEY code is MIT but its weights allow non-commercial research only.
+export const MODELS = [
+  {
+    name: 'beat_this_small0.onnx',
+    url: `https://huggingface.co/nilsbc/beat-this-onnx/resolve/${BEAT_THIS_HF_REV}/beat_this_small0.onnx`,
+    sha256: '53fda6e96afae7f44d898fa5f020272eda967a92839306bf7a3d0898fb8a0d9a',
+    licenseNote: '代码与权重均为 MIT',
+  },
+  {
+    name: 'skey.onnx',
+    url: `https://huggingface.co/musetric/skey-onnx/resolve/${SKEY_HF_REV}/skey.onnx`,
+    sha256: '5113c1378c1007c8559fcb767593366ba9794397b060535eb80a113db50530fc',
+    licenseNote: '代码 MIT；权重仅限非商业研究，禁止商业分发',
+  },
+];
+export const BEAT_THIS_LICENSE_REL = path.join('licenses', 'beat-this-LICENSE.txt');
+export const BEAT_THIS_LICENSE_URL = `https://huggingface.co/nilsbc/beat-this-onnx/resolve/${BEAT_THIS_HF_REV}/LICENSE`;
+export const BEAT_THIS_LICENSE_SHA256 = '909ab6549794a18e9bb243aacfadda4a5f308436fc2846f350755c53c4f06ae1';
+
+const LLVM_KEY_FILES = ['bin/clang-cl.exe', 'bin/lld-link.exe'];
+const ORT_KEY_FILES = ['bin/onnxruntime.dll', 'include/onnxruntime_c_api.h', 'LICENSE'];
+const VST3_KEY_FILES = {
+  vst3_public_sdk: ['source/vst/vstsinglecomponenteffect.cpp', 'source/vst/vstsinglecomponenteffect.h', 'source/main/pluginfactory.cpp', 'source/main/dllmain.cpp'],
+  vst3_base: ['source/fobject.cpp', 'source/fobject.h', 'thread/source/fcondition.cpp', 'thread/include/fcondition.h'],
+  vst3_pluginterfaces: ['base/funknown.h', 'base/funknown.cpp', 'vst/ivstcomponent.h'],
+};
+const STAGING_PREFIX = '_bootstrap_tmp_';
+const COMPONENT_NAMES = new Set(['llvm', 'xwin', 'vst3', 'onnxruntime', 'models']);
+
+function normalizeProxy(value) {
+  const v = String(value || '').trim();
+  if (!v) return '';
+  return v.includes('://') ? v : `http://${v}`;
+}
+
+// Windows curl.exe ignores WinINET proxy settings, so pass the resolved proxy explicitly.
+export function systemProxy({ env = process.env, platform = process.platform, queryReg } = {}) {
+  const envProxy = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy;
+  if (envProxy && String(envProxy).trim()) return normalizeProxy(envProxy);
+  if (platform !== 'win32') return '';
   try {
-    const q = spawnSync('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], { encoding: 'utf8' });
-    const out = q.stdout || '';
+    const out = queryReg
+      ? queryReg()
+      : spawnSync('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], { encoding: 'utf8', timeout: 5000 }).stdout || '';
     const enable = /ProxyEnable\s+REG_DWORD\s+0x([0-9a-fA-F]+)/.exec(out);
-    const server = /ProxyServer\s+REG_SZ\s+(\S+)/.exec(out);
-    if (enable && parseInt(enable[1], 16) !== 0 && server)
-      return server[1].includes('://') ? server[1] : `http://${server[1]}`;
-  } catch {}
-  return '';
+    const server = /ProxyServer\s+REG_SZ\s+([^\r\n]+)/.exec(out);
+    if (!enable || parseInt(enable[1], 16) === 0 || !server) return '';
+    const raw = server[1].trim();
+    const perProto = /(?:^|;)\s*https=([^;]+)/i.exec(raw) || /(?:^|;)\s*http=([^;]+)/i.exec(raw);
+    return normalizeProxy(perProto ? perProto[1] : raw);
+  } catch {
+    return '';
+  }
 }
-function sha256File(file) {
-  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+
+export function isNonEmptyFile(file) {
+  try {
+    const st = fs.statSync(file);
+    return st.isFile() && st.size > 0;
+  } catch {
+    return false;
+  }
 }
-function download(url, to, proxy = '') {
-  if (fs.existsSync(to) && fs.statSync(to).size > 0) { console.log(`  [cached] ${path.basename(to)}`); return; }
-  console.log(`  [download] ${url}`);
-  const args = ['-sSL', '--retry', '3', '-o', to];
+
+export function sha256File(file) {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(4 * 1024 * 1024);
+    let read;
+    while ((read = fs.readSync(fd, buf, 0, buf.length, null)) > 0) hash.update(buf.subarray(0, read));
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
+}
+
+function hasAllFiles(root, relPaths) {
+  return relPaths.every((rel) => isNonEmptyFile(path.join(root, ...rel.split('/'))));
+}
+
+function listSubdirs(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+  } catch {
+    return [];
+  }
+}
+
+export function curlDownloadArgs(url, partPath, proxy = '') {
+  const args = [
+    '--fail', '--location', '--silent', '--show-error',
+    '--retry', '3', '--retry-delay', '2', '--connect-timeout', '20', '--max-time', '3600',
+    '--output', partPath,
+  ];
   if (proxy) args.push('--proxy', proxy);
   args.push(url);
+  return args;
+}
+
+function formatCommand(exe, args) {
+  const shown = [];
+  for (let i = 0; i < args.length; i++) {
+    shown.push(args[i]);
+    if (args[i] === '--proxy' && i + 1 < args.length) {
+      shown.push('<proxy>');
+      i++;
+    }
+  }
+  return `${exe} ${shown.join(' ')}`;
+}
+
+export function run(exe, args, { cwd = repo, timeoutMs = 60 * 60 * 1000 } = {}) {
+  // Always pass an argument array to spawnSync (no shell string concatenation).
+  const r = spawnSync(exe, args, { cwd, stdio: 'inherit', timeout: timeoutMs });
+  if (r.error) throw new Error(`${formatCommand(exe, args)} -> ${r.error.message}`);
+  if (r.status !== 0) throw new Error(`${formatCommand(exe, args)} -> exit ${r.status}${r.signal ? ` signal ${r.signal}` : ''}`);
+}
+
+function defaultCurlRunner(args) {
   run('curl.exe', args);
 }
 
-const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const tc = path.join(repo, '.toolchain');
-const cache = path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'netmusic-toolchain-cache');
-fs.mkdirSync(tc, { recursive: true });
-fs.mkdirSync(cache, { recursive: true });
+// Verified download into cache: bad/empty cache is removed BEFORE re-downloading, and curl writes .part
+// first with strict failure flags. Only a non-empty sha256-verified .part is renamed to the cache file.
+export function ensureCachedFile({
+  url, filePath, sha256, proxy = '', curlRunner = defaultCurlRunner,
+  log = (msg) => console.log(msg), maxAttempts = 2,
+}) {
+  const expected = String(sha256 || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(expected)) throw new Error(`invalid expected sha256 for ${url}`);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
 
-const LLVM_URL = 'https://mirrors.nju.edu.cn/github-release/llvm/llvm-project/LLVM%2023.1.7/clang%2Bllvm-23.1.7-x86_64-pc-windows-msvc.tar.xz';
-const XWIN_URL = 'https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-pc-windows-msvc.tar.gz';
-const GH_PROXY = 'https://gh-proxy.org/';
-const VST3_REPOS = { vst3_public_sdk: 'vst3sdk/public.sdk', vst3_base: 'vst3sdk/base', vst3_pluginterfaces: 'vst3sdk/pluginterfaces' };
+  if (fs.existsSync(filePath)) {
+    const good = isNonEmptyFile(filePath) && sha256File(filePath) === expected;
+    if (good) {
+      log(`  [cached] ${path.basename(filePath)}`);
+      return { filePath, fromCache: true, downloaded: false, attempts: 0 };
+    }
+    log(`  [cache-invalid] removing bad cached file ${path.basename(filePath)}`);
+    fs.rmSync(filePath, { recursive: true, force: true });
+    if (fs.existsSync(filePath)) throw new Error(`failed to remove invalid cached file ${filePath}`);
+  }
 
-function run(exe, args) {
-  const r = spawnSync(exe, args, { cwd: repo, stdio: 'inherit' });
-  if (r.status !== 0) throw new Error(`${exe} ${args.join(' ')} -> exit ${r.status}`);
+  let lastReason = '';
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const part = `${filePath}.part`;
+    fs.rmSync(part, { recursive: true, force: true });
+    log(`  [download] ${url}${maxAttempts > 1 && attempt > 1 ? ` (attempt ${attempt}/${maxAttempts})` : ''}`);
+    try {
+      curlRunner(curlDownloadArgs(url, part, proxy));
+    } catch (err) {
+      lastReason = err.message;
+      fs.rmSync(part, { force: true });
+      continue;
+    }
+    if (!isNonEmptyFile(part)) {
+      lastReason = 'downloaded .part is missing or empty';
+      fs.rmSync(part, { force: true });
+      continue;
+    }
+    const actual = sha256File(part);
+    if (actual !== expected) {
+      lastReason = `sha256 mismatch for downloaded part: expected ${expected}, got ${actual}`;
+      log(`  [hash-mismatch] ${lastReason}`);
+      fs.rmSync(part, { force: true });
+      continue;
+    }
+    fs.rmSync(filePath, { force: true });
+    fs.renameSync(part, filePath);
+    log(`  [verified] ${path.basename(filePath)}`);
+    return { filePath, fromCache: false, downloaded: true, attempts: attempt };
+  }
+  fs.rmSync(`${filePath}.part`, { force: true });
+  throw new Error(`failed to fetch valid file for ${url} after ${maxAttempts} attempt(s): ${lastReason}`);
 }
+
+function volumeRootOf(p) {
+  return path.parse(path.resolve(p)).root.toLowerCase();
+}
+
+export function assertSameVolume(a, b) {
+  if (volumeRootOf(a) !== volumeRootOf(b)) {
+    throw new Error(`refusing cross-volume rename between ${volumeRootOf(a)} and ${volumeRootOf(b)}`);
+  }
+}
+
+function rmTree(target) {
+  fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+}
+
+export function cleanStaleTempDirs(tc) {
+  fs.mkdirSync(tc, { recursive: true });
+  for (const entry of fs.readdirSync(tc, { withFileTypes: true })) {
+    const full = path.join(tc, entry.name);
+    if (entry.name.startsWith(STAGING_PREFIX)) rmTree(full);
+    else if (/\.bak-\d+-\d+$/.test(entry.name)) rmTree(full);
+  }
+}
+
+// Atomically swap a staged directory (already on the same volume as destDir) into place.
+export function placeDirectoryAtomic(stagedDir, destDir) {
+  assertSameVolume(stagedDir, destDir);
+  const parent = path.dirname(destDir);
+  fs.mkdirSync(parent, { recursive: true });
+  const backup = path.join(parent, `${path.basename(destDir)}.bak-${process.pid}-${Date.now()}`);
+  const hadDest = fs.existsSync(destDir);
+  if (hadDest) fs.renameSync(destDir, backup);
+  try {
+    fs.renameSync(stagedDir, destDir);
+  } catch (err) {
+    if (hadDest && fs.existsSync(backup) && !fs.existsSync(destDir)) fs.renameSync(backup, destDir);
+    throw err;
+  }
+  if (hadDest && fs.existsSync(backup)) rmTree(backup);
+}
+
+function copyFileAtomic(src, dest) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const tmp = `${dest}.tmp-${process.pid}-${Date.now()}`;
+  assertSameVolume(tmp, dest);
+  try {
+    fs.copyFileSync(src, tmp);
+    try {
+      fs.renameSync(tmp, dest);
+    } catch {
+      fs.rmSync(dest, { force: true });
+      fs.renameSync(tmp, dest);
+    }
+  } finally {
+    if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+  }
+}
+
 function extract(archive, dest) {
   fs.mkdirSync(dest, { recursive: true });
   run('tar.exe', ['-xf', archive, '-C', dest]);
 }
 
-// 1) LLVM --------------------------------------------------------------------
-const clangCl = path.join(tc, 'llvm', 'bin', 'clang-cl.exe');
-if (!fs.existsSync(clangCl)) {
-  console.log('[toolchain] LLVM (clang-cl + lld)');
-  const archive = path.join(cache, 'llvm.tar.xz');
-  download(LLVM_URL, archive);
-  const tmp = path.join(tc, '_llvm_tmp');
-  fs.rmSync(tmp, { recursive: true, force: true });
-  extract(archive, tmp);
-  const inner = fs.readdirSync(tmp, { withFileTypes: true }).find((e) => e.isDirectory());
-  fs.rmSync(path.join(tc, 'llvm'), { recursive: true, force: true });
-  fs.renameSync(path.join(tmp, inner.name), path.join(tc, 'llvm'));
-  fs.rmSync(tmp, { recursive: true, force: true });
-} else console.log('[toolchain] LLVM already present');
-
-// 2) xwin splat (MSVC CRT + Windows SDK) --------------------------------------
-const xwinOut = path.join(tc, 'xwin');
-if (!fs.existsSync(path.join(xwinOut, 'VC', 'Tools', 'MSVC'))) {
-  console.log('[toolchain] xwin splat');
-  const archive = path.join(cache, 'xwin.tar.gz');
-  download(XWIN_URL, archive);
-  const bin = path.join(tc, 'xwin-bin');
-  fs.rmSync(bin, { recursive: true, force: true });
-  extract(archive, bin);
-  const dir = fs.readdirSync(bin).map((n) => path.join(bin, n)).find((p) => fs.existsSync(path.join(p, 'xwin.exe')));
-  run(path.join(dir, 'xwin.exe'), [
-    '--accept-license', '--cache-dir', path.join(cache, 'xwin-cache'), '--arch', 'x86_64', 'splat',
-    '--output', xwinOut, '--use-winsysroot-style', '--preserve-ms-arch-notation', '--disable-symlinks',
-  ]);
-} else console.log('[toolchain] xwin already present');
-
-// 3) VST3 SDK (public.sdk + base + pluginterfaces in one include root) --------
-const sdkRoot = path.join(tc, 'vst3sdk');
-if (!fs.existsSync(path.join(sdkRoot, 'public.sdk', 'source'))) {
-  console.log('[toolchain] VST3 SDK');
-  for (const [repoName, subdir] of Object.entries(VST3_REPOS)) {
-    const archive = path.join(cache, `${repoName}.tar.gz`);
-    download(`${GH_PROXY}https://github.com/steinbergmedia/${repoName}/archive/refs/heads/master.tar.gz`, archive);
-    const tmp = path.join(cache, `_x_${repoName}`);
-    fs.rmSync(tmp, { recursive: true, force: true });
-    extract(archive, tmp);
-    const inner = fs.readdirSync(tmp).map((n) => path.join(tmp, n)).find((p) => fs.statSync(p).isDirectory());
-    const dest = path.join(sdkRoot, subdir);
-    fs.rmSync(dest, { recursive: true, force: true });
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.renameSync(inner, dest);
-  }
-} else console.log('[toolchain] VST3 SDK already present');
-
-// 4) ONNX Runtime 1.22.0 (MIT, x64) -------------------------------------------
-const ORT_VERSION = '1.22.0';
-const ortDir = path.join(tc, 'onnxruntime');
-if (!fs.existsSync(path.join(ortDir, 'bin', 'onnxruntime.dll'))) {
-  console.log('[toolchain] ONNX Runtime');
-  const nupkg = path.join(cache, `microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg`);
-  download(`https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg`, nupkg);
-  const tmp = path.join(tc, '_ort_tmp');
-  fs.rmSync(tmp, { recursive: true, force: true });
-  extract(nupkg, tmp);
-  fs.rmSync(ortDir, { recursive: true, force: true });
-  fs.mkdirSync(path.join(ortDir, 'bin'), { recursive: true });
-  fs.cpSync(path.join(tmp, 'build', 'native', 'include'), path.join(ortDir, 'include'), { recursive: true });
-  fs.copyFileSync(path.join(tmp, 'runtimes', 'win-x64', 'native', 'onnxruntime.dll'), path.join(ortDir, 'bin', 'onnxruntime.dll'));
-  for (const f of ['LICENSE', 'ThirdPartyNotices.txt']) {
-    if (fs.existsSync(path.join(tmp, f))) fs.copyFileSync(path.join(tmp, f), path.join(ortDir, f));
-  }
-  fs.rmSync(tmp, { recursive: true, force: true });
-} else console.log('[toolchain] ONNX Runtime already present');
-
-// 5) Models: Beat This! small (BPM, MIT weights) + S-KEY (key, non-commercial weights) ---
-const modelsDir = path.join(tc, 'models');
-fs.mkdirSync(modelsDir, { recursive: true });
-const MODELS = [
-  {
-    name: 'beat_this_small0.onnx',
-    url: 'https://huggingface.co/nilsbc/beat-this-onnx/resolve/main/beat_this_small0.onnx',
-    sha256: '53fda6e96afae7f44d898fa5f020272eda967a92839306bf7a3d0898fb8a0d9a',
-  },
-  {
-    name: 'skey.onnx',
-    url: 'https://huggingface.co/musetric/skey-onnx/resolve/main/skey.onnx',
-    sha256: '5113c1378c1007c8559fcb767593366ba9794397b060535eb80a113db50530fc',
-  },
-];
-const modelProxy = systemProxy();
-for (const model of MODELS) {
-  const dest = path.join(modelsDir, model.name);
-  if (fs.existsSync(dest) && sha256File(dest) === model.sha256) { console.log(`  [cached] ${model.name}`); continue; }
-  const cached = path.join(cache, 'models', model.name);
-  if (!fs.existsSync(cached) || sha256File(cached) !== model.sha256) download(model.url, cached, modelProxy);
-  const actual = sha256File(cached);
-  if (actual !== model.sha256) throw new Error(`sha256 mismatch for ${model.name}: ${actual}`);
-  fs.copyFileSync(cached, dest);
-  console.log(`  [model] ${model.name}`);
+function findSingleTopDir(extractDir) {
+  const dirs = fs.readdirSync(extractDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(extractDir, e.name));
+  if (dirs.length !== 1) throw new Error(`expected exactly one top-level directory in ${extractDir}, found ${dirs.length}`);
+  return dirs[0];
 }
 
-console.log('[toolchain] done — run: node scripts/build.mjs');
+export function isLlvmComplete(root) {
+  return hasAllFiles(root, LLVM_KEY_FILES);
+}
+
+export function isOrtComplete(root) {
+  return hasAllFiles(root, ORT_KEY_FILES);
+}
+
+function vst3ExpectedPins() {
+  return Object.fromEntries(Object.entries(VST3_PINS).map(([name, p]) => [name, { commit: p.commit, sha256: p.sha256 }]));
+}
+
+function writeVst3Marker(sdkRoot) {
+  fs.writeFileSync(path.join(sdkRoot, VST3_MARKER), JSON.stringify({
+    markerVersion: 1, repos: vst3ExpectedPins(),
+  }, null, 2) + '\n', 'utf8');
+}
+
+export function isVst3Complete(sdkRoot) {
+  const filesOk = Object.entries(VST3_REPOS).every(([repoName, subdir]) =>
+    hasAllFiles(path.join(sdkRoot, subdir), VST3_KEY_FILES[repoName]));
+  if (!filesOk) return false;
+  const markerPath = path.join(sdkRoot, VST3_MARKER);
+  if (!isNonEmptyFile(markerPath)) return false;
+  try {
+    if (fs.statSync(markerPath).size > 16384) return false;
+    const m = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+    const expected = vst3ExpectedPins();
+    return !!m && m.markerVersion === 1 && Object.entries(expected).every(([name, p]) =>
+      m.repos && m.repos[name] && m.repos[name].commit === p.commit && m.repos[name].sha256 === p.sha256);
+  } catch {
+    return false;
+  }
+}
+
+export function vst3TargetPaths(tcRoot) {
+  const sdkRoot = path.join(tcRoot, 'vst3sdk');
+  return Object.fromEntries(Object.entries(VST3_REPOS).map(([name, sub]) => [name, path.join(sdkRoot, sub)]));
+}
+
+export function xwinKeyFilesExist(root) {
+  const msvcRoot = path.join(root, 'VC', 'Tools', 'MSVC');
+  const msvcOk = listSubdirs(msvcRoot).some((v) => hasAllFiles(path.join(msvcRoot, v), [
+    'include/iostream', 'lib/x64/msvcrt.lib', 'lib/x64/vcruntime.lib',
+  ]));
+  if (!msvcOk) return false;
+  const kitsRoot = path.join(root, 'Windows Kits', '10');
+  const includeRoot = path.join(kitsRoot, 'Include');
+  const libRoot = path.join(kitsRoot, 'Lib');
+  return listSubdirs(includeRoot).some((v) => listSubdirs(libRoot).includes(v) && hasAllFiles(path.join(includeRoot, v), [
+    'um/windows.h', 'ucrt/corecrt.h',
+  ]) && hasAllFiles(path.join(libRoot, v), [
+    'um/x64/kernel32.lib', 'ucrt/x64/ucrt.lib',
+  ]));
+}
+
+function writeXwinMarker(root) {
+  fs.writeFileSync(path.join(root, XWIN_MARKER), JSON.stringify({
+    markerVersion: 1, xwinVersion: XWIN_VERSION, layout: 'winsysroot', archiveSha256: XWIN_SHA256,
+  }, null, 2) + '\n', 'utf8');
+}
+
+export function isXwinComplete(root) {
+  if (!xwinKeyFilesExist(root)) return false;
+  const markerPath = path.join(root, XWIN_MARKER);
+  if (!isNonEmptyFile(markerPath)) return false;
+  try {
+    if (fs.statSync(markerPath).size > 16384) return false;
+    const m = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+    return m && m.markerVersion === 1 && m.xwinVersion === XWIN_VERSION && m.layout === 'winsysroot' && m.archiveSha256 === XWIN_SHA256;
+  } catch {
+    return false;
+  }
+}
+
+export function vst3ArchiveUrl(repoName) {
+  const pin = VST3_PINS[repoName];
+  if (!pin) throw new Error(`unknown VST3 repo ${repoName}`);
+  return `${GH_PROXY}https://github.com/steinbergmedia/${repoName}/archive/${pin.commit}.tar.gz`;
+}
+
+// Descriptors for every URL this bootstrap can download (used by --self-test to verify proxy parity).
+export function allDownloadUrls() {
+  return [
+    { kind: 'llvm', url: LLVM_URL },
+    { kind: 'xwin', url: XWIN_URL },
+    ...Object.keys(VST3_REPOS).map((name) => ({ kind: `vst3:${name}`, url: vst3ArchiveUrl(name) })),
+    { kind: 'onnxruntime', url: ORT_URL },
+    ...MODELS.map((m) => ({ kind: `model:${m.name}`, url: m.url })),
+    { kind: 'beat-this-license', url: BEAT_THIS_LICENSE_URL },
+  ];
+}
+
+export function bootstrap(options = {}) {
+  const tc = path.resolve(options.tc || process.env.NETMUSIC_TOOLCHAIN_DIR || DEFAULT_TC_DIR);
+  const cache = path.resolve(options.cache || process.env.NETMUSIC_TOOLCHAIN_CACHE_DIR || DEFAULT_CACHE_DIR);
+  const proxy = options.proxy !== undefined ? options.proxy : systemProxy();
+  const curlRunner = options.curlRunner || defaultCurlRunner;
+  const log = options.log || ((msg) => console.log(msg));
+  const components = options.components ? new Set(options.components) : new Set(COMPONENT_NAMES);
+  for (const c of components) if (!COMPONENT_NAMES.has(c)) throw new Error(`unknown bootstrap component: ${c}`);
+
+  // Ensure the destination root is a real directory before computing staging paths on its volume.
+  fs.mkdirSync(tc, { recursive: true });
+  fs.mkdirSync(cache, { recursive: true });
+  cleanStaleTempDirs(tc);
+  const stagingRoot = fs.mkdtempSync(path.join(tc, STAGING_PREFIX));
+  assertSameVolume(stagingRoot, tc);
+  log(`[toolchain] staging=${stagingRoot} cache=${cache} proxy=${proxy ? 'configured' : 'none'}`);
+
+  try {
+    if (components.has('llvm')) {
+      const llvmDir = path.join(tc, 'llvm');
+      if (isLlvmComplete(llvmDir)) {
+        log('[toolchain] LLVM already complete');
+      } else {
+        log('[toolchain] LLVM (clang-cl + lld)');
+        const archive = path.join(cache, `llvm-${LLVM_VERSION}.tar.xz`);
+        ensureCachedFile({ url: LLVM_URL, filePath: archive, sha256: LLVM_SHA256, proxy, curlRunner, log });
+        const extractDir = path.join(stagingRoot, 'llvm-extract');
+        extract(archive, extractDir);
+        const inner = findSingleTopDir(extractDir);
+        if (!isLlvmComplete(inner)) throw new Error('extracted LLVM archive is missing key binaries');
+        placeDirectoryAtomic(inner, llvmDir);
+        if (!isLlvmComplete(llvmDir)) throw new Error('LLVM placement failed completeness check');
+      }
+    }
+
+    if (components.has('xwin')) {
+      const xwinOut = path.join(tc, 'xwin');
+      if (isXwinComplete(xwinOut)) {
+        log('[toolchain] xwin already complete');
+      } else {
+        log('[toolchain] xwin splat');
+        const archive = path.join(cache, `xwin-${XWIN_VERSION}.tar.gz`);
+        ensureCachedFile({ url: XWIN_URL, filePath: archive, sha256: XWIN_SHA256, proxy, curlRunner, log });
+        const binExtract = path.join(stagingRoot, 'xwin-bin');
+        extract(archive, binExtract);
+        const inner = findSingleTopDir(binExtract);
+        const xwinExe = path.join(inner, 'xwin.exe');
+        if (!isNonEmptyFile(xwinExe)) throw new Error(`xwin.exe not found in archive at ${xwinExe}`);
+        const stagedOut = path.join(stagingRoot, 'xwin-out');
+        run(xwinExe, [
+          // xwin moves unpacked files from its cache into --output, so its cache-dir must share the staging volume.
+          '--accept-license', '--cache-dir', path.join(stagingRoot, 'xwin-cache'), '--arch', 'x86_64', 'splat',
+          '--output', stagedOut, '--use-winsysroot-style', '--preserve-ms-arch-notation', '--disable-symlinks',
+        ]);
+        if (!xwinKeyFilesExist(stagedOut)) throw new Error('xwin splat output is missing required MSVC/SDK files');
+        writeXwinMarker(stagedOut);
+        if (!isXwinComplete(stagedOut)) throw new Error('staged xwin failed completion check');
+        placeDirectoryAtomic(stagedOut, xwinOut);
+        if (!isXwinComplete(xwinOut)) throw new Error('xwin placement failed completeness check');
+      }
+    }
+
+    if (components.has('vst3')) {
+      const sdkRoot = path.join(tc, 'vst3sdk');
+      if (isVst3Complete(sdkRoot)) {
+        log('[toolchain] VST3 SDK already complete');
+      } else {
+        log('[toolchain] VST3 SDK');
+        const stagedSdk = path.join(stagingRoot, 'vst3sdk');
+        fs.mkdirSync(stagedSdk, { recursive: true });
+        for (const [repoName, subdir] of Object.entries(VST3_REPOS)) {
+          const pin = VST3_PINS[repoName];
+          const archive = path.join(cache, `${repoName}-${pin.commit.slice(0, 12)}.tar.gz`);
+          ensureCachedFile({ url: vst3ArchiveUrl(repoName), filePath: archive, sha256: pin.sha256, proxy, curlRunner, log });
+          const extractDir = path.join(stagingRoot, `vst3-extract-${repoName}`);
+          extract(archive, extractDir);
+          const inner = findSingleTopDir(extractDir);
+          const dest = path.join(stagedSdk, subdir);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          assertSameVolume(inner, dest);
+          fs.renameSync(inner, dest);
+        }
+        writeVst3Marker(stagedSdk);
+        if (!isVst3Complete(stagedSdk)) throw new Error('staged VST3 SDK failed completeness check');
+        placeDirectoryAtomic(stagedSdk, sdkRoot);
+        if (!isVst3Complete(sdkRoot)) throw new Error('VST3 SDK placement failed completeness check');
+      }
+    }
+
+    if (components.has('onnxruntime')) {
+      const ortDir = path.join(tc, 'onnxruntime');
+      if (isOrtComplete(ortDir)) {
+        log('[toolchain] ONNX Runtime already complete');
+      } else {
+        log('[toolchain] ONNX Runtime');
+        const nupkg = path.join(cache, `microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg`);
+        ensureCachedFile({ url: ORT_URL, filePath: nupkg, sha256: ORT_SHA256, proxy, curlRunner, log });
+        const tmpExtract = path.join(stagingRoot, 'ort-extract');
+        extract(nupkg, tmpExtract);
+        const stagedOrt = path.join(stagingRoot, 'onnxruntime');
+        fs.mkdirSync(path.join(stagedOrt, 'bin'), { recursive: true });
+        fs.cpSync(path.join(tmpExtract, 'build', 'native', 'include'), path.join(stagedOrt, 'include'), { recursive: true });
+        fs.copyFileSync(path.join(tmpExtract, 'runtimes', 'win-x64', 'native', 'onnxruntime.dll'), path.join(stagedOrt, 'bin', 'onnxruntime.dll'));
+        for (const f of ['LICENSE', 'ThirdPartyNotices.txt']) {
+          const src = path.join(tmpExtract, f);
+          if (fs.existsSync(src)) fs.copyFileSync(src, path.join(stagedOrt, f));
+        }
+        if (!isOrtComplete(stagedOrt)) throw new Error('staged ONNX Runtime is missing key files');
+        placeDirectoryAtomic(stagedOrt, ortDir);
+        if (!isOrtComplete(ortDir)) throw new Error('ONNX Runtime placement failed completeness check');
+      }
+    }
+
+    if (components.has('models')) {
+      const modelsDir = path.join(tc, 'models');
+      fs.mkdirSync(modelsDir, { recursive: true });
+      for (const model of MODELS) {
+        const dest = path.join(modelsDir, model.name);
+        if (isNonEmptyFile(dest) && sha256File(dest) === model.sha256) {
+          log(`  [cached] ${model.name}`);
+          continue;
+        }
+        const cached = path.join(cache, 'models', model.name);
+        ensureCachedFile({ url: model.url, filePath: cached, sha256: model.sha256, proxy, curlRunner, log });
+        copyFileAtomic(cached, dest);
+        if (!isNonEmptyFile(dest) || sha256File(dest) !== model.sha256) throw new Error(`installed model failed sha256: ${model.name}`);
+        log(`  [model] ${model.name} (${model.licenseNote})`);
+      }
+      const licDest = path.join(tc, BEAT_THIS_LICENSE_REL);
+      if (!(isNonEmptyFile(licDest) && sha256File(licDest) === BEAT_THIS_LICENSE_SHA256)) {
+        const licCache = path.join(cache, 'licenses', 'beat-this-LICENSE.txt');
+        ensureCachedFile({ url: BEAT_THIS_LICENSE_URL, filePath: licCache, sha256: BEAT_THIS_LICENSE_SHA256, proxy, curlRunner, log });
+        copyFileAtomic(licCache, licDest);
+        if (sha256File(licDest) !== BEAT_THIS_LICENSE_SHA256) throw new Error('Beat This! LICENSE failed sha256 after install');
+      }
+    }
+
+    log('[toolchain] done — run: node scripts/build.mjs');
+  } finally {
+    try { rmTree(stagingRoot); } catch {}
+  }
+}
+
+export function runSelfTest() {
+  let checks = 0;
+  const ok = (cond, msg) => { assert.ok(cond, msg); checks++; };
+  const eq = (a, b, msg) => { assert.deepEqual(a, b, msg); checks++; };
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'netmusic-t15-selftest-'));
+  try {
+    // 1) VST3 path mapping and three-directory completeness.
+    const tcFake = path.join(tmp, 'tc-map');
+    const targets = vst3TargetPaths(tcFake);
+    eq(targets, {
+      vst3_public_sdk: path.join(tcFake, 'vst3sdk', 'public.sdk'),
+      vst3_base: path.join(tcFake, 'vst3sdk', 'base'),
+      vst3_pluginterfaces: path.join(tcFake, 'vst3sdk', 'pluginterfaces'),
+    }, 'VST3 target paths must land directly under .toolchain/vst3sdk');
+    eq(Object.values(VST3_REPOS), ['public.sdk', 'base', 'pluginterfaces']);
+    for (const p of Object.values(targets)) ok(!p.includes(path.join('vst3sdk', 'vst3sdk')), `no nested vst3sdk: ${p}`);
+
+    const sdkFake = path.join(tcFake, 'vst3sdk');
+    for (const [repoName, rels] of Object.entries(VST3_KEY_FILES)) {
+      const sub = VST3_REPOS[repoName];
+      for (const rel of rels) {
+        const f = path.join(sdkFake, sub, ...rel.split('/'));
+        fs.mkdirSync(path.dirname(f), { recursive: true });
+        fs.writeFileSync(f, 'x');
+      }
+    }
+    for (const [repoName, pin] of Object.entries(VST3_PINS)) {
+      ok(/^[0-9a-f]{40}$/.test(pin.commit) && /^[0-9a-f]{64}$/.test(pin.sha256), `${repoName} pinned to commit + sha256`);
+    }
+    ok(!isVst3Complete(sdkFake), 'key files without pin marker rejected (old master snapshot not trusted)');
+    writeVst3Marker(sdkFake);
+    ok(isVst3Complete(sdkFake), 'complete 3-dir VST3 layout with matching pin marker accepted');
+    const wrongPins = vst3ExpectedPins();
+    wrongPins.vst3_base.commit = '0'.repeat(40);
+    fs.writeFileSync(path.join(sdkFake, VST3_MARKER), JSON.stringify({ markerVersion: 1, repos: wrongPins }));
+    ok(!isVst3Complete(sdkFake), 'mismatched VST3 commit marker rejected');
+    writeVst3Marker(sdkFake);
+    fs.rmSync(path.join(sdkFake, 'base', 'source', 'fobject.cpp'));
+    ok(!isVst3Complete(sdkFake), 'missing base key file rejected even when public.sdk exists and marker valid');
+    fs.rmSync(sdkFake, { recursive: true, force: true });
+    console.log('ok - vst3 path mapping and 3-directory completeness');
+
+    // 2) xwin completion marker + key MSVC/SDK files.
+    const xwFake = path.join(tmp, 'xwin-fake');
+    const put = (rel, content = 'x') => {
+      const f = path.join(xwFake, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, content);
+    };
+    const msvcRel = 'VC/Tools/MSVC/14.44.17.14';
+    const sdkRel = '10.0.26100';
+    put(`${msvcRel}/include/iostream`);
+    put(`${msvcRel}/lib/x64/msvcrt.lib`);
+    put(`${msvcRel}/lib/x64/vcruntime.lib`);
+    put(`Windows Kits/10/Include/${sdkRel}/um/windows.h`);
+    put(`Windows Kits/10/Include/${sdkRel}/ucrt/corecrt.h`);
+    put(`Windows Kits/10/Lib/${sdkRel}/um/x64/kernel32.lib`);
+    put(`Windows Kits/10/Lib/${sdkRel}/ucrt/x64/ucrt.lib`);
+    ok(!isXwinComplete(xwFake), 'xwin without completion marker is incomplete even when files exist');
+    ok(xwinKeyFilesExist(xwFake));
+    // Also verify writeXwinMarker-equivalent contract via a staged marker + isXwinComplete.
+    writeXwinMarker(xwFake);
+    ok(isXwinComplete(xwFake), 'valid marker + all key files accepted');
+    fs.rmSync(path.join(xwFake, msvcRel, 'lib', 'x64', 'msvcrt.lib'));
+    ok(!isXwinComplete(xwFake), 'missing msvcrt.lib rejected despite marker');
+    put(`${msvcRel}/lib/x64/msvcrt.lib`);
+    fs.writeFileSync(path.join(xwFake, XWIN_MARKER), '{broken json');
+    ok(!isXwinComplete(xwFake), 'corrupt marker rejected');
+    fs.writeFileSync(path.join(xwFake, XWIN_MARKER), JSON.stringify({ markerVersion: 1, xwinVersion: XWIN_VERSION, layout: 'winsysroot', archiveSha256: '0'.repeat(64) }));
+    ok(!isXwinComplete(xwFake), 'marker for different archive rejected');
+    console.log('ok - xwin key files and completion marker');
+
+    // 3) Proxy propagation across every download type, strict flags and .part naming via fake runner.
+    const proxy = 'http://proxy.invalid:7890';
+    const recordedArgs = [];
+    const payloads = new Map();
+    const fakeCurl = (args) => {
+      recordedArgs.push([...args]);
+      const outIdx = args.indexOf('--output');
+      ok(outIdx >= 0 && outIdx + 1 < args.length, 'curl uses --output array argument');
+      const partPath = args[outIdx + 1];
+      ok(partPath.endsWith('.part'), `curl writes .part first: ${partPath}`);
+      ok(!fs.existsSync(partPath), 'stale .part removed before curl runs');
+      const url = args[args.length - 1];
+      fs.mkdirSync(path.dirname(partPath), { recursive: true });
+      fs.writeFileSync(partPath, payloads.get(url));
+    };
+    const dlRoot = path.join(tmp, 'proxy-dl');
+    const urls = allDownloadUrls();
+    ok(urls.length === 9, `expected 9 download descriptors (LLVM, xwin, 3 VST3, ORT, 2 models, Beat LICENSE), got ${urls.length}`);
+    for (const item of urls) {
+      const payload = Buffer.from(`fixture-payload-for-${item.kind}\0with\0bytes`, 'utf8');
+      payloads.set(item.url, payload);
+      const target = path.join(dlRoot, item.kind.replace(/[^a-z0-9]/gi, '_') + '.bin');
+      const res = ensureCachedFile({
+        url: item.url, filePath: target, sha256: crypto.createHash('sha256').update(payload).digest('hex'),
+        proxy, curlRunner: fakeCurl, log: () => {},
+      });
+      ok(res.downloaded && res.fromCache === false && res.attempts === 1);
+      ok(sha256File(target) === crypto.createHash('sha256').update(payload).digest('hex'));
+      ok(!fs.existsSync(`${target}.part`), 'no .part left after rename');
+    }
+    eq(recordedArgs.length, 9);
+    for (let i = 0; i < recordedArgs.length; i++) {
+      const a = recordedArgs[i];
+      ok(a.includes('--fail') && a.includes('--location') && a.includes('--silent') && a.includes('--show-error'), 'strict curl flags present');
+      const pIdx = a.indexOf('--proxy');
+      ok(pIdx >= 0 && a[pIdx + 1] === proxy, `proxy passed consistently for ${urls[i].kind}`);
+      eq(a[a.length - 1], urls[i].url, 'URL is passed as a single final argument');
+    }
+    // Proxy resolution tests (env override + WinINET per-protocol server string).
+    eq(systemProxy({ env: { HTTPS_PROXY: '127.0.0.1:9999' }, platform: 'win32' }), 'http://127.0.0.1:9999');
+    eq(systemProxy({
+      env: {}, platform: 'win32',
+      queryReg: () => 'ProxyEnable REG_DWORD 0x1\r\nProxyServer REG_SZ http=10.0.0.1:8080;https=127.0.0.1:8888\r\n',
+    }), 'http://127.0.0.1:8888');
+    eq(systemProxy({ env: {}, platform: 'win32', queryReg: () => 'ProxyEnable REG_DWORD 0x0\r\nProxyServer REG_SZ 127.0.0.1:8888' }), '');
+    console.log('ok - proxy argument parity and curl strict flags');
+
+    // 4) Hash mismatch deletes bad cache before re-download (archive and model filename shapes).
+    for (const fname of ['fake-model.onnx', 'fake-archive.tar.xz']) {
+      const good = Buffer.from(`good-content-${fname}-1234567890`);
+      const bad = Buffer.from(`CORRUPT-NONEMPTY-${fname}`);
+      const sha = crypto.createHash('sha256').update(good).digest('hex');
+      const target = path.join(tmp, 'heal-cache', fname);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, bad);
+      fs.writeFileSync(`${target}.part`, 'stale-part');
+      const observations = [];
+      const r = ensureCachedFile({
+        url: `https://offline.invalid/${fname}`, filePath: target, sha256: sha, proxy: '',
+        curlRunner: (args) => {
+          observations.push({ targetExistedAtCurl: fs.existsSync(target), partExistedAtCurl: fs.existsSync(`${target}.part`) });
+          fs.writeFileSync(args[args.indexOf('--output') + 1], good);
+        },
+        log: () => {},
+      });
+      ok(observations.length === 1 && observations[0].targetExistedAtCurl === false && observations[0].partExistedAtCurl === false,
+        'bad cached file and stale .part deleted before curl re-download starts');
+      ok(r.downloaded && r.attempts === 1 && fs.readFileSync(target).equals(good));
+
+      // Corrupt cache hit is NOT trusted on a second run either.
+      fs.writeFileSync(target, bad);
+      const r2 = ensureCachedFile({
+        url: `https://offline.invalid/${fname}`, filePath: target, sha256: sha, proxy: '',
+        curlRunner: (args) => fs.writeFileSync(args[args.indexOf('--output') + 1], good), log: () => {},
+      });
+      ok(r2.downloaded && fs.readFileSync(target).equals(good));
+    }
+    // Corrupt .part from first download is discarded and re-downloaded.
+    {
+      const target = path.join(tmp, 'heal-cache', 'flaky.tar.gz');
+      const good = Buffer.from('good-part-body');
+      let calls = 0;
+      const r = ensureCachedFile({
+        url: 'https://offline.invalid/flaky', filePath: target,
+        sha256: crypto.createHash('sha256').update(good).digest('hex'),
+        curlRunner: (args) => {
+          calls++;
+          fs.writeFileSync(args[args.indexOf('--output') + 1], calls === 1 ? 'bad-part-body' : good);
+        },
+        log: () => {},
+      });
+      ok(calls === 2 && r.attempts === 2 && fs.readFileSync(target).equals(good) && !fs.existsSync(`${target}.part`));
+    }
+    // Persistent corrupt downloads never leave a bad cache file or .part behind.
+    {
+      const target = path.join(tmp, 'heal-cache', 'always-bad.tar.gz');
+      fs.writeFileSync(target, 'corrupt-old');
+      let calls = 0;
+      let threw = false;
+      try {
+        ensureCachedFile({
+          url: 'https://offline.invalid/always-bad', filePath: target, sha256: 'a'.repeat(64), maxAttempts: 2,
+          curlRunner: (args) => { calls++; fs.writeFileSync(args[args.indexOf('--output') + 1], 'still-bad'); }, log: () => {},
+        });
+      } catch { threw = true; }
+      ok(threw && calls === 2 && !fs.existsSync(target) && !fs.existsSync(`${target}.part`));
+    }
+    // Non-empty valid cache is reused without invoking curl.
+    {
+      const target = path.join(tmp, 'heal-cache', 'good-cached.bin');
+      const body = Buffer.from('already-good');
+      fs.writeFileSync(target, body);
+      let calls = 0;
+      const r = ensureCachedFile({
+        url: 'https://offline.invalid/unused', filePath: target, sha256: crypto.createHash('sha256').update(body).digest('hex'),
+        curlRunner: () => { calls++; }, log: () => {},
+      });
+      ok(r.fromCache && !r.downloaded && calls === 0);
+    }
+    console.log('ok - hash-mismatch delete-then-redownload self-healing');
+
+    // 5) Same-volume staging, atomic directory replacement and stale temp cleanup.
+    const tcStage = path.join(tmp, 'tc-stage');
+    fs.mkdirSync(path.join(tcStage, '_bootstrap_tmp_stale', 'nested'), { recursive: true });
+    fs.writeFileSync(path.join(tcStage, '_bootstrap_tmp_stale', 'nested', 'f'), 'x');
+    fs.mkdirSync(path.join(tcStage, 'keep-me'), { recursive: true });
+    cleanStaleTempDirs(tcStage);
+    ok(!fs.existsSync(path.join(tcStage, '_bootstrap_tmp_stale')) && fs.existsSync(path.join(tcStage, 'keep-me')));
+    const stageOne = path.join(tcStage, '_bootstrap_tmp_test1', 'llvm');
+    fs.mkdirSync(stageOne, { recursive: true });
+    fs.writeFileSync(path.join(stageOne, 'v.txt'), 'new');
+    const live = path.join(tcStage, 'llvm');
+    fs.mkdirSync(live, { recursive: true });
+    fs.writeFileSync(path.join(live, 'v.txt'), 'old');
+    placeDirectoryAtomic(stageOne, live);
+    eq(fs.readFileSync(path.join(live, 'v.txt'), 'utf8'), 'new');
+    ok(!fs.readdirSync(tcStage).some((n) => n.includes('.bak-')), 'no leftover backup dir after atomic placement');
+    let crossVolumeThrew = false;
+    try { assertSameVolume(path.resolve(tcStage), volumeRootOf(tcStage) === 'c:\\' ? 'F:\\t15-other-vol' : 'C:\\t15-other-vol'); }
+    catch { crossVolumeThrew = true; }
+    ok(crossVolumeThrew, 'cross-volume move refuses explicitly instead of EXDEV');
+    console.log('ok - same-volume atomic placement and stale temp cleanup');
+
+    console.log(`SELF-TEST OK (${checks} assertions, 0 network requests)`);
+    return checks;
+  } finally {
+    rmTree(tmp);
+  }
+}
+
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
+const thisPath = path.resolve(fileURLToPath(import.meta.url));
+const isMain = process.platform === 'win32' ? invokedPath.toLowerCase() === thisPath.toLowerCase() : invokedPath === thisPath;
+
+if (isMain) {
+  try {
+    if (process.argv.slice(2).includes('--self-test')) runSelfTest();
+    else bootstrap();
+  } catch (err) {
+    console.error(`[toolchain] FAILED: ${err && err.stack ? err.stack : err}`);
+    process.exitCode = 1;
+  }
+}

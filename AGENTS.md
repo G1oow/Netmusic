@@ -14,22 +14,22 @@ VST3 插件：输入网易云音乐分享链接 → 解析 → 下载音频（FL
 
 ## 工具链（repo-local，`.toolchain/`）
 
-`node scripts/bootstrap-toolchain.mjs` 幂等安装（已存在则跳过；下载缓存放 `$PI_SCRATCH_DIR/netmusic-toolchain-cache`）。
+`node scripts/bootstrap-toolchain.mjs` 幂等安装（完整校验通过则跳过；下载统一写 `.part`、curl `--fail`、sha256 校验不符先删坏缓存再重下，解压/整理在 `.toolchain` 同卷 `_bootstrap_tmp_*` 暂存后原子落位；默认缓存放 `$PI_SCRATCH_DIR/netmusic-toolchain-cache`，可用 `NETMUSIC_TOOLCHAIN_DIR` / `NETMUSIC_TOOLCHAIN_CACHE_DIR` 覆盖；`--self-test` 离线自检路径映射/哈希自愈/代理参数）。系统/环境代理解析后对所有下载显式传给 `curl --proxy`。
 
 | 组件 | 版本 | 路径 | 来源 |
 |---|---|---|---|
-| LLVM（`clang-cl.exe` / `lld-link.exe` / `llvm-readobj` 等） | 23.1.7 `x86_64-pc-windows-msvc` | `.toolchain/llvm/` | 南京大学 github-release 镜像（GitHub 直连约 40 KB/s，镜像约 18 MB/s） |
-| MSVC CRT + Windows SDK（`/winsysroot` 布局） | MSVC 14.44.17.14、SDK 10.0.26100 | `.toolchain/xwin/` → `VC/Tools/MSVC/14.44.17.14/{include,lib/x64}`、`Windows Kits/10/{Include,Lib}/10.0.26100/{ucrt,um,shared,winrt}` | `xwin 0.10.0 splat --use-winsysroot-style --preserve-ms-arch-notation --disable-symlinks --arch x86_64` |
-| VST3 SDK（include 根） | master（SDK 3.8.1） | `.toolchain/vst3sdk/` → `public.sdk/source`, `base/…`, `pluginterfaces/…` | steinbergmedia `vst3_public_sdk` + `vst3_base` + `vst3_pluginterfaces`（经 `gh-proxy.org`）。上游已拆仓，`vst3_public_sdk` 只有 `source/`+`samples/`，需重排成 `public.sdk/` 根 |
+| LLVM（`clang-cl.exe` / `lld-link.exe` / `llvm-readobj` 等） | 23.1.7 `x86_64-pc-windows-msvc` | `.toolchain/llvm/` | GitHub release `clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.xz` 经 `gh-proxy.org`（NJU 已滚动下架 23.1.7；sha256 `3e54d032…eac0` 经官方 attestation 核对） |
+| MSVC CRT + Windows SDK（`/winsysroot` 布局） | xwin `0.10.0`（MSVC 14.44.17.14、SDK 10.0.26100） | `.toolchain/xwin/` → `VC/Tools/MSVC/14.44.17.14/{include,lib/x64}`、`Windows Kits/10/{Include,Lib}/10.0.26100/{ucrt,um,shared,winrt}` | `xwin 0.10.0 splat --use-winsysroot-style --preserve-ms-arch-notation --disable-symlinks --arch x86_64`；归档 sha256 固定，完成判定要求关键 MSVC/SDK 头/库齐全 + `.netmusic-xwin-complete.json` 标记有效 |
+| VST3 SDK（include 根） | SDK 3.8.1（固定 commit：`vst3_public_sdk` `586dc5e6`、`vst3_base` `fcf9da0b`、`vst3_pluginterfaces` `4f547e8e`） | `.toolchain/vst3sdk/` → `public.sdk/…`, `base/…`, `pluginterfaces/…` | steinbergmedia 三子仓 `<commit>.tar.gz`（经 `gh-proxy.org`，commit 与 sha256 双固定）；解压后顶层目录重排为 `.toolchain/vst3sdk/{public.sdk,base,pluginterfaces}`，完成判定校验三目录关键文件 + `.netmusic-vst3-pins.json` 固定版本标记有效 |
 | ONNX Runtime（`onnxruntime.dll`，MIT） | 1.22.0 `win-x64` | `.toolchain/onnxruntime/{bin/onnxruntime.dll,include/}` | NuGet `Microsoft.ML.OnnxRuntime`（`bootstrap-toolchain.mjs` 解包） |
-| 分析模型（ONNX） | `beat_this_small0.onnx` 10.5 MB（**MIT 权重**）、`skey.onnx` 0.34 MB（**权重仅限非商业研究**） | `.toolchain/models/` | HuggingFace `nilsbc/beat-this-onnx`、`musetric/skey-onnx`（sha256 校验） |
+| 分析模型（ONNX）与许可 | `beat_this_small0.onnx` 10.5 MB（**代码与权重 MIT**）、`skey.onnx` 0.34 MB（**代码 MIT、权重仅限非商业研究**） | `.toolchain/models/`；Beat This! 许可在 `.toolchain/licenses/beat-this-LICENSE.txt` | HuggingFace `nilsbc/beat-this-onnx`、`musetric/skey-onnx`（固定 commit URL + sha256 校验；模型原 sha256 不变；MIT LICENSE 固定到 `nilsbc/beat-this-onnx` commit `0d66b58e` 并校验 sha256） |
 
 运行时前提：Windows 自带组件——Direct2D / DirectWrite / WIC（`d2d1.dll` / `dwrite.dll` / `windowscodecs.dll`）与 Media Foundation（`mfplat.dll` / `mfreadwrite.dll`，FLAC/MP3 解码，Win10+ 系统组件）；插件不需要 WebView2 Runtime。**bundle 内附带 `onnxruntime.dll`（MIT，12.4 MB）与两个 ONNX 模型（10.9 MB）**（`Contents/x86_64-win/onnxruntime.dll`、`Contents/Resources/*.onnx`，见 ADR 0008）；`onnxruntime.dll` 由插件运行时 `LoadLibraryExW` 从插件目录动态加载（不链接 import lib、不装系统组件），缺失/失败时回退内置 DSP（见 ADR 0007）。
 
 ## 构建 / 验证
 
 ```powershell
-node scripts/bootstrap-toolchain.mjs   # 幂等：缺什么下什么
+node scripts/bootstrap-toolchain.mjs [--self-test]  # 幂等安装；--self-test 离线自检不下载
 node scripts/build.mjs [--force]       # build/obj/*.obj → dist/Netmusic.vst3 + build/{probe,nettest,editortest}.exe
 build\probe.exe                        # 冒烟宿主：导出符号→工厂→类信息→createInstance→总线→接口→process 直通
 build\nettest.exe <cmd>                # 后端：parse/detail/url/fetch/paths/config/clear-cache/rsa/aes/analyze/beatgen/logmel/qr/qrkey/qrcheck/setcookie
