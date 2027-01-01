@@ -1,5 +1,7 @@
-// Local key estimation with the S-KEY model (Deezer; the inference code is MIT, but the exported
-// model weights are licensed for non-commercial research use only), run through ONNX Runtime.
+// Local key estimation with the S-KEY model (Deezer), run through ONNX Runtime.
+// The exported skey.onnx weights are licensed for NON-COMMERCIAL RESEARCH USE ONLY (the upstream
+// MIT license does not cover the model weights). Commercial builds omit the model
+// (node scripts/build.mjs --commercial); the DSP key estimator takes over when it is missing.
 #pragma once
 
 #include <atomic>

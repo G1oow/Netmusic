@@ -1,0 +1,25 @@
+S-KEY model weights notice
+==========================
+
+Bundled file : skey.onnx (a converted export of the Deezer S-KEY key estimation model)
+Upstream code: https://github.com/deezer/skey
+Export source: https://huggingface.co/musetric/skey-onnx (commit 9d90d2a9ff6679df1d64000f4fa750643f247643)
+
+License status
+--------------
+The S-KEY code is released under the MIT license, but that license does NOT cover the model
+weights. The S-KEY weights (including this exported skey.onnx) are licensed for
+NON-COMMERCIAL RESEARCH USE ONLY. Converting the weights to ONNX does not change their license.
+
+What this means for this package
+--------------------------------
+- This package bundles skey.onnx and is therefore limited to personal / non-commercial
+  research use with respect to its key estimation feature.
+- Commercial use or commercial redistribution of this package is NOT permitted while
+  skey.onnx is included.
+- A commercial build omits skey.onnx: run `node scripts/build.mjs --commercial` (or set the
+  environment variable NETMUSIC_COMMERCIAL_BUILD=1). The plugin then falls back to its
+  built-in DSP key estimator and remains usable without the restricted weights.
+- Commercial use of S-KEY requires a separate license from Deezer.
+
+Details: docs/adr/0008-local-model-analysis.md (Chinese).
