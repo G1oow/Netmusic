@@ -604,7 +604,7 @@ export function checkWorkflow(doc) {
   const uploadPath = uploadStep.with.path;
   ok(typeof uploadPath === 'string', 'upload-artifact 的 with.path 必须是字符串');
   ok(uploadPath.includes('dist/release'), 'upload-artifact 的 path 必须来自 dist/release');
-  ok(uploadPath.includes('-setup.exe'), 'upload-artifact 的 with.path 必须包含 *-setup.exe（发行产物是原生安装器）');
+  ok(uploadPath.includes('-setup.exe'), 'upload-artifact 的 with.path 必须包含 *-setup.exe（发行产物是 Inno Setup 安装器）');
   ok(uploadPath.includes('.sha256'), 'upload-artifact 的 with.path 必须包含 .sha256');
   ok(!uploadPath.includes('.zip'), 'upload-artifact 的 with.path 不得包含 .zip（发行产物已改为 *-setup.exe 安装器）');
   ok(uploadStep.with['if-no-files-found'] === 'error', "upload-artifact 的 if-no-files-found 必须是 'error'");
@@ -624,7 +624,7 @@ export function checkWorkflow(doc) {
   ok(relTagIdx >= 0, 'jobs.release 缺少 check-release-tag.mjs 复核步骤');
   ok(relTagIdx > downloadIdx, 'tag 复核步骤必须排在下载 artifact 之后');
 
-  // tag / 产物 / sha256 复核步骤：发行产物是自研原生安装器 *-setup.exe（外加同名 .sha256），不再是 .zip。
+  // tag / 产物 / sha256 复核步骤：发行产物是 Inno Setup 安装器 *-setup.exe（外加同名 .sha256），不再是 .zip。
   const relTagRun = relSteps[relTagIdx].run;
   ok(relTagRun.includes('-setup.exe'), 'tag/产物复核步骤必须按 *-setup.exe 安装器检查文件数量与文件名');
   ok(relTagRun.includes('.sha256'), 'tag/产物复核步骤必须校验 .sha256 校验和文件');
@@ -948,7 +948,7 @@ function runSelfTest() {
     assertRejects('YAML 文本含无法识别的语法', () => parseYaml(badSyntax));
   }
 
-  //--- E. 坏例（发行产物是自研原生安装器 *-setup.exe + 同名 .sha256，不得回退成 .zip） ----------
+  //--- E. 坏例（发行产物是 Inno Setup 安装器 *-setup.exe + 同名 .sha256，不得回退成 .zip） ----------
   const uploadStepOf = (d) =>
     buildStep(d, (s) => typeof s.uses === 'string' && s.uses.startsWith('actions/upload-artifact@'));
   const relTagStepOf = (d) => relStep(d, (s) => typeof s.run === 'string' && s.run.includes('check-release-tag.mjs'));

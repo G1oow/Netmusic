@@ -1,7 +1,7 @@
 // Single source of truth for the third-party runtime assets, models and license files shipped
 // with Netmusic. `build.mjs` copies them into the dev bundle `dist/Netmusic.vst3` (and test copies
-// in `build/`); `package-release.mjs` maps runtime assets/licenses into the setup.exe bundle and
-// maps model assets into `<InstallDir>/model/` (see ADR 0012).
+// in `build/`); `package-release.mjs` stages runtime assets, models and licenses inside the
+// self-contained `Netmusic.vst3` bundle (models under `Contents/Resources/`, see ADR 0013).
 // `source` / `toolchainPath` are relative to .toolchain/ (gitignored, see scripts/bootstrap-toolchain.mjs).
 // `sourceUrl` / `sourceRevision` / `sha256` / `size` pin every downloaded file for #20 packaging and
 // license-gate verification. `redistribution`: 'allowed' | 'non-commercial-research' | 'forbidden';

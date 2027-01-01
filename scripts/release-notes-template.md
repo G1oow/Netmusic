@@ -2,21 +2,22 @@
 
 {{MODE_NOTICE}}
 ## 下载与校验
-- 安装程序：`{{SETUP_NAME}}`（单一 `setup.exe`，内部解包安装，无需解压 zip）
+- 安装程序：`{{SETUP_NAME}}`（单一 Inno Setup 安装向导，无需解压）
 - 校验文件：`{{SETUP_NAME}}.sha256`（格式 `<sha256>  <文件名>`），PowerShell 校验：
   ```powershell
   Get-FileHash .\{{SETUP_NAME}} -Algorithm SHA256
   Get-Content .\{{SETUP_NAME}}.sha256
   ```
 
-## 安装（setup.exe 解包安装）
-1. 双击运行 `{{SETUP_NAME}}`，在界面里选择安装位置（默认 `%LOCALAPPDATA%\Programs\Netmusic`，无需管理员权限，可浏览或输入自定义目录）；模型会**自动静默安装到安装目录下的 `model\` 子目录**，没有单独的模型目录选项或额外确认步骤。
-2. 命令行静默安装：`.\{{SETUP_NAME}} /SILENT /DIR="D:\VST3\Netmusic"`（也兼容 `/VERYSILENT`）；静默卸载：`.\{{SETUP_NAME}} /UNINSTALL /SILENT /DIR="D:\VST3\Netmusic"` 或 `<安装目录>\uninstall.exe /SILENT`。卸载只删除安装清单内的文件，**不碰**你额外放入安装目录的文件，也不删除 `%LOCALAPPDATA%\NetmusicVST` 中的配置与缓存。
-3. FL Studio：把 `<安装目录>`（即包含 `Netmusic.vst3` 文件夹的目录，模型在其下 `model\`）添加为插件搜索路径，并把该条目的注册表 `HKCU\SOFTWARE\Image-Line\Shared\Plugin search paths\List\<n>\plugclass` 改为 `7`（VST3 类型）并设 `selected=1`，再重新扫描（Find more plugins）。
-4. 安装程序 `setup.exe` 与插件 `Netmusic.vst3` 均**未做代码签名**，Windows SmartScreen 可能提示未知发布者；请核对 SHA256 并只从官方发布页下载。详细说明见安装后目录内的 `INSTALL.md`。
+## 安装（Inno Setup 简体中文向导）
+1. 双击运行 `{{SETUP_NAME}}`：先选择安装模式——「为所有用户安装（管理员）」（默认目录 `C:\Program Files\Common Files\VST3`）或「仅当前用户安装」（默认目录 `%LOCALAPPDATA%\Programs\Common\VST3`，无需管理员权限）；随后可浏览或输入自定义目录（该目录直接包含 `Netmusic.vst3` 文件夹）。模型与许可都在插件 bundle 内（`Netmusic.vst3\Contents\Resources\`），**不再有外置的模型目录步骤**，整个 `Netmusic.vst3` bundle 自包含。
+2. 命令行静默安装：`.\{{SETUP_NAME}} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER`（当前用户默认目录）、`/ALLUSERS`（管理员标准目录）或 `.\{{SETUP_NAME}} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR="D:\VST3"`（自定义目录，装成 `D:\VST3\Netmusic.vst3\...`）。
+3. FL Studio：装到 `C:\Program Files\Common Files\VST3` 时只需在 Plugin Manager 重新扫描（Find more plugins）即可找到 `Netmusic`；装到免管理员或自定义目录时，在 Plugin Manager 添加**直接包含 `Netmusic.vst3` 文件夹的那个目录**，若该自定义路径被 FL 默认当作 VST2（只扫 `.dll`），把注册表 `HKCU\SOFTWARE\Image-Line\Shared\Plugin search paths\List\<n>\plugclass` 改为 `7` 并设 `selected=1` 后重新扫描。
+4. 卸载：在 Windows「设置 → 应用 → 安装的应用」（或控制面板「程序和功能」）里找到 `Netmusic VST3 插件` 卸载，或运行 `<安装目录>\unins000.exe`（静默：`"<InstallDir>\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`）。卸载只移除安装时写入的文件，**不碰**你额外放进安装目录的自有文件，也不删除 `%LOCALAPPDATA%\NetmusicVST` 中的配置与缓存。
+5. 安装程序与插件 `Netmusic.vst3` 均**未做代码签名**，Windows SmartScreen 可能提示未知发布者；请核对 SHA256 并只从官方发布页下载。详细说明见安装后目录内的 `INSTALL.md`。
 
 ## 本版本要点
-- 新增原生 `setup.exe` 安装器：支持图形界面自定义安装目录与 `/SILENT /DIR=` 静默安装/卸载，模型统一安装到安装目录 `model\` 子目录并由插件自动加载；**移除手动解压复制步骤**。
+- 安装器改为标准 Inno Setup 中文向导（自动进入 Windows 应用和功能卸载列表），默认安装到标准 VST3 目录（支持管理员/免管理员模式与自定义目录），模型放回 bundle 的 `Contents\Resources` 使插件包自包含。
 - 原生 Direct2D/DirectWrite 界面（不依赖 WebView2 Runtime），顶栏「解析 / 节拍」双页签与设置抽屉。
 - 分享链接解析 → 下载原始格式音频（FLAC / 320k MP3 / 128k MP3）→ 拖拽或单击复制到宿主；节拍页复制 1 位小数 BPM。
 - 本地分析模型：BPM 用 Beat This! small0（MIT）；调性用 MusicalKeyCNN `keynet.onnx`（MIT 声明）。旧 S-KEY 非商业权重模型已移除，不再随包分发。
@@ -30,5 +31,5 @@
 {{MODE_EXTRA}}
 
 ## 数据与版权
-- 安装版（由 `setup.exe` 安装）数据目录固定为 `%LOCALAPPDATA%\NetmusicVST`（`config.json` 明文保存 `MUSIC_U`、`cache\`、`logs\`）；安装目录本身不写入运行时数据。
+- 安装版数据目录固定为 `%LOCALAPPDATA%\NetmusicVST`（`config.json` 明文保存 `MUSIC_U`、`cache\`、`logs\`）；安装目录本身不写入运行时数据。
 - 音频下载与使用需遵守网易云音乐服务条款与版权规定，仅限个人合法范围使用。

@@ -2904,7 +2904,8 @@ struct ModelInstallCleanup
 };
 
 // nettest modelinstalltest --expect-model-dir <dir> [--analyze-dir <tempDir>] <fileName1> [...]
-// Proves the installed layout (<InstallDir>\model next to the module directory) without any
+// Proves the installed layout (models inside the bundle model directory next to the module
+// directory, e.g. Netmusic.vst3\Contents\Resources) without any
 // NETMUSIC_MODELS_DIR / NETMUSIC_ONNXRUNTIME_DLL override: the runtime is loaded from this
 // executable's directory and every model name must resolve to <expect-model-dir>\<fileName>.
 // With --analyze-dir a synthetic WAV is analyzed and must produce model (not DSP) results.

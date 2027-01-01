@@ -1,8 +1,10 @@
 # 以原生 `setup.exe` 解包安装：自定义安装位置与 `./model` 模型目录
 
-<!-- status: accepted -->
+<!-- status: superseded by 0013 (historical record) -->
 
-> 状态：已接受。部分取代 ADR 0011 中「Release 产物为 zip + `.sha256`、手动复制 bundle」的分发形式（版本源、VERSIONINFO 生成方式、许可门禁、分场景运行时数据目录、工作流安全 pin 等规则不变）；补充 ADR 0008 / 0010 的安装版模型位置（开发构建的 `dist` bundle 布局不变）。
+> 状态：**已被 ADR 0013 取代（历史记录）**。自研 `setup.exe` 安装器（`tools/setup/setup.cpp`）、PE overlay 容器、`.netmusic-install.json` 清单卸载、`/UNINSTALL` CLI 与并列 `<安装目录>\model\` 模型布局均已退役，改为 Inno Setup 安装器 + 模型收回 bundle `Contents\Resources`（见 ADR 0013）。以下正文按当时决策原样保留，仅供追溯。
+>
+> 原状态说明：已接受。部分取代 ADR 0011 中「Release 产物为 zip + `.sha256`、手动复制 bundle」的分发形式（版本源、VERSIONINFO 生成方式、许可门禁、分场景运行时数据目录、工作流安全 pin 等规则不变）；补充 ADR 0008 / 0010 的安装版模型位置（开发构建的 `dist` bundle 布局不变）。
 
 ## 背景
 
