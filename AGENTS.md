@@ -82,7 +82,7 @@ node scripts/check-release-workflow.mjs [--file <path>] [--self-test]
 
 ## 身份信息（勿改）
 
-- 产品名 `Netmusic`，vendor `G1oow`，bundle `dist/Netmusic.vst3`；版本由仓库根 `VERSION` 文件唯一决定（当前 `0.1.0`，勿在源码硬编码，构建生成 `build/generated/netmusic_version.h` 与 VERSIONINFO 对象），发版 tag 为 `v<VERSION>`。
+- 产品名 `Netmusic`，vendor `G1oow`，bundle `dist/Netmusic.vst3`；版本由仓库根 `VERSION` 文件唯一决定（当前 `0.2.0`，勿在源码硬编码，构建生成 `build/generated/netmusic_version.h` 与 VERSIONINFO 对象），发版 tag 为 `v<VERSION>`。
 - VST3 类 UID `9C4F1A27-7B3E-4D52-8A61-C0D9E243B7F1`（FL/宿主按 UID 缓存，改了会丢工程引用）。
 - 类别 `Audio Module Class` / subCategories `Fx`；AudioEffect 2 in / 2 out 立体声直通。
 

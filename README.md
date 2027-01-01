@@ -32,11 +32,11 @@ node scripts/package-release.mjs                   # 打包并自验 Release 安
 node scripts/package-release.mjs --skip-build      # 复用已有 dist/ 插件产物打包 setup.exe（仍增量构建安装器 stub；工作流内用法）
 node scripts/package-release.mjs --self-test       # 打包门禁/容器解析/确定性 + 临时 repo 端到端 setup.exe 安装、模型落点与卸载自验（需已构建）
 node scripts/package-release.mjs --mode non-commercial-research   # 仅当清单含仅限非商业研究的资产时可用的模式（不适用于当前清单）
-node scripts/check-release-tag.mjs v0.1.0          # 校验发版 tag 与版本一致（tag 必须等于 v<VERSION>）
+node scripts/check-release-tag.mjs v0.2.0          # 校验发版 tag 与版本一致（tag 必须等于 v<VERSION>）
 node scripts/check-release-workflow.mjs            # 离线静态校验 .github/workflows/release.yml
 node scripts/check-release-workflow.mjs --self-test  # 校验器自检（真实文件 + 变异坏例 + 解析器边界）
 
-- 版本与产物：版本号唯一来源是仓库根纯文本 `VERSION`（当前 `0.1.0`，格式 `major.minor.patch`，改版本只改它并打同名 tag `v<版本>`）。每次构建由 `scripts/build.mjs` 生成 `build/generated/netmusic_version.h` 与 `build/generated/netmusic-version.obj`（`scripts/version-resource.mjs` 用纯 Node 生成的 COFF `.rsrc` 对象；`build-setup.mjs` 另用 `fileType=VFT_APP`、`OriginalFilename=setup.exe` 生成 `netmusic-setup-version.obj` 链入安装器 stub）。开发产物：`dist/Netmusic.vst3/Contents/x86_64-win/{Netmusic.vst3,onnxruntime.dll}`、`Contents/Resources/{beat_this_small0.onnx,keynet.onnx}`、`Contents/Resources/licenses/*`，测试宿主 `build/{probe,nettest,editortest}.exe`，安装器裸 stub `build/setup-stub.exe`；Release 打包产物为 **`dist/release/Netmusic-0.1.0-win-x64-setup.exe`**（research 模式名追加 `-non-commercial-research`）与同名 `.sha256`（不再把 zip 作为发行产物）。`dist/`、`build/`、`.toolchain/`、`.runtime/` 均不入库。
+- 版本与产物：版本号唯一来源是仓库根纯文本 `VERSION`（当前 `0.2.0`，格式 `major.minor.patch`，改版本只改它并打同名 tag `v<版本>`）。每次构建由 `scripts/build.mjs` 生成 `build/generated/netmusic_version.h` 与 `build/generated/netmusic-version.obj`（`scripts/version-resource.mjs` 用纯 Node 生成的 COFF `.rsrc` 对象；`build-setup.mjs` 另用 `fileType=VFT_APP`、`OriginalFilename=setup.exe` 生成 `netmusic-setup-version.obj` 链入安装器 stub）。开发产物：`dist/Netmusic.vst3/Contents/x86_64-win/{Netmusic.vst3,onnxruntime.dll}`、`Contents/Resources/{beat_this_small0.onnx,keynet.onnx}`、`Contents/Resources/licenses/*`，测试宿主 `build/{probe,nettest,editortest}.exe`，安装器裸 stub `build/setup-stub.exe`；Release 打包产物为 **`dist/release/Netmusic-0.2.0-win-x64-setup.exe`**（research 模式名追加 `-non-commercial-research`）与同名 `.sha256`（不再把 zip 作为发行产物）。`dist/`、`build/`、`.toolchain/`、`.runtime/` 均不入库。
 - 增量构建用 `clang-cl /showIncludes` 记录每个目标依赖的全部头文件，并把编译参数哈希写进 `build/obj/*.obj.deps.json`：源文件、任一所含头（含 `tools/testwav/testwav.h` 与 VST3 SDK 头）或参数变化才重新编译；编译先写 `*.obj.tmp`，成功后原子改名，单个编译失败会终止其余编译子进程并清理全部临时目标，不留半截 `.obj`。
 - 运行时 DLL/模型按「大小 + sha256」比较后再复制（内容相同则跳过），复制在编译链接之后；覆盖目标被宿主占用（例如 FL Studio 仍加载着旧插件）时会打印中文处理指引并以非零退出（不打印裸异常堆栈）。许可文件每次强制复制到 `Contents/Resources/licenses/`，缺任一源文件直接报错退出。
 - 商业构建（`--commercial` 或环境变量 `NETMUSIC_COMMERCIAL_BUILD=1`）：按 `scripts/bundle-assets.mjs` 清单的 `redistribution` / `nonCommercialOnly` 标记过滤资产与许可文件，并删除 dist 与 `build/models/` 中残留的被排除/已淘汰资产（旧 S-KEY 模型与 `skey-weights-NOTICE.txt` 无论是否 `--commercial` 都会清除）。当前随包的两个模型（Beat This! small0、MusicalKeyCNN）与 ONNX Runtime 均允许商业再分发，因此 `--commercial` 目前不排除任何资产，保留为通用许可门禁。
@@ -46,12 +46,12 @@ node scripts/check-release-workflow.mjs --self-test  # 校验器自检（真实�
 
 ## 用 setup.exe 安装与卸载（普通用户）
 
-1. 从发布页下载安装器 `Netmusic-<版本>-win-x64-setup.exe` 与校验文件 `Netmusic-<版本>-win-x64-setup.exe.sha256`（注意：已公开的历史版本 `v0.1.0` 附件仍是旧 `zip`；`setup.exe` 安装包随下一次新版本 tag 发布）。
+1. 从发布页下载安装器 `Netmusic-<版本>-win-x64-setup.exe` 与校验文件 `Netmusic-<版本>-win-x64-setup.exe.sha256`（`v0.2.0` 起改用 `setup.exe` 安装器；更早的 `v0.1.0` 历史附件仍是旧 `zip`）。
 2. 校验下载包（PowerShell，两个哈希应完全一致，不区分大小写）：
 
    ```powershell
-   Get-FileHash .\Netmusic-0.1.0-win-x64-setup.exe -Algorithm SHA256
-   Get-Content .\Netmusic-0.1.0-win-x64-setup.exe.sha256   # 形如 <sha256>  <文件名>
+   Get-FileHash .\Netmusic-0.2.0-win-x64-setup.exe -Algorithm SHA256
+   Get-Content .\Netmusic-0.2.0-win-x64-setup.exe.sha256   # 形如 <sha256>  <文件名>
    ```
 
 3. **图形安装**：双击运行 `setup.exe`（未签名，SmartScreen 提示未知发布者时请核对上一步 SHA256 并确认来自官方发布页）。界面可「浏览…」或输入**自定义插件安装位置**，默认 `%LOCALAPPDATA%\Programs\Netmusic`（当前用户可写、无需管理员权限）；确认后点「安装」。安装器自动完成解包，**模型静默安装到所选安装目录下的 `model\` 子目录**（`<安装目录>\model\beat_this_small0.onnx`、`<安装目录>\model\keynet.onnx`），没有单独的模型目录选项或额外确认步骤。插件 bundle 位于 `<安装目录>\Netmusic.vst3\`，其中 `onnxruntime.dll` 在 `Contents\x86_64-win\`（紧贴插件二进制），许可在 `Contents\Resources\licenses\`。
@@ -59,9 +59,9 @@ node scripts/check-release-workflow.mjs --self-test  # 校验器自检（真实�
 
    ```powershell
    # 静默安装到自定义目录（也支持 /VERYSILENT；退出码 0 为成功）
-   .\Netmusic-0.1.0-win-x64-setup.exe /SILENT /DIR="D:\VST3\Netmusic"
+   .\Netmusic-0.2.0-win-x64-setup.exe /SILENT /DIR="D:\VST3\Netmusic"
    # 静默卸载（也可直接运行 <安装目录>\uninstall.exe）
-   .\Netmusic-0.1.0-win-x64-setup.exe /UNINSTALL /SILENT /DIR="D:\VST3\Netmusic"
+   .\Netmusic-0.2.0-win-x64-setup.exe /UNINSTALL /SILENT /DIR="D:\VST3\Netmusic"
    ```
 
    如需装到 `C:\Program Files\Common Files\VST3\Netmusic` 等系统保护目录，请用管理员身份运行安装器并确保目录可写。安装时请先关闭正在加载本插件的 FL Studio；安装器带事务回滚，文件被占用或写入失败会自动还原，不留半截安装。
@@ -200,6 +200,6 @@ src/plugin/           插件 C++ 源码（netmusic、projectstate、ui/*、net/*
 tools/{probe,nettest,editortest,testwav}/  冒烟与测试宿主、合成测试音频
 tools/setup/          setup.cpp 原生 setup.exe 安装器/卸载器源码
 .toolchain/ .runtime/ dist/ build/  [gitignored] 工具链、运行时数据（.runtime 仅开发构建；安装版用 %LOCALAPPDATA%\NetmusicVST）、产物与中间文件
-VERSION               单一版本源（纯文本，当前 0.1.0；发版 tag v<VERSION>）
+VERSION               单一版本源（纯文本，当前 0.2.0；发版 tag v<VERSION>）
 1.js                  网易云接口参考实现（只读）
 ```
