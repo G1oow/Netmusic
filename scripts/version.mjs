@@ -1,6 +1,6 @@
 // Single project version source: the plain-text VERSION file at the repo root.
 // Read by build.mjs (generated C++ header + Windows VERSIONINFO resource), package-release.mjs
-// (zip name, install notes, release tag check) and the release workflow's tag check.
+// (setup.exe name, install notes, release tag check) and the release workflow's tag check.
 import fs from 'node:fs';
 import path from 'node:path';
 

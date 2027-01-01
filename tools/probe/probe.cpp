@@ -33,18 +33,6 @@ using GetFactoryProc = IPluginFactory* (*) ();
 
 int gFailures = 0;
 
-std::wstring WidenPath (const char* path)
-{
-    if (! path)
-        return {};
-    const int n = MultiByteToWideChar (CP_ACP, 0, path, -1, nullptr, 0);
-    if (n <= 1)
-        return {};
-    std::wstring out (static_cast<size_t> (n - 1), L'\0');
-    MultiByteToWideChar (CP_ACP, 0, path, -1, out.data (), n);
-    return out;
-}
-
 bool ReadVersionString (const std::wstring& file, const wchar_t* key, std::wstring& out)
 {
     DWORD dummy = 0;
@@ -526,12 +514,20 @@ void RunT13Windowless (IComponent* comp, IAudioProcessor* proc, IEditController*
 
 } // namespace
 
-int main (int argc, char** argv)
+int wmain (int argc, wchar_t** argv)
 {
-    const char* path = argc > 1 ? argv[1] : "dist\\Netmusic.vst3\\Contents\\x86_64-win\\Netmusic.vst3";
-    std::printf ("[probe] loading %s\n", path);
+    const std::wstring widePath = argc > 1 ? argv[1] : L"dist\\Netmusic.vst3\\Contents\\x86_64-win\\Netmusic.vst3";
+    std::string utf8Path;
+    const int needed = WideCharToMultiByte (CP_UTF8, 0, widePath.c_str (), -1, nullptr, 0, nullptr, nullptr);
+    if (needed > 0)
+    {
+        utf8Path.resize (static_cast<size_t> (needed));
+        WideCharToMultiByte (CP_UTF8, 0, widePath.c_str (), -1, utf8Path.data (), needed, nullptr, nullptr);
+        utf8Path.resize (static_cast<size_t> (needed - 1));
+    }
+    std::printf ("[probe] loading %s\n", utf8Path.c_str ());
 
-    HMODULE mod = LoadLibraryA (path);
+    HMODULE mod = LoadLibraryW (widePath.c_str ());
     if (! mod)
     {
         std::printf ("  FAIL  LoadLibrary error %lu\n", GetLastError ());
@@ -614,7 +610,7 @@ int main (int argc, char** argv)
     check (std::strcmp (audioVersion, NETMUSIC_VERSION_UTF8) == 0,
            "audio effect version matches the repo VERSION file");
     {
-        const std::wstring modulePath = WidenPath (path);
+        const std::wstring modulePath = widePath;
         std::wstring fv, pv, pn, cn, ofn;
         const bool have = ! modulePath.empty () && ReadVersionString (modulePath, L"FileVersion", fv) &&
                           ReadVersionString (modulePath, L"ProductVersion", pv) &&

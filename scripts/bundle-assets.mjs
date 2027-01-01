@@ -1,6 +1,7 @@
-// Single source of truth for the third-party runtime assets, models and license files that ship
-// inside dist/Netmusic.vst3 (and the copies in build/ used by the test hosts).
-//
+// Single source of truth for the third-party runtime assets, models and license files shipped
+// with Netmusic. `build.mjs` copies them into the dev bundle `dist/Netmusic.vst3` (and test copies
+// in `build/`); `package-release.mjs` maps runtime assets/licenses into the setup.exe bundle and
+// maps model assets into `<InstallDir>/model/` (see ADR 0012).
 // `source` / `toolchainPath` are relative to .toolchain/ (gitignored, see scripts/bootstrap-toolchain.mjs).
 // `sourceUrl` / `sourceRevision` / `sha256` / `size` pin every downloaded file for #20 packaging and
 // license-gate verification. `redistribution`: 'allowed' | 'non-commercial-research' | 'forbidden';
@@ -166,7 +167,7 @@ export function selectLicensesForAssets(allAssets, activeAssets, licenseFiles, {
 }
 
 // Files shipped by earlier manifests (the non-commercial S-KEY key model) that must be removed
-// from dist/ and build/ so a stale copy can never end up in a release zip.
+// from dist/ and build/ so a stale copy can never end up in a release package.
 export const OBSOLETE_BUNDLE_FILES = [
   'Contents/Resources/skey.onnx',
   'Contents/Resources/licenses/skey-weights-NOTICE.txt',

@@ -603,10 +603,12 @@ export function checkWorkflow(doc) {
   ok(uploadStep.with.name === 'netmusic-release', `upload-artifact 的 name 必须是 netmusic-release，实际：${JSON.stringify(uploadStep.with.name)}`);
   const uploadPath = uploadStep.with.path;
   ok(typeof uploadPath === 'string', 'upload-artifact 的 with.path 必须是字符串');
-  ok(uploadPath.includes('*.zip'), 'upload-artifact 的 with.path 必须包含 *.zip');
-  ok(uploadPath.includes('.sha256'), 'upload-artifact 的 with.path 必须包含 .sha256');
   ok(uploadPath.includes('dist/release'), 'upload-artifact 的 path 必须来自 dist/release');
+  ok(uploadPath.includes('-setup.exe'), 'upload-artifact 的 with.path 必须包含 *-setup.exe（发行产物是原生安装器）');
+  ok(uploadPath.includes('.sha256'), 'upload-artifact 的 with.path 必须包含 .sha256');
+  ok(!uploadPath.includes('.zip'), 'upload-artifact 的 with.path 不得包含 .zip（发行产物已改为 *-setup.exe 安装器）');
   ok(uploadStep.with['if-no-files-found'] === 'error', "upload-artifact 的 if-no-files-found 必须是 'error'");
+  ok(uploadStep.with['retention-days'] === 7, 'upload-artifact 的 retention-days 必须是 7');
 
   //--- 5. release job 的步骤序列 --------------------------------------------------------------
   const relSteps = jobs.release.steps;
@@ -621,6 +623,15 @@ export function checkWorkflow(doc) {
   const relTagIdx = relSteps.findIndex((s) => typeof s.run === 'string' && s.run.includes('check-release-tag.mjs'));
   ok(relTagIdx >= 0, 'jobs.release 缺少 check-release-tag.mjs 复核步骤');
   ok(relTagIdx > downloadIdx, 'tag 复核步骤必须排在下载 artifact 之后');
+
+  // tag / 产物 / sha256 复核步骤：发行产物是自研原生安装器 *-setup.exe（外加同名 .sha256），不再是 .zip。
+  const relTagRun = relSteps[relTagIdx].run;
+  ok(relTagRun.includes('-setup.exe'), 'tag/产物复核步骤必须按 *-setup.exe 安装器检查文件数量与文件名');
+  ok(relTagRun.includes('.sha256'), 'tag/产物复核步骤必须校验 .sha256 校验和文件');
+  ok(!relTagRun.includes('*.zip'), 'tag/产物复核步骤不得再以 *.zip 作为发行产物过滤条件（发行产物是 *-setup.exe）');
+  ok(relTagRun.includes('Get-FileHash'), 'tag/产物复核步骤必须用 Get-FileHash 实算安装器哈希');
+  ok(relTagRun.includes('SHA256'), 'tag/产物复核步骤必须用 SHA256 算法实算安装器哈希');
+  ok(relTagRun.includes('check-release-tag.mjs'), 'tag/产物复核步骤必须复核 tag 与 VERSION 一致');
 
   const notesSteps = relSteps.filter(
     (s) => typeof s.run === 'string' && s.run.includes('package-release.mjs') && s.run.includes('--release-notes'),
@@ -651,8 +662,14 @@ export function checkWorkflow(doc) {
   ok(ghCode.includes('--notes-file') && ghCode.includes('release-notes.md'), 'gh release create 必须用 --notes-file 引用生成的 Release Notes');
   ok(ghCode.includes('--title '), 'gh release create 必须显式设置 --title');
   ok(ghCode.includes('--verify-tag'), 'gh release create 必须带 --verify-tag（tag 不存在时直接失败，不新建提交引用）');
-  ok(ghCode.includes('.zip'), 'gh release create 必须上传 zip 产物');
+  ok(ghCode.includes('-setup.exe'), 'gh release create 必须上传 *-setup.exe 安装器产物');
+  ok(!ghCode.includes('.zip'), 'gh release create 不得再上传 .zip（发行产物已改为 *-setup.exe 安装器）');
   ok(ghCode.includes('.sha256'), 'gh release create 必须上传 .sha256 产物');
+  // 真正传给 gh 的上传参数必须是安装器与校验和两个变量（而不是改名成别的东西）。
+  const ghCreateLines = ghCode.split('\n').filter((l) => l.includes('gh release create'));
+  ok(ghCreateLines.length === 1, `gh release create 命令应恰好占 1 行，实际 ${ghCreateLines.length} 行`);
+  ok(ghCreateLines[0].includes('$exePath'), 'gh release create 命令行必须上传安装器变量 $exePath');
+  ok(ghCreateLines[0].includes('$shaPath'), 'gh release create 命令行必须上传校验和变量 $shaPath');
   ok(!ghCode.includes('--clobber'), 'gh release create 不得使用 --clobber 覆盖已有 Release');
   ok(!/gh\s+release\s+delete/.test(ghCode), '不得删除已存在的 Release');
   ok(!/Write-Host[^\n]*GH_TOKEN|Write-Output[^\n]*GH_TOKEN|echo[^\n]*GH_TOKEN/i.test(codeOf(ghStep.run)), '不得打印 GH_TOKEN');
@@ -929,6 +946,79 @@ function runSelfTest() {
   {
     const badSyntax = mutateLine(realText, (l) => /^ {4}runs-on: windows-latest$/.test(l), () => '    runs-on windows-latest');
     assertRejects('YAML 文本含无法识别的语法', () => parseYaml(badSyntax));
+  }
+
+  //--- E. 坏例（发行产物是自研原生安装器 *-setup.exe + 同名 .sha256，不得回退成 .zip） ----------
+  const uploadStepOf = (d) =>
+    buildStep(d, (s) => typeof s.uses === 'string' && s.uses.startsWith('actions/upload-artifact@'));
+  const relTagStepOf = (d) => relStep(d, (s) => typeof s.run === 'string' && s.run.includes('check-release-tag.mjs'));
+  const ghStepOf = (d) => relStep(d, (s) => typeof s.run === 'string' && s.run.includes('gh release create'));
+
+  // 28a) upload-artifact 的 path 改回 *.zip
+  {
+    const d = clone();
+    const s = uploadStepOf(d);
+    const before = s.with.path;
+    s.with.path = s.with.path.replace('*-setup.exe', '*.zip');
+    assert(s.with.path !== before && s.with.path.includes('*.zip'), 'upload path 变异必须真的把 *-setup.exe 改回 *.zip');
+    assertRejects('upload-artifact 的 path 改回 dist/release/*.zip', () => checkWorkflow(d));
+  }
+  // 28b) upload-artifact 的 path 追加 *.zip（即使仍含 *-setup.exe 也要拒绝）
+  {
+    const d = clone();
+    const s = uploadStepOf(d);
+    const before = s.with.path;
+    s.with.path = `${s.with.path}\n            dist/release/*.zip`;
+    assert(s.with.path !== before && s.with.path.includes('*.zip') && s.with.path.includes('-setup.exe'), 'upload path 变异必须真的追加了 *.zip');
+    assertRejects('upload-artifact 的 path 额外包含 *.zip', () => checkWorkflow(d));
+  }
+  // 29) Verify tag 步骤把 *-setup.exe 过滤改回 *.zip
+  {
+    const d = clone();
+    const s = relTagStepOf(d);
+    const before = s.run;
+    s.run = s.run.replace('*-setup.exe', '*.zip');
+    assert(s.run !== before && s.run.includes('*.zip'), 'Verify tag 变异必须真的把 *-setup.exe 过滤改回 *.zip');
+    assertRejects('Verify tag 步骤把 *-setup.exe 过滤改回 *.zip', () => checkWorkflow(d));
+  }
+  // 30) Verify tag 步骤不再用 Get-FileHash 实算哈希（换成常量；保留 SHA256 / .sha256 / -setup.exe
+  //     / check-release-tag.mjs 等其余检查项，确保拦截点就是 Get-FileHash 断言）
+  {
+    const d = clone();
+    const s = relTagStepOf(d);
+    const before = s.run;
+    s.run = s.run.replace(
+      '(Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.Trim().ToLowerInvariant()',
+      "('0' * 64) # 不再实算 SHA256",
+    );
+    assert(s.run !== before && !s.run.includes('Get-FileHash'), 'Verify tag 变异必须真的去掉 Get-FileHash');
+    assert(
+      s.run.includes('SHA256') && s.run.includes('.sha256') && s.run.includes('-setup.exe') && s.run.includes('check-release-tag.mjs'),
+      'Verify tag 变异只应改动哈希计算，其余检查项必须仍然成立',
+    );
+    assertRejects('Verify tag 步骤去掉 Get-FileHash（不实算哈希）', () => checkWorkflow(d));
+  }
+  // 31) gh release create 把安装器上传参数 $exePath 换成 $zipPath
+  {
+    const d = clone();
+    const s = ghStepOf(d);
+    const before = s.run;
+    s.run = s.run.replace(' $exePath $shaPath', ' $zipPath $shaPath');
+    assert(s.run !== before && s.run.includes('$zipPath $shaPath'), 'gh 变异必须真的把上传参数 $exePath 换成 $zipPath');
+    assertRejects('gh release create 上传参数 $exePath 换成 $zipPath', () => checkWorkflow(d));
+  }
+  // 32) gh release create 漏传 $shaPath（只剩 $exePath）
+  {
+    const d = clone();
+    const s = ghStepOf(d);
+    const before = s.run;
+    s.run = s.run.replace(' $exePath $shaPath', ' $exePath');
+    const createLine = s.run.split('\n').find((l) => l.includes('gh release create'));
+    assert(
+      s.run !== before && typeof createLine === 'string' && createLine.includes('$exePath') && !createLine.includes('$shaPath'),
+      'gh 变异必须真的让 gh release create 行只剩 $exePath',
+    );
+    assertRejects('gh release create 漏传 .sha256 校验和（$shaPath）', () => checkWorkflow(d));
   }
   // 27) 坏例经 checkFile 路径也要失败（CLI 级别的拒绝）
   assert(real.checks > 40, `真实文件应产生足够多的检查项，实际 ${real.checks}`);

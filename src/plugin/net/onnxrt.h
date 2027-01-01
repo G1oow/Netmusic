@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -34,9 +35,21 @@ void Init ();
 // Test seam (never used in production): number of OrtEnv objects successfully created so far.
 int EnvCreationCountForTest ();
 
-// Resolves a bundled model file: NETMUSIC_MODELS_DIR, then <module>\..\Resources,
-// then <module>\models. Returns an empty string when none of them exist.
+// Resolves a model file in this order: NETMUSIC_MODELS_DIR (exclusive override, no fallback),
+// then <moduleDir>\..\..\..\model (the ./model directory next to an installed Netmusic.vst3, i.e.
+// <InstallDir>\model), then <moduleDir>\model (flat layout), then <moduleDir>\..\Resources (the
+// dev/release bundle's Contents/Resources) and finally <moduleDir>\models (the test model dir).
+// Returns an empty string when none of them exist.
 std::wstring FindModel (const wchar_t* fileName);
+
+// Same lookup as FindModel but with an explicit module directory (the directory holding the
+// plugin module / onnxruntime.dll), so callers and tests do not depend on Runtime::ModuleDir().
+// Preconditions: a null/empty |fileName|, a name containing '/', '\\' or equal to "."/"..", or an
+// empty |moduleDir| yield an empty string (no path traversal out of the search roots). A non-empty
+// NETMUSIC_MODELS_DIR still wins exclusively: only <envDir>\<fileName> is probed and a miss
+// returns an empty string, disabling every fallback. Every returned path is lexically_normal(),
+// so it never carries ".." segments, and only existing non-directory files are returned.
+std::wstring FindModelInDir (const std::filesystem::path& moduleDir, const wchar_t* fileName);
 
 // Test seam (never set in production): observer invoked with true right before an inference Run
 // enters ONNX Runtime and false after it returns, so tests can cancel deterministically inside Run.

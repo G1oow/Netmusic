@@ -1,6 +1,6 @@
 # 运行时数据（缓存音频/配置/登录态）放仓库内 `.runtime/`，Cookie 明文保存
 
-<!-- status: accepted (amended by 0011 for distributed/installed bundles) -->
+<!-- status: accepted (amended by 0011 for distributed/installed bundles; installation method updated by 0012) -->
 
 ## 原始决策（#01）——历史脉络
 
@@ -23,7 +23,7 @@
 |---|---|---|---|---|
 | 1 | 环境变量 `NETMUSIC_DATA_DIR` 非空 | 该目录原样使用（隔离测试与自定义；**生产同样生效，慎设**） | — | `override` |
 | 2 | 模块（`Netmusic.vst3`）位于 `<repo>/dist/Netmusic.vst3/...`，且 `<repo>` 含 `AGENTS.md`（自模块目录向上最多 12 层） | `<repo>/.runtime` | `false` | `repo` |
-| 3 | 其它一切情况：Release zip 解压到任意目录、复制到 `C:\Program Files\Common Files\VST3`、FL 自定义搜索路径，甚至某个上级目录碰巧有 stray `AGENTS.md` 但模块不在其 `dist/Netmusic.vst3/` 下 | `%LOCALAPPDATA%\NetmusicVST` | `true` | `installed` |
+| 3 | 其它一切情况：`setup.exe` 安装到自定义目录、Release 包解压/复制到任意目录（含 `C:\Program Files\Common Files\VST3`、FL 自定义搜索路径），甚至某个上级目录碰巧有 stray `AGENTS.md` 但模块不在其 `dist/Netmusic.vst3/` 下 | `%LOCALAPPDATA%\NetmusicVST` | `true` | `installed` |
 
 - 第 2 档的判据是**两个条件同时成立**：某个祖先目录有 `AGENTS.md`，且模块相对该祖先的路径以 `dist/netmusic.vst3/` 开头（大小写不敏感、统一 `/` 分隔）。非 repo 模式下 `repoRoot` 为空。
 - `%LOCALAPPDATA%\NetmusicVST` 由 `SHGetKnownFolderPath(FOLDERID_LocalAppData)` 取得 LocalAppData 后拼 `NetmusicVST`；只有该调用极端失败时才退到 `./NetmusicVST`。

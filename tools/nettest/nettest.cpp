@@ -2829,6 +2829,193 @@ int CmdOnnxTest ()
     return ok ? 0 : 1;
 }
 
+// nettest modelpath [--module-dir <dir>] <fileName>
+// Prints found=<bool> and path=<resolved path> and always exits 0 when the arguments parse (the
+// caller inspects "found"); 2 on a usage error.
+int CmdModelPath (int argc, wchar_t** argv)
+{
+    const wchar_t* usage = L"usage: nettest modelpath [--module-dir <dir>] <fileName>";
+    bool haveModuleDir = false;
+    std::filesystem::path moduleDir;
+    std::wstring fileName;
+    for (int i = 2; i < argc; ++i)
+    {
+        const std::wstring arg = argv[i];
+        if (arg == L"--module-dir")
+        {
+            if (i + 1 >= argc)
+            {
+                Print (L"error", usage);
+                return 2;
+            }
+            moduleDir = std::filesystem::path (argv[++i]);
+            haveModuleDir = true;
+        }
+        else if (fileName.empty ())
+        {
+            fileName = arg;
+        }
+        else
+        {
+            Print (L"error", usage);
+            return 2;
+        }
+    }
+    if (fileName.empty ())
+    {
+        Print (L"error", usage);
+        return 2;
+    }
+    const std::wstring found = haveModuleDir ? Onnx::FindModelInDir (moduleDir, fileName.c_str ())
+                                             : Onnx::FindModel (fileName.c_str ());
+    Print (L"found", found.empty () ? L"false" : L"true");
+    Print (L"path", found);
+    return 0;
+}
+
+// Separator-normalised, case-folded key so two spellings of the same path compare equal.
+std::wstring ModelPathKey (const std::filesystem::path& p)
+{
+    std::wstring s = p.lexically_normal ().generic_wstring ();
+    while (s.size () > 1 && s.back () == L'/')
+        s.pop_back ();
+    for (wchar_t& c : s)
+        c = static_cast<wchar_t> (towlower (c == L'\\' ? L'/' : c));
+    return s;
+}
+
+// Deletes the synthetic WAV and its analysis sidecar on every exit path, and removes the temp
+// directory only when it ends up empty (a caller-supplied directory keeps its other files).
+struct ModelInstallCleanup
+{
+    std::filesystem::path wav;
+    std::filesystem::path sidecar;
+    std::filesystem::path dir;
+    ~ModelInstallCleanup ()
+    {
+        std::error_code ec;
+        if (! wav.empty ())
+            std::filesystem::remove (wav, ec);
+        if (! sidecar.empty ())
+            std::filesystem::remove (sidecar, ec);
+        if (! dir.empty () && std::filesystem::is_directory (dir, ec) && std::filesystem::is_empty (dir, ec))
+            std::filesystem::remove (dir, ec);
+    }
+};
+
+// nettest modelinstalltest --expect-model-dir <dir> [--analyze-dir <tempDir>] <fileName1> [...]
+// Proves the installed layout (<InstallDir>\model next to the module directory) without any
+// NETMUSIC_MODELS_DIR / NETMUSIC_ONNXRUNTIME_DLL override: the runtime is loaded from this
+// executable's directory and every model name must resolve to <expect-model-dir>\<fileName>.
+// With --analyze-dir a synthetic WAV is analyzed and must produce model (not DSP) results.
+int CmdModelInstallTest (int argc, wchar_t** argv)
+{
+    const wchar_t* usage = L"usage: nettest modelinstalltest --expect-model-dir <dir> [--analyze-dir <tempDir>] "
+                           L"<fileName1> [fileName2 ...]";
+    bool ok = true;
+    std::filesystem::path expectDir;
+    std::filesystem::path analyzeDir;
+    bool haveAnalyze = false;
+    std::vector<std::wstring> names;
+    for (int i = 2; i < argc; ++i)
+    {
+        const std::wstring arg = argv[i];
+        if (arg == L"--expect-model-dir")
+        {
+            if (i + 1 >= argc)
+            {
+                Print (L"error", usage);
+                return 2;
+            }
+            expectDir = std::filesystem::path (argv[++i]);
+        }
+        else if (arg == L"--analyze-dir")
+        {
+            if (i + 1 >= argc)
+            {
+                Print (L"error", usage);
+                return 2;
+            }
+            analyzeDir = std::filesystem::path (argv[++i]);
+            haveAnalyze = true;
+        }
+        else if (! arg.empty () && arg[0] == L'-')
+        {
+            Print (L"error", L"unknown option: " + arg);
+            return 2;
+        }
+        else
+        {
+            names.push_back (arg);
+        }
+    }
+    if (expectDir.empty () || names.empty ())
+    {
+        Print (L"error", usage);
+        return 2;
+    }
+    expectDir = expectDir.lexically_normal ();
+
+    EnvGuard modelsGuard (L"NETMUSIC_MODELS_DIR");
+    EnvGuard ortGuard (L"NETMUSIC_ONNXRUNTIME_DLL");
+    // Clear both overrides so the runtime loads from this executable's directory and FindModel()
+    // resolves through the module-directory search order, then reset the loader state.
+    SetEnvironmentVariableW (L"NETMUSIC_MODELS_DIR", nullptr);
+    SetEnvironmentVariableW (L"NETMUSIC_ONNXRUNTIME_DLL", nullptr);
+    Onnx::Shutdown ();
+    Onnx::Init ();
+
+    for (const std::wstring& name : names)
+    {
+        const std::wstring found = Onnx::FindModel (name.c_str ());
+        const std::filesystem::path expected = (expectDir / name).lexically_normal ();
+        std::error_code ec;
+        const bool exists = ! found.empty () && std::filesystem::is_regular_file (found, ec);
+        const bool matches = ! found.empty () && ModelPathKey (found) == ModelPathKey (expected);
+        TCheck (ok, L"model-path:" + name, ! found.empty () && matches && exists);
+        if (found.empty ())
+            Print (L"model-FAIL", name + L" not found, expected " + expected.wstring ());
+        else if (! matches)
+            Print (L"model-FAIL", name + L" resolved to " + found + L", expected " + expected.wstring ());
+        else if (! exists)
+            Print (L"model-FAIL", name + L" resolved to a missing file " + found);
+    }
+
+    if (haveAnalyze)
+    {
+        const bool apiOk = Onnx::Api () != nullptr;
+        TCheck (ok, L"model-runtime-from-module-dir", apiOk);
+        if (! apiOk)
+            Print (L"model-FAIL", L"onnxruntime.dll could not be loaded from the module directory");
+
+        std::error_code ec;
+        std::filesystem::create_directories (analyzeDir, ec);
+        ModelInstallCleanup cleanup;
+        cleanup.dir = analyzeDir;
+        cleanup.wav = analyzeDir / L"nm-model-install-test.wav";
+        cleanup.sidecar = std::filesystem::path (cleanup.wav.wstring () + L".analysis.txt");
+        const bool wavOk = TestWav::Write (cleanup.wav, 120.0, 0, false, 10.0);
+        TCheck (ok, L"model-analyze-wav-generated", wavOk);
+        if (wavOk)
+        {
+            const Analysis::Result r = Analysis::AnalyzeFile (cleanup.wav.wstring (), true, nullptr);
+            TCheck (ok, L"model-analyze-ok", r.ok);
+            TCheck (ok, L"model-analyze-bpm-from-model", r.ok && r.bpmFromModel);
+            TCheck (ok, L"model-analyze-key-from-model", r.ok && r.keyFromModel);
+            if (! (r.ok && r.bpmFromModel && r.keyFromModel))
+                Print (L"model-FAIL", L"analysis did not use both models: ok=" + std::wstring (r.ok ? L"1" : L"0") +
+                                          L" bpmFromModel=" + (r.bpmFromModel ? L"1" : L"0") +
+                                          L" keyFromModel=" + (r.keyFromModel ? L"1" : L"0") +
+                                          (r.error.empty () ? std::wstring () : L" error=" + r.error));
+        }
+    }
+
+    // Leave the loader armed for whichever command runs next in this process.
+    Onnx::Init ();
+    Print (L"modelinstalltest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
 // Automated reference alignment for the MusicalKeyCNN front end (issue #21): the deterministic
 // synthetic signal below was run through librosa 1.1.0 cqt(sr=44100, hop_length=8820, n_bins=105,
 // bins_per_octave=24, fmin=65) + onnxruntime keynet.onnx in the scratch venv; the CQT probes,
@@ -3052,7 +3239,7 @@ int main ()
     wchar_t** argv = CommandLineToArgvW (GetCommandLineW (), &argc);
     if (! argv || argc < 2)
     {
-        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache [--yes]|cfgtest|analyzetest|onnxtest|rsa|aes|analyze|beatgen|logmel|keycqt|qr|qrkey|qrcheck|selftest ...");
+        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache [--yes]|cfgtest|analyzetest|onnxtest|rsa|aes|analyze|beatgen|logmel|keycqt|qr|qrkey|qrcheck|modelpath|modelinstalltest|selftest ...");
         if (argv)
             LocalFree (argv);
         return 2;
@@ -3111,6 +3298,10 @@ int main ()
         rc = CmdOnnxTest ();
     else if (cmd == L"envtest")
         rc = CmdEnvTest ();
+    else if (cmd == L"modelpath")
+        rc = CmdModelPath (argc, argv);
+    else if (cmd == L"modelinstalltest")
+        rc = CmdModelInstallTest (argc, argv);
     else if (cmd == L"selftest")
         rc = CmdSelfTest ();
     else

@@ -40,7 +40,8 @@ function stringEntry(key, value) {
   return block({ key, value: valueBuf, valueLength: valueBuf.length / 2, type: 1 });
 }
 
-export function fixedFileInfo(parsed) {
+// fileType is written into the fixed file info (offset 36): 2 = VFT_DLL (default), 1 = VFT_APP.
+export function fixedFileInfo(parsed, fileType = 2) {
   const [a, b, c, d] = versionNumbers(parsed);
   const buf = Buffer.alloc(52);
   buf.writeUInt32LE(0xfeef04bd, 0); // dwSignature
@@ -52,23 +53,35 @@ export function fixedFileInfo(parsed) {
   buf.writeUInt32LE(0x0000003f, 24); // dwFileFlagsMask
   buf.writeUInt32LE(0, 28); // dwFileFlags
   buf.writeUInt32LE(0x00040004, 32); // VOS_NT_WINDOWS32
-  buf.writeUInt32LE(2, 36); // VFT_DLL
+  buf.writeUInt32LE(fileType, 36); // dwFileType (VFT_DLL = 2, VFT_APP = 1)
   buf.writeUInt32LE(0, 40); // dwFileSubtype
   buf.writeUInt32LE(0, 44); // dwFileDateMS
   buf.writeUInt32LE(0, 48); // dwFileDateLS
   return buf;
 }
 
-// VS_VERSIONINFO block (RT_VERSION resource payload).
-export function versionInfoBlock(parsed, vendor = VENDOR) {
+// VS_VERSIONINFO block (RT_VERSION resource payload). Every option is optional and defaults to
+// the plugin identity, so the no-options output stays byte-identical.
+//   options.fileDescription  default `${PROJECT_NAME} VST3 plugin`
+//   options.internalName     default PROJECT_NAME
+//   options.originalFilename default `${PROJECT_NAME}.vst3`
+//   options.productName      default PROJECT_NAME
+//   options.fileType         default 2 (VFT_DLL); 1 = VFT_APP for standalone executables
+export function versionInfoBlock(parsed, vendor = VENDOR, options = {}) {
+  const opts = options || {};
+  const fileDescription = opts.fileDescription !== undefined ? String(opts.fileDescription) : `${PROJECT_NAME} VST3 plugin`;
+  const internalName = opts.internalName !== undefined ? String(opts.internalName) : PROJECT_NAME;
+  const originalFilename = opts.originalFilename !== undefined ? String(opts.originalFilename) : `${PROJECT_NAME}.vst3`;
+  const productName = opts.productName !== undefined ? String(opts.productName) : PROJECT_NAME;
+  const fileType = opts.fileType !== undefined ? opts.fileType : 2;
   const strings = [
     ['CompanyName', vendor],
-    ['FileDescription', `${PROJECT_NAME} VST3 plugin`],
+    ['FileDescription', fileDescription],
     ['FileVersion', parsed.version],
-    ['InternalName', PROJECT_NAME],
+    ['InternalName', internalName],
     ['LegalCopyright', `Copyright (C) ${vendor}`],
-    ['OriginalFilename', `${PROJECT_NAME}.vst3`],
-    ['ProductName', PROJECT_NAME],
+    ['OriginalFilename', originalFilename],
+    ['ProductName', productName],
     ['ProductVersion', parsed.version],
   ];
   const stringTable = block({
@@ -84,7 +97,7 @@ export function versionInfoBlock(parsed, vendor = VENDOR) {
   const varFileInfo = block({ key: 'VarFileInfo', type: 1, children: [varEntry] });
   return block({
     key: 'VS_VERSION_INFO',
-    value: fixedFileInfo(parsed),
+    value: fixedFileInfo(parsed, fileType),
     type: 0,
     children: [stringFileInfo, varFileInfo],
   });
@@ -119,8 +132,8 @@ export function resourceDirectory(dataLength) {
 }
 
 // Minimal COFF object with .rsrc$01 (directory + one relocation) and .rsrc$02 (version data).
-export function buildVersionObject(parsed, vendor = VENDOR) {
-  const data = versionInfoBlock(parsed, vendor);
+export function buildVersionObject(parsed, vendor = VENDOR, options = {}) {
+  const data = versionInfoBlock(parsed, vendor, options);
   const { buf: rsrc, dataEntryOff } = resourceDirectory(data.length);
   const rsrcRaw = Buffer.alloc(align4(rsrc.length));
   rsrc.copy(rsrcRaw);

@@ -93,7 +93,7 @@ jobs:
         with:
           name: netmusic-release
           path: |
-            dist/release/*.zip
+            dist/release/*-setup.exe
             dist/release/*.sha256
           if-no-files-found: error
           retention-days: 7
@@ -126,19 +126,21 @@ jobs:
           node scripts/check-release-tag.mjs "${{ github.ref_name }}"
           $dir = 'dist/release'
           $all = @(Get-ChildItem -LiteralPath $dir -File)
-          $zips = @(Get-ChildItem -LiteralPath $dir -Filter *.zip -File)
+          $exes = @(Get-ChildItem -LiteralPath $dir -Filter *-setup.exe -File)
           $shas = @(Get-ChildItem -LiteralPath $dir -Filter *.sha256 -File)
-          if ($zips.Count -ne 1) { throw "预期 $dir 中恰好 1 个 .zip，实际 $($zips.Count) 个" }
+          if ($exes.Count -ne 1) { throw "预期 $dir 中恰好 1 个 *-setup.exe 安装器，实际 $($exes.Count) 个" }
           if ($shas.Count -ne 1) { throw "预期 $dir 中恰好 1 个 .sha256，实际 $($shas.Count) 个" }
-          if ($all.Count -ne 2) { throw "$dir 中存在多余文件：$((($all | ForEach-Object { $_.Name }) -join ', '))" }
-          $zip = $zips[0]
+          if ($all.Count -ne 2) { throw "预期 $dir 中恰好 1 个 *-setup.exe 与 1 个 .sha256（共 2 个文件），多余文件：$((($all | ForEach-Object { $_.Name }) -join ', '))" }
+          $exe = $exes[0]
           $sha = $shas[0]
-          if ($sha.Name -ne ($zip.Name + '.sha256')) { throw "sha256 文件名与 zip 不匹配：$($sha.Name) / $($zip.Name)" }
+          if (-not $exe.Name.EndsWith('-setup.exe')) { throw "发行产物必须是 *-setup.exe 安装器，实际：$($exe.Name)" }
+          if ($sha.Name -ne ($exe.Name + '.sha256')) { throw "sha256 文件名与安装器不匹配：$($sha.Name) / $($exe.Name)" }
           $recorded = ((Get-Content -LiteralPath $sha.FullName -Raw).Trim() -split '\s+')[0].Trim().ToLowerInvariant()
-          $actual = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.Trim().ToLowerInvariant()
-          if ($actual.Length -ne 64) { throw "下载到的 zip 计算出的 sha256 长度异常：$($actual.Length)" }
-          if ($recorded -ne $actual) { throw "zip 与 .sha256 不一致：记录 $recorded，实际 $actual" }
-          Write-Host "[release] verified $($zip.Name) sha256=$actual"
+          if ($recorded.Length -ne 64) { throw ".sha256 中记录的哈希长度异常：$($recorded.Length)" }
+          $actual = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.Trim().ToLowerInvariant()
+          if ($actual.Length -ne 64) { throw "下载到的安装器计算出的 sha256 长度异常：$($actual.Length)" }
+          if ($recorded -ne $actual) { throw "安装器与 .sha256 不一致：记录 $recorded，实际 $actual" }
+          Write-Host "[release] verified $($exe.Name) sha256=$actual"
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
           New-Item -ItemType Directory -Force build | Out-Null
           node scripts/package-release.mjs --mode public --release-notes | Out-File -FilePath build/release-notes.md -Encoding utf8NoBom
@@ -153,12 +155,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Get-Content -LiteralPath VERSION -Raw).Trim()
-          $zips = @(Get-ChildItem -LiteralPath dist/release -Filter *.zip -File)
+          $exes = @(Get-ChildItem -LiteralPath dist/release -Filter *-setup.exe -File)
           $shas = @(Get-ChildItem -LiteralPath dist/release -Filter *.sha256 -File)
-          if ($zips.Count -ne 1 -or $shas.Count -ne 1) { throw '预期 dist/release 下恰好 1 个 .zip 与 1 个 .sha256' }
-          $zipPath = $zips[0].FullName
+          if ($exes.Count -ne 1 -or $shas.Count -ne 1) { throw '预期 dist/release 下恰好 1 个 *-setup.exe 与 1 个 .sha256' }
+          $exePath = $exes[0].FullName
           $shaPath = $shas[0].FullName
           if (-not (Test-Path -LiteralPath build/release-notes.md)) { throw '缺少 build/release-notes.md' }
           # --verify-tag：tag 不存在时直接失败，不让 gh 从默认分支新建提交引用。
           # 不加 --clobber、不删除已存在的 Release（同名 Release 已存在时让它失败，人工处理）。
-          gh release create "${{ github.ref_name }}" --verify-tag --title "Netmusic $version" --notes-file build/release-notes.md $zipPath $shaPath
+          gh release create "${{ github.ref_name }}" --verify-tag --title "Netmusic $version" --notes-file build/release-notes.md $exePath $shaPath

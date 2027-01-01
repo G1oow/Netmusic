@@ -13,6 +13,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <mutex>
 #include <system_error>
@@ -230,25 +231,41 @@ void SetRunObserverForTest (RunObserver observer)
     g_runObserver.store (observer, std::memory_order_release);
 }
 
-std::wstring FindModel (const wchar_t* fileName)
+std::wstring FindModelInDir (const std::filesystem::path& moduleDir, const wchar_t* fileName)
 {
+    if (! fileName || ! *fileName)
+        return {};
+    const std::wstring name (fileName);
+    if (name == L"." || name == L".." || name.find (L'/') != std::wstring::npos ||
+        name.find (L'\\') != std::wstring::npos)
+    {
+        // Defensive: the model name is always a bare file name, never a relative path.
+        return {};
+    }
     const std::wstring envDir = Runtime::EnvString (L"NETMUSIC_MODELS_DIR");
     if (! envDir.empty ())
     {
-        // An explicit override also disables the bundled fallback (handy for testing the DSP path).
-        const std::wstring candidate = envDir + L"\\" + fileName;
-        return FileExists (candidate) ? candidate : std::wstring ();
+        // An explicit override also disables the bundled/installed fallback
+        // (handy for testing the DSP path).
+        const std::filesystem::path candidate = (std::filesystem::path (envDir) / name).lexically_normal ();
+        return FileExists (candidate.wstring ()) ? candidate.wstring () : std::wstring ();
     }
-    const std::wstring dir = Runtime::ModuleDir ().wstring ();
-    if (dir.empty ())
+    if (moduleDir.empty ())
         return {};
-    for (const wchar_t* rel : {L"\\..\\Resources\\", L"\\models\\"})
+    // Setup layout: <InstallDir>\model next to <InstallDir>\Netmusic.vst3\Contents\x86_64-win,
+    // then a flat <moduleDir>\model, then the bundle's Contents\Resources and the test models dir.
+    for (const wchar_t* rel : {L"..\\..\\..\\model", L"model", L"..\\Resources", L"models"})
     {
-        const std::wstring candidate = dir + rel + fileName;
-        if (FileExists (candidate))
-            return candidate;
+        const std::filesystem::path candidate = (moduleDir / rel / name).lexically_normal ();
+        if (FileExists (candidate.wstring ()))
+            return candidate.wstring ();
     }
     return {};
+}
+
+std::wstring FindModel (const wchar_t* fileName)
+{
+    return FindModelInDir (Runtime::ModuleDir (), fileName);
 }
 
 Session::~Session ()
