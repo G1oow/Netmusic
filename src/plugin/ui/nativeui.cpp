@@ -3,7 +3,6 @@
 #include "analysis.h"
 #include "drag.h"
 #include "fetch.h"
-#include "fonts.h"
 #include "http.h"
 #include "netease.h"
 #include "qrcode.h"
@@ -20,6 +19,7 @@
 #endif
 #include <d2d1.h>
 #include <dwrite.h>
+#include <dwrite_3.h>
 #include <wincodec.h>
 
 #include <algorithm>
@@ -64,7 +64,7 @@ constexpr UINT kMsgCoverTest = WM_APP + 0x70;      // test hook: start the cover
 constexpr UINT kMsgCancelTest = WM_APP + 0x71;     // test hook: trigger the cancel button action
 constexpr UINT kMsgZoomPersist = WM_APP + 0x72;    // test hook: wp = delta zoom steps, persisted (T04)
 constexpr UINT kMsgLayoutMetrics = WM_APP + 0x73;  // test hook: log measured layout metrics (T05)
-constexpr UINT kMsgFontTest = WM_APP + 0x74;       // test hook: lp = font family to apply (T05)
+constexpr UINT kMsgFontTest = WM_APP + 0x74;       // test hook: lp = font family request (logged, ignored: font is fixed)
 constexpr UINT kMsgLayoutRects = WM_APP + 0x75;    // test hook: log layout rectangles + beat hint (T10)
 constexpr UINT kMsgDropAnimStats = WM_APP + 0x76;  // test hook: drop-stripe timer tick counter (T10)
 constexpr UINT kMsgLinkPlaceholderTest = WM_APP + 0x77; // test hook: render link placeholder to memory DC (T11)
@@ -113,7 +113,6 @@ const wchar_t* const kBeatHintText =
     L"按钮把 BPM（1 位小数）写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。";
 constexpr int kIdLink = 101;
 constexpr int kIdQuality = 102;
-constexpr int kIdFont = 103;
 constexpr int kIdCookie = 104;
 
 constexpr UINT kCbSetMinVisible = 0x1701;
@@ -877,6 +876,72 @@ bool WritePngSnapshot (const std::wstring& path, UINT pxW, UINT pxH, UINT dpi, I
         bmp->Release ();
     return ok;
 }
+// --- Embedded MiSans Bold (PE resource RT_RCDATA type 10, id 101) ------------------------
+// The face ships inside the plugin binary (the build embeds .toolchain/fonts/MiSans-Bold.ttf).
+// Both the GDI child controls (HFONT) and the Direct2D text pipeline read the same mapped image
+// bytes, which stay valid for the lifetime of the module (never FreeResource).
+
+constexpr WORD kEmbeddedFontResourceType = 10;
+constexpr int kEmbeddedFontResourceId = 101;
+constexpr wchar_t kUnifiedFontFamily[] = L"MiSans";
+constexpr int kUnifiedFontWeight = 700; // MiSans-Bold is the only embedded face
+
+struct EmbeddedFontResource
+{
+    const void* data = nullptr;
+    size_t size = 0;
+};
+
+EmbeddedFontResource EmbeddedFontResourceForModule ()
+{
+    static const EmbeddedFontResource res = [] () {
+        EmbeddedFontResource out;
+        const HMODULE mod = ModuleForCode (reinterpret_cast<const void*> (&ModuleForCode));
+        if (! mod)
+            return out;
+        const HRSRC rs = FindResourceW (mod, MAKEINTRESOURCEW (kEmbeddedFontResourceId),
+                                        MAKEINTRESOURCEW (kEmbeddedFontResourceType));
+        if (! rs)
+            return out;
+        const HGLOBAL loaded = LoadResource (mod, rs);
+        if (! loaded)
+            return out;
+        const void* data = LockResource (loaded);
+        const DWORD size = SizeofResource (mod, rs);
+        if (! data || size == 0)
+            return out;
+        out.data = data;
+        out.size = static_cast<size_t> (size);
+        return out;
+    } ();
+    return res;
+}
+
+// Process-wide GDI registration (AddFontMemResourceEx once). Must run before any HFONT is
+// created; the returned handle is intentionally kept for the process lifetime (never removed).
+bool EnsureGdiEmbeddedFont (const std::function<void (const std::wstring&)>& log)
+{
+    static bool done = false;
+    static bool ok = false;
+    if (done)
+        return ok;
+    done = true;
+    const EmbeddedFontResource font = EmbeddedFontResourceForModule ();
+    if (! font.data || font.size == 0)
+    {
+        if (log)
+            log (L"event=font-embed ok=0 reason=resource-missing");
+        return false;
+    }
+    DWORD faceCount = 0;
+    const HANDLE handle = AddFontMemResourceEx (const_cast<void*> (font.data),
+                                                static_cast<DWORD> (font.size), nullptr, &faceCount);
+    ok = handle != nullptr && faceCount > 0;
+    if (log)
+        log (std::wstring (L"event=font-embed ok=") + (ok ? L"1" : L"0") + L" bytes=" +
+             std::to_wstring (font.size) + L" faces=" + std::to_wstring (faceCount));
+    return ok;
+}
 
 class UiGraphics
 {
@@ -887,7 +952,7 @@ public:
                                        reinterpret_cast<void**> (&d2d_))) ||
             ! d2d_)
             return false;
-        if (FAILED (DWriteCreateFactory (DWRITE_FACTORY_TYPE_SHARED, __uuidof (IDWriteFactory),
+        if (FAILED (DWriteCreateFactory (DWRITE_FACTORY_TYPE_SHARED, __uuidof (IDWriteFactory5),
                                          reinterpret_cast<IUnknown**> (&dwrite_))) ||
             ! dwrite_)
             return false;
@@ -895,8 +960,7 @@ public:
                                       __uuidof (IWICImagingFactory), reinterpret_cast<void**> (&wic_))) ||
             ! wic_)
             return false;
-        dwrite_->GetSystemFontCollection (systemFonts_.Put (), FALSE);
-        ResolveFamily ();
+        InitFontCollection ();
         return true;
     }
 
@@ -904,7 +968,12 @@ public:
     {
         ReleaseTarget ();
         ClearFormats ();
-        systemFonts_.Reset ();
+        fontCollection_.Reset ();
+        fontSet_.Reset ();
+        fontFile_.Reset ();
+        if (fontLoader_ && dwrite_)
+            dwrite_->UnregisterFontFileLoader (fontLoader_.Get ());
+        fontLoader_.Reset ();
         if (dwrite_)
         {
             dwrite_->Release ();
@@ -924,17 +993,6 @@ public:
 
     ID2D1Factory* Factory () const { return d2d_; }
     IWICImagingFactory* Wic () const { return wic_; }
-
-    void SetFamily (const std::wstring& family)
-    {
-        const std::wstring next = family.empty () ? std::wstring (L"Segoe UI") : family;
-        if (next != family_)
-        {
-            family_ = next;
-            ResolveFamily ();
-            ClearFormats ();
-        }
-    }
 
     void ClearFormats ()
     {
@@ -959,19 +1017,19 @@ public:
 
     void SetLogger (std::function<void (const std::wstring&)> logger) { logger_ = std::move (logger); }
 
-    // flags: 1 wrap, 2 ellipsis, 4 alignCenter, 8 valignCenter, 16 alignTrailing, 32 mono
-    IDWriteTextFormat* Format (float sizeDip, int weight, int flags)
+    // flags: 1 wrap, 2 ellipsis, 4 alignCenter, 8 valignCenter, 16 alignTrailing, 32 mono (kept for
+    // call-site compatibility; every run now uses the embedded MiSans Bold face and weight).
+    IDWriteTextFormat* Format (float sizeDip, int /*weight*/, int flags)
     {
-        const int effectiveWeight = (flags & 32) == 0 && familyWeight_ > 0 ? familyWeight_ : weight;
-        const FmtKey key {static_cast<int> (std::lround (sizeDip * 10.f)), effectiveWeight, flags};
+        const FmtKey key {static_cast<int> (std::lround (sizeDip * 10.f)), kUnifiedFontWeight, flags};
         auto it = formats_.find (key);
         if (it != formats_.end ())
             return it->second;
         if (! dwrite_)
             return nullptr;
-        const std::wstring family = (flags & 32) ? std::wstring (L"Consolas") : resolvedFamily_;
         IDWriteTextFormat* fmt = nullptr;
-        if (FAILED (dwrite_->CreateTextFormat (family.c_str (), nullptr, static_cast<DWRITE_FONT_WEIGHT> (effectiveWeight),
+        if (FAILED (dwrite_->CreateTextFormat (kUnifiedFontFamily, fontCollection_.Get (),
+                                               static_cast<DWRITE_FONT_WEIGHT> (kUnifiedFontWeight),
                                                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, sizeDip,
                                                L"zh-CN", &fmt)) ||
             ! fmt)
@@ -1103,131 +1161,86 @@ public:
 
     ID2D1RenderTarget* Target () const { return rt_; }
     ID2D1SolidColorBrush* SolidBrush () const { return solidBrush_.Get (); }
-    const std::wstring& ResolvedFamily () const { return resolvedFamily_; }
-    int ResolvedWeight () const { return familyWeight_; }
+    const std::wstring& ResolvedFamily () const
+    {
+        static const std::wstring kFamily = kUnifiedFontFamily;
+        return kFamily;
+    }
+    int ResolvedWeight () const { return kUnifiedFontWeight; }
 
 private:
-    static int StyleTokenWeight (const std::wstring& token)
+    // Builds fontCollection_ from the embedded MiSans Bold image resource through an in-memory
+    // DirectWrite font file loader (loader registered on this instance's shared factory). On any
+    // failure the member stays null and Format() falls back to the system collection, so text still
+    // renders with the system fallback face instead of failing.
+    void InitFontCollection ()
     {
-        std::wstring t;
-        t.reserve (token.size ());
-        for (wchar_t ch : token)
-            t.push_back (static_cast<wchar_t> (towlower (ch)));
-        if (t == L"thin")
-            return 100;
-        if (t == L"extralight" || t == L"ultralight")
-            return 200;
-        if (t == L"light")
-            return 300;
-        if (t == L"semilight" || t == L"demilight")
-            return 350;
-        if (t == L"normal" || t == L"regular" || t == L"book" || t == L"roman")
-            return 400;
-        if (t == L"medium")
-            return 500;
-        if (t == L"demibold" || t == L"semibold")
-            return 600;
-        if (t == L"bold")
-            return 700;
-        if (t == L"extrabold" || t == L"ultrabold")
-            return 800;
-        if (t == L"heavy" || t == L"black")
-            return 900;
-        if (t == L"extrablack" || t == L"ultrablack" || t == L"extraheavy")
-            return 950;
-        // GDI truncates face names to 31 characters, so a trailing style token can be cut short.
-        if (t.size () >= 4 && t.rfind (L"semib", 0) == 0)
-            return 600;
-        if (t.size () >= 4 && t.rfind (L"semil", 0) == 0)
-            return 350;
-        return 0;
-    }
-
-    static int StyleWeight (const std::wstring& style)
-    {
-        size_t i = 0;
-        while (i < style.size ())
-        {
-            while (i < style.size () && (style[i] == L' ' || style[i] == L'-' || style[i] == L'_'))
-                ++i;
-            size_t j = i;
-            while (j < style.size () && style[j] != L' ' && style[j] != L'-' && style[j] != L'_')
-                ++j;
-            if (j > i)
-            {
-                const int w = StyleTokenWeight (style.substr (i, j - i));
-                if (w > 0)
-                    return w;
-            }
-            i = j;
-        }
-        return 0;
-    }
-
-    bool HasFamily (const std::wstring& name) const
-    {
-        if (! systemFonts_ || name.empty ())
-            return false;
-        UINT32 index = 0;
-        BOOL exists = FALSE;
-        if (FAILED (systemFonts_->FindFamilyName (name.c_str (), &index, &exists)))
-            return false;
-        return exists != FALSE;
-    }
-
-    // GDI's font list (EnumFontFamiliesExW) exposes several faces as standalone family names
-    // ("MiSans Heavy", "Segoe UI Semibold", "Microsoft YaHei Light", "MiSans-Regular") while
-    // DirectWrite only knows the typographic family ("MiSans", "Segoe UI", "Microsoft YaHei").
-    // CreateTextFormat succeeds for an unknown family but silently renders the default font, so
-    // D2D text fell back to Segoe UI while native EDIT/COMBOBOX controls (GDI lfFaceName) used
-    // the configured face; text changed font whenever the UI switched between the D2D preview
-    // and the native control (drawer slide, URL box hidden under the drawer). Resolve the
-    // selected GDI face to (DirectWrite family, face weight) once per family change.
-    void ResolveFamily ()
-    {
-        resolvedFamily_ = family_;
-        familyWeight_ = 0;
-        if (! systemFonts_ || family_.empty () || HasFamily (family_))
+        fontCollection_.Reset ();
+        fontSet_.Reset ();
+        fontFile_.Reset ();
+        fontLoader_.Reset ();
+        if (! dwrite_)
             return;
-        std::wstring bestFamily;
-        int bestWeight = 0;
-        const UINT32 count = systemFonts_->GetFontFamilyCount ();
-        for (UINT32 i = 0; i < count; ++i)
+        const EmbeddedFontResource font = EmbeddedFontResourceForModule ();
+        if (! font.data || font.size == 0)
         {
-            IDWriteFontFamily* fam = nullptr;
-            if (FAILED (systemFonts_->GetFontFamily (i, &fam)) || ! fam)
-                continue;
-            IDWriteLocalizedStrings* names = nullptr;
-            if (SUCCEEDED (fam->GetFamilyNames (&names)) && names)
-            {
-                for (UINT32 k = 0; k < names->GetCount (); ++k)
-                {
-                    UINT32 len = 0;
-                    if (FAILED (names->GetStringLength (k, &len)) || len == 0 || len >= family_.size ())
-                        continue;
-                    std::wstring name (len + 1, L'\0');
-                    if (FAILED (names->GetString (k, name.data (), len + 1)))
-                        continue;
-                    name.resize (len);
-                    if (_wcsnicmp (family_.c_str (), name.c_str (), len) != 0)
-                        continue;
-                    const wchar_t sep = family_[len];
-                    if (sep != L' ' && sep != L'-' && sep != L'_')
-                        continue;
-                    const int w = StyleWeight (family_.substr (len + 1));
-                    if (w <= 0 || name.size () <= bestFamily.size ())
-                        continue;
-                    bestFamily = name;
-                    bestWeight = w;
-                }
-                names->Release ();
-            }
-            fam->Release ();
+            if (logger_)
+                logger_ (L"event=font-collection ok=0 reason=resource-missing");
+            return;
         }
-        if (! bestFamily.empty ())
+        Com<IDWriteInMemoryFontFileLoader> loader;
+        Com<IDWriteFontFile> file;
+        Com<IDWriteFontSetBuilder1> builder;
+        Com<IDWriteFontSet> set;
+        Com<IDWriteFontCollection1> collection;
+        HRESULT hr = dwrite_->CreateInMemoryFontFileLoader (loader.Put ());
+        if (SUCCEEDED (hr) && ! loader)
+            hr = E_FAIL;
+        if (SUCCEEDED (hr))
+            hr = dwrite_->RegisterFontFileLoader (loader.Get ());
+        if (SUCCEEDED (hr))
+            hr = loader->CreateInMemoryFontFileReference (dwrite_, font.data,
+                                                          static_cast<UINT32> (font.size), nullptr,
+                                                          file.Put ());
+        if (SUCCEEDED (hr) && ! file)
+            hr = E_FAIL;
+        if (SUCCEEDED (hr))
+            hr = dwrite_->CreateFontSetBuilder (builder.Put ());
+        if (SUCCEEDED (hr) && ! builder)
+            hr = E_FAIL;
+        if (SUCCEEDED (hr))
+            hr = builder->AddFontFile (file.Get ());
+        if (SUCCEEDED (hr))
+            hr = builder->CreateFontSet (set.Put ());
+        if (SUCCEEDED (hr) && ! set)
+            hr = E_FAIL;
+        if (SUCCEEDED (hr))
+            hr = dwrite_->CreateFontCollectionFromFontSet (set.Get (), collection.Put ());
+        if (SUCCEEDED (hr) && ! collection)
+            hr = E_FAIL;
+        BOOL exists = FALSE;
+        UINT32 familyIndex = 0;
+        if (SUCCEEDED (hr))
+            hr = collection->FindFamilyName (L"MiSans", &familyIndex, &exists);
+        if (SUCCEEDED (hr) && exists)
         {
-            resolvedFamily_ = bestFamily;
-            familyWeight_ = bestWeight;
+            fontLoader_.Reset (loader.Detach ());
+            fontFile_.Reset (file.Detach ());
+            fontSet_.Reset (set.Detach ());
+            fontCollection_.Reset (collection.Detach ());
+            if (logger_)
+                logger_ (L"event=font-collection ok=1 family=MiSans bytes=" +
+                         std::to_wstring (font.size));
+            return;
+        }
+        if (loader)
+            dwrite_->UnregisterFontFileLoader (loader.Get ());
+        if (logger_)
+        {
+            wchar_t buf[80] {};
+            std::swprintf (buf, 80, L"event=font-collection ok=0 hr=0x%08lX found=%d",
+                           static_cast<unsigned long> (hr), exists ? 1 : 0);
+            logger_ (buf);
         }
     }
     struct FmtKey
@@ -1248,15 +1261,17 @@ private:
     std::function<void (const std::wstring&)> logger_;
     bool measureFallbackLogged_ = false;
     ID2D1Factory* d2d_ = nullptr;
-    IDWriteFactory* dwrite_ = nullptr;
+    IDWriteFactory5* dwrite_ = nullptr;
     IWICImagingFactory* wic_ = nullptr;
     ID2D1HwndRenderTarget* rt_ = nullptr;
     float dpi_ = 0.f;
     Com<ID2D1SolidColorBrush> solidBrush_;
-    std::wstring family_ = L"Segoe UI";
-    std::wstring resolvedFamily_ = L"Segoe UI"; // DirectWrite family name used for text formats
-    int familyWeight_ = 0; // GDI face style weight (0 = honor each Format() weight)
-    Com<IDWriteFontCollection> systemFonts_;
+    // Embedded MiSans Bold: in-memory font file loader registered on the shared factory plus the
+    // custom collection built from it (released in Shutdown in reverse creation order).
+    Com<IDWriteInMemoryFontFileLoader> fontLoader_;
+    Com<IDWriteFontFile> fontFile_;
+    Com<IDWriteFontSet> fontSet_;
+    Com<IDWriteFontCollection> fontCollection_;
     std::map<FmtKey, IDWriteTextFormat*> formats_;
 };
 
@@ -1264,6 +1279,37 @@ IDWriteTextLayout* AcquireUiTextLayout (UiGraphics& gfx, IDWriteTextFormat* fmt,
                                         float maxWidth)
 {
     return gfx.AcquireLayout (fmt, text, maxWidth);
+}
+
+// Shared closed-ComboBox face painter: the D2D drawer preview (painted while the native control is
+// hidden during the drawer slide/scroll) and the native owner-draw field (WM_PAINT /
+// WM_PRINTCLIENT / WM_DRAWITEM itemID == -1, rendered through an ID2D1DCRenderTarget) both call
+// this with local DIP coordinates and the identical MiSans Bold format, so the handover to the
+// native control shows no glyph-size or ink jump.
+void DrawComboFace (ID2D1RenderTarget* rt, UiGraphics& gfx, const D2D1_RECT_F& rectDip,
+                    const std::wstring& text, bool focused)
+{
+    if (! rt || rectDip.right <= rectDip.left || rectDip.bottom <= rectDip.top)
+        return;
+    FillRect (rt, rectDip, Hex (0x18181B));
+    StrokeRect (rt, rectDip, focused ? Pal::Accent : Pal::Border, 1.f);
+    DrawUiText (gfx, rt, text,
+                D2D1_RECT_F {rectDip.left + kComboTextInsetDip, rectDip.top,
+                             rectDip.right - kComboArrowZoneDip, rectDip.bottom},
+                gfx.Format (kNativeStandInTextDip, kUnifiedFontWeight, 2 | 8), Pal::TextPrimary);
+    const float cy = (rectDip.top + rectDip.bottom) * 0.5f;
+    const float cx = rectDip.right - kComboArrowCenterDip;
+    const float s = kComboArrowHalfDip;
+    Com<ID2D1SolidColorBrush> chevronFallback;
+    if (ID2D1SolidColorBrush* chevron =
+            AcquireBrush (rt, focused ? Pal::Accent : Pal::TextSecondary, chevronFallback))
+    {
+        const D2D1_POINT_2F a {cx - s, cy - s * 0.5f};
+        const D2D1_POINT_2F b {cx, cy + s};
+        const D2D1_POINT_2F c {cx + s, cy - s * 0.5f};
+        rt->DrawLine (a, b, chevron, kComboChevronStrokeDip);
+        rt->DrawLine (b, c, chevron, kComboChevronStrokeDip);
+    }
 }
 
 enum class WKind
@@ -1492,15 +1538,11 @@ struct NativeUi::Impl
     HWND editLink = nullptr;
     HWND editCookie = nullptr;
     HWND comboQuality = nullptr;
-    HWND comboFont = nullptr;
     WNDPROC editLinkProc = nullptr;
     WNDPROC editCookieProc = nullptr;
     WNDPROC comboQualityProc = nullptr;
-    WNDPROC comboFontProc = nullptr;
     WNDPROC comboQualityListProc = nullptr;
-    WNDPROC comboFontListProc = nullptr;
     bool comboExpandedQuality = false;
-    bool comboExpandedFont = false;
     bool pendingLinkFocus = false; // scrim click on the URL box focuses the EDIT once the drawer is gone
     float pendingLinkX = 0.f;
     HWND imePassThroughHwnd = nullptr;
@@ -1513,6 +1555,13 @@ struct NativeUi::Impl
     HBRUSH brushInputWell = nullptr;
     HBRUSH brushElevated = nullptr;
     HBRUSH brushSel = nullptr;
+    // Cached D2D->GDI bridge for the closed ComboBox field (see EnsureComboFieldCache).
+    ID2D1DCRenderTarget* comboFieldTarget = nullptr;
+    HDC comboFieldDc = nullptr;
+    HBITMAP comboFieldBitmap = nullptr;
+    HGDIOBJ comboFieldOldBitmap = nullptr;
+    int comboFieldW = 0;
+    int comboFieldH = 0;
     std::function<void (const std::wstring&)> log;
     std::function<void ()> onDestroyed;
     std::shared_ptr<ProjectStateStore> projectStore;
@@ -1548,13 +1597,9 @@ struct NativeUi::Impl
     Config config;
     bool cookieEdited = false;           // user touched the Cookie edit box since it was last filled
     bool cookieEditProgrammatic = false; // SetWindowTextW from code must not mark it dirty
-    std::vector<std::wstring> fonts;
-    std::vector<std::wstring> fontNames;  // display names, index 0 = "系统默认"
-    std::vector<std::wstring> fontValues; // config values, index 0 = ""
     std::wstring dataDir;
     std::wstring dataDirNote;
     bool dataDirWarn = false;
-    bool fontsLoaded = false;
 
     std::wstring footerStatus = L"就绪";
     bool busy = false;
@@ -1661,7 +1706,6 @@ struct NativeUi::Impl
 
     std::wstring cookieHint;
     std::wstring qualityHint;
-    std::wstring fontHint;
 
     // main layout (DIPs)
     D2D1_RECT_F rSettingsBtn {};
@@ -1738,9 +1782,7 @@ struct NativeUi::Impl
     D2D1_RECT_F rQualityLabel {};
     D2D1_RECT_F rQualityCombo {};
     D2D1_RECT_F rQualityHint {};
-    D2D1_RECT_F rFontLabel {};
-    D2D1_RECT_F rFontCombo {};
-    D2D1_RECT_F rFontHint {};
+    D2D1_RECT_F rFontHint {}; // drawer-bottom font credit line ("字体：MiSans Bold · 小米字体")
     D2D1_RECT_F rDataLabel {};
     D2D1_RECT_F rDataBox {};
     D2D1_RECT_F rDataNote {};
@@ -1754,7 +1796,6 @@ struct NativeUi::Impl
     {
         cookieHint = L"用于获取无损 FLAC（需黑胶 VIP）。可粘贴完整 Cookie、MUSIC_U=... 或裸 token。以明文保存在本机 .runtime\\config.json，不会上传。";
         qualityHint = L"无 VIP 时自动降级为 320k MP3；始终保留网易云原格式，不转 WAV。";
-        fontHint = L"列表来自系统字体枚举（EnumFontFamiliesExW）。";
     }
     ~Impl ()
     {
@@ -2033,7 +2074,6 @@ struct NativeUi::Impl
             SendMessageW (combo, CB_SETITEMHEIGHT, 0, itemH);
         };
         setComboHeights (comboQuality);
-        setComboHeights (comboFont);
         const int cookieMargin = static_cast<int> (std::lround (8.f * scale));
         if (editCookie)
             SendMessageW (editCookie, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
@@ -2902,14 +2942,6 @@ struct NativeUi::Impl
         rQualityHint = {bx, by, bx + bw, by + qh};
         by += qh + 16.f;
 
-        rFontLabel = {bx, by, bx + bw, by + labelH};
-        by += labelH + 6.f;
-        rFontCombo = {bx, by, bx + bw, by + kComboClosedHeightDip};
-        by += kComboClosedHeightDip + 6.f;
-        const float fh = gfx.Measure (fontHint, fHint, bw).height;
-        rFontHint = {bx, by, bx + bw, by + fh};
-        by += fh + 16.f;
-
         rDataLabel = {bx, by, bx + bw, by + labelH};
         by += labelH + 6.f;
         const float dataH = std::max (30.f, gfx.Measure (dataDir, fMono, bw - 18.f).height + 14.f);
@@ -2926,7 +2958,10 @@ struct NativeUi::Impl
         if (! saveStatus.empty ())
             saveH = std::max (16.f, gfx.Measure (saveStatus, gfx.Format (11.f, 400, 1), bw).height);
         rSaveStatus = {bx, by, bx + bw, by + saveH};
-        by += saveH + 18.f;
+        by += saveH + 12.f;
+        // Fixed credit row at the bottom of the drawer body (scrolls with the rest of the content).
+        rFontHint = {bx, by, bx + bw, by + 16.f};
+        by += 16.f + 18.f;
         // Snap the scroll range and offset to whole device pixels: a fractional drawerScroll moves
         // every D2D glyph run to a new sub-pixel phase on each wheel tick (DirectWrite re-rasterizes
         // the drawer text) and puts the rounded native children out of step with the D2D preview.
@@ -2969,7 +3004,7 @@ struct NativeUi::Impl
             if (GetWindowRect (ctl, &cur))
             {
                 int expectedOuterH = h;
-                if ((ctl == comboQuality || ctl == comboFont) &&
+                if (ctl == comboQuality &&
                     SendMessageW (ctl, CB_GETDROPPEDSTATE, 0, 0) == 0)
                 {
                     // A closed ComboBox ignores SetWindowPos height and keeps its current outer
@@ -2991,7 +3026,7 @@ struct NativeUi::Impl
         lf.lfHeight = -MulDiv (static_cast<int> (std::lround (sizeDip)), static_cast<int> (std::lround (EffDpi ())), 96);
         if (lf.lfHeight == 0)
             lf.lfHeight = -12;
-        lf.lfWeight = bold ? FW_SEMIBOLD : FW_NORMAL;
+        lf.lfWeight = bold ? FW_BOLD : FW_NORMAL;
         lf.lfCharSet = DEFAULT_CHARSET;
         lf.lfQuality = CLEARTYPE_QUALITY;
         wcsncpy (lf.lfFaceName, family.c_str (), LF_FACESIZE - 1);
@@ -3000,13 +3035,14 @@ struct NativeUi::Impl
 
     void ApplyFonts ()
     {
-        const std::wstring family = config.font.empty () ? std::wstring (L"Segoe UI") : config.font;
+        // Every UI face is the embedded MiSans Bold (registered with GDI in Create before any
+        // HFONT is created); the legacy config.font field is neither read nor written.
         if (fontUi)
             DeleteObject (fontUi);
         if (fontMono)
             DeleteObject (fontMono);
-        fontUi = MakeFont (family, 13.f, false);
-        fontMono = MakeFont (L"Consolas", 11.f, false);
+        fontUi = MakeFont (L"MiSans", 13.f, true);
+        fontMono = MakeFont (L"MiSans", 11.f, true);
         if (editLink)
         {
             linkFmtRectPx = {0, 0, 0, 0}; // the measured line height changed: recompute the format rect
@@ -3016,12 +3052,8 @@ struct NativeUi::Impl
             SendMessageW (editCookie, WM_SETFONT, reinterpret_cast<WPARAM> (fontUi), TRUE);
         if (comboQuality)
             SendMessageW (comboQuality, WM_SETFONT, reinterpret_cast<WPARAM> (fontUi), TRUE);
-        if (comboFont)
-            SendMessageW (comboFont, WM_SETFONT, reinterpret_cast<WPARAM> (fontUi), TRUE);
-        gfx.SetFamily (config.font);
         Log (L"event=font-family resolved=" + gfx.ResolvedFamily () +
-             L" weight=" + std::to_wstring (gfx.ResolvedWeight ()) + L" requested=" +
-             (config.font.empty () ? std::wstring (L"(default)") : config.font));
+             L" weight=" + std::to_wstring (gfx.ResolvedWeight ()) + L" requested=(unified)");
     }
 
     void PopulateCombos ()
@@ -3035,56 +3067,6 @@ struct NativeUi::Impl
                 sel = 2;
             SendMessageW (comboQuality, CB_SETCURSEL, static_cast<WPARAM> (sel), 0);
         }
-        if (comboFont)
-        {
-            int sel = 0;
-            for (size_t i = 0; i < fontValues.size (); ++i)
-            {
-                if (fontValues[i] == config.font)
-                {
-                    sel = static_cast<int> (i);
-                    break;
-                }
-            }
-            SendMessageW (comboFont, CB_SETCURSEL, static_cast<WPARAM> (sel), 0);
-        }
-    }
-
-    void LoadFonts ()
-    {
-        if (fontsLoaded)
-            return;
-        fontsLoaded = true;
-        fonts = Fonts::List ();
-        fontValues.clear ();
-        fontNames.clear ();
-        fontValues.push_back (L"");
-        fontNames.push_back (L"系统默认");
-        for (const auto& f : fonts)
-        {
-            fontValues.push_back (f);
-            fontNames.push_back (f);
-        }
-        if (! config.font.empty ())
-        {
-            bool found = false;
-            for (const auto& v : fontValues)
-                if (v == config.font)
-                    found = true;
-            if (! found)
-            {
-                fontValues.push_back (config.font);
-                fontNames.push_back (config.font);
-            }
-        }
-        if (comboFont)
-        {
-            SendMessageW (comboFont, CB_RESETCONTENT, 0, 0);
-            for (const auto& name : fontNames)
-                SendMessageW (comboFont, CB_ADDSTRING, 0, reinterpret_cast<LPARAM> (name.c_str ()));
-        }
-        PopulateCombos ();
-        Log (L"event=fonts count=" + std::to_wstring (fonts.size ()));
     }
 
     bool DrawerControlsReady () const
@@ -3124,7 +3106,7 @@ struct NativeUi::Impl
             return false;
         if (focus == ctl || IsChild (ctl, focus) || GetWindow (focus, GW_OWNER) == ctl)
             return true;
-        if (ctl == comboQuality || ctl == comboFont)
+        if (ctl == comboQuality)
         {
             COMBOBOXINFO info {};
             info.cbSize = sizeof (info);
@@ -3137,7 +3119,7 @@ struct NativeUi::Impl
 
     bool FocusInDrawerControls () const
     {
-        return FocusInControl (editCookie) || FocusInControl (comboQuality) || FocusInControl (comboFont);
+        return FocusInControl (editCookie) || FocusInControl (comboQuality);
     }
 
     void ReturnDrawerFocusToPlugin ()
@@ -3205,7 +3187,6 @@ struct NativeUi::Impl
         };
         place (editCookie, rCookieEdit, false);
         place (comboQuality, rQualityCombo, comboExpandedQuality);
-        place (comboFont, rFontCombo, comboExpandedFont);
     }
 
     void ExpandCombo (HWND ctl)
@@ -3215,8 +3196,6 @@ struct NativeUi::Impl
         bool* flag = nullptr;
         if (ctl == comboQuality)
             flag = &comboExpandedQuality;
-        else if (ctl == comboFont)
-            flag = &comboExpandedFont;
         if (! flag || *flag)
             return;
         *flag = true;
@@ -3268,8 +3247,6 @@ struct NativeUi::Impl
         WNDPROC* slot = nullptr;
         if (combo == comboQuality)
             slot = &comboQualityListProc;
-        else if (combo == comboFont)
-            slot = &comboFontListProc;
         if (! slot)
             return;
         COMBOBOXINFO info {};
@@ -3291,8 +3268,6 @@ struct NativeUi::Impl
         bool* flag = nullptr;
         if (ctl == comboQuality)
             flag = &comboExpandedQuality;
-        else if (ctl == comboFont)
-            flag = &comboExpandedFont;
         if (! flag || ! *flag)
             return;
         *flag = false;
@@ -3324,19 +3299,13 @@ struct NativeUi::Impl
                                             CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
                                         0, 0, 100, 200, hwnd, reinterpret_cast<HMENU> (static_cast<INT_PTR> (kIdQuality)),
                                         inst, nullptr);
-        comboFont = CreateWindowExW (0, L"COMBOBOX", L"",
-                                     WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED |
-                                         CBS_HASSTRINGS,
-                                     0, 0, 100, 200, hwnd, reinterpret_cast<HMENU> (static_cast<INT_PTR> (kIdFont)), inst,
-                                     nullptr);
-        if (! editLink || ! editCookie || ! comboQuality || ! comboFont)
+        if (! editLink || ! editCookie || ! comboQuality)
             return false;
         SendMessageW (editCookie, EM_SETLIMITTEXT, 8192, 0);
         const wchar_t* qualityItems[] = {L"无损 FLAC（优先，需黑胶 VIP）", L"320k MP3", L"128k MP3"};
         SendMessageW (comboQuality, kCbSetMinVisible, kComboMinVisibleItems, 0);
         for (const wchar_t* item : qualityItems)
             SendMessageW (comboQuality, CB_ADDSTRING, 0, reinterpret_cast<LPARAM> (item));
-        SendMessageW (comboFont, kCbSetMinVisible, kComboMinVisibleItems, 0);
         ApplyControlMetrics ();
 
         editLinkProc = reinterpret_cast<WNDPROC> (
@@ -3345,12 +3314,9 @@ struct NativeUi::Impl
             SetWindowLongPtrW (editCookie, GWLP_WNDPROC, reinterpret_cast<LONG_PTR> (&Impl::SubclassProc)));
         comboQualityProc = reinterpret_cast<WNDPROC> (
             SetWindowLongPtrW (comboQuality, GWLP_WNDPROC, reinterpret_cast<LONG_PTR> (&Impl::SubclassProc)));
-        comboFontProc = reinterpret_cast<WNDPROC> (
-            SetWindowLongPtrW (comboFont, GWLP_WNDPROC, reinterpret_cast<LONG_PTR> (&Impl::SubclassProc)));
         SetPropW (editLink, kPropName, this);
         SetPropW (editCookie, kPropName, this);
         SetPropW (comboQuality, kPropName, this);
-        SetPropW (comboFont, kPropName, this);
         return true;
     }
 
@@ -3532,6 +3498,9 @@ struct NativeUi::Impl
     void OnCommand (int id, int code, HWND ctl);
     LRESULT OnCtlColor (HDC hdc, HWND ctl, bool listBox);
     void PaintComboField (HDC hdc, const RECT& rc, HWND ctl);
+    void PaintComboFieldGdi (HDC hdc, const RECT& rc, HWND ctl);
+    bool EnsureComboFieldCache (int wPx, int hPx);
+    void ReleaseComboFieldCache ();
     bool OnDrawItem (const DRAWITEMSTRUCT* dis);
     bool OnMeasureItem (MEASUREITEMSTRUCT* mis);
     void OnTimer (UINT_PTR id);
@@ -3689,6 +3658,9 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
              L" noteHex=" + std::wstring (noteHex.begin (), noteHex.end ()));
     }
 
+    // Register the embedded MiSans Bold with GDI before any HFONT or child control is created.
+    EnsureGdiEmbeddedFont ([this] (const std::wstring& line) { Log (line); });
+
     gfx.SetLogger ([this] (const std::wstring& line) { Log (line); });
     if (! gfx.Init ())
     {
@@ -3747,8 +3719,8 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
         Log (L"event=native-error controls-failed");
         return false;
     }
-    LoadFonts ();
     ApplyFonts ();
+    Log (L"event=fonts count=1 family=MiSans");
 
     wchar_t envBuf[4096];
     const DWORD envLen = GetEnvironmentVariableW (L"NETMUSIC_SNAPSHOT", envBuf, static_cast<DWORD> (sizeof envBuf / sizeof envBuf[0]));
@@ -3768,7 +3740,7 @@ bool NativeUi::Impl::Create (HWND parent, int widthPx, int heightPx)
     Log (L"event=layout width=" + std::to_wstring (static_cast<int> (std::lround (W))) + L" height=" +
          std::to_wstring (static_cast<int> (std::lround (H))) + L" px=" + std::to_wstring (widthPx) + L"x" +
          std::to_wstring (heightPx) + L" dpi=" + std::to_wstring (dpi));
-    Log (L"event=controls edit=2 combo=2");
+    Log (L"event=controls edit=2 combo=1");
     if (config.corrupt)
     {
         Log (L"event=config-corrupt backup=" + config.corruptBackup);
@@ -3919,19 +3891,14 @@ void NativeUi::Impl::ShutdownCore (bool destroyWindow)
     RestoreChildProc (editLink, editLinkProc);
     RestoreChildProc (editCookie, editCookieProc);
     RestoreChildProc (comboQuality, comboQualityProc);
-    RestoreChildProc (comboFont, comboFontProc);
     editLink = nullptr;
     editCookie = nullptr;
     comboQuality = nullptr;
-    comboFont = nullptr;
     editLinkProc = nullptr;
     editCookieProc = nullptr;
     comboQualityProc = nullptr;
-    comboFontProc = nullptr;
     comboQualityListProc = nullptr;
-    comboFontListProc = nullptr;
     comboExpandedQuality = false;
-    comboExpandedFont = false;
 
     if (timerPeriodRaised)
     {
@@ -3979,6 +3946,7 @@ void NativeUi::Impl::ShutdownCore (bool destroyWindow)
     }
     coverBitmap.Reset ();
     bitmapToken = 0;
+    ReleaseComboFieldCache ();
     gfx.Shutdown ();
     try
     {
@@ -5240,7 +5208,6 @@ void NativeUi::Impl::FocusCookieFromGuide ()
     if (! settingsOpen || ! hwnd)
         return;
     CollapseCombo (comboQuality);
-    CollapseCombo (comboFont);
     layoutDirty = true;
     EnsureLayout ();
     float target = rCookieBox.top - rDrawerHeader.bottom - 8.f;
@@ -5294,7 +5261,6 @@ void NativeUi::Impl::CloseSettings ()
         ReturnDrawerFocusToPlugin ();
     settingsOpen = false;
     CollapseCombo (comboQuality);
-    CollapseCombo (comboFont);
     if (qrState != QrState::Idle || qrCtx)
     {
         // Only signals cancellation and hands the worker its shared context; never joins on
@@ -5359,19 +5325,13 @@ void NativeUi::Impl::SaveSettingsAction ()
         else if (sel == 2)
             quality = L"standard";
     }
-    std::wstring font;
-    if (comboFont)
-    {
-        const int sel = static_cast<int> (SendMessageW (comboFont, CB_GETCURSEL, 0, 0));
-        if (sel > 0 && static_cast<size_t> (sel) < fontValues.size ())
-            font = fontValues[static_cast<size_t> (sel)];
-    }
     Config next = config;
     next.quality = quality;
-    next.font = font;
+    // The legacy `font` JSON field is left untouched: the UI font is fixed to the embedded MiSans
+    // Bold, so kCfgFont and next.font are never written by the UI.
     // Cookie is only written when the user actually edited the box (the on-disk value may be a
     // newer login state written by another instance); saving never touches zoom.
-    unsigned fields = kCfgQuality | kCfgFont;
+    unsigned fields = kCfgQuality;
     if (cookieEdited)
     {
         next.cookie = cookieText;
@@ -5393,7 +5353,7 @@ void NativeUi::Impl::SaveSettingsAction ()
     PopulateCombos ();
     saveStatus = L"已保存 · 音质 " + QualitySettingLabel (config.quality);
     saveStatusKind = 1;
-    Log (L"event=saveSettings ok=1 quality=" + config.quality + L" font=" + config.font +
+    Log (L"event=saveSettings ok=1 quality=" + config.quality +
          L" cookieSet=" + (config.cookie.empty () ? L"0" : L"1"));
     InvalidateUi ();
 }
@@ -5442,13 +5402,12 @@ void NativeUi::Impl::ClearCacheAction ()
 void NativeUi::Impl::AdoptMergedConfig (const Config& merged)
 {
     const int oldZoom = config.zoom;
-    const std::wstring oldFont = config.font;
     const std::wstring oldQuality = config.quality;
     config = merged;
     config.corrupt = false;
     config.loadNote.clear ();
     config.corruptBackup.clear ();
-    if (config.quality != oldQuality || config.font != oldFont)
+    if (config.quality != oldQuality)
         PopulateCombos ();
     if (config.zoom != oldZoom)
     {
@@ -5458,8 +5417,6 @@ void NativeUi::Impl::AdoptMergedConfig (const Config& merged)
         EnsureLayout ();
         UpdateChildren ();
     }
-    if (config.font != oldFont)
-        ApplyFonts ();
 }
 
 // Sets the Cookie edit box from code (never counts as a user edit) and clears the dirty flag.
@@ -5587,7 +5544,6 @@ void NativeUi::Impl::LogLayoutRects ()
     add (L"cookieEdit=", rCookieEdit);
     add (L"saveBtn=", rSaveBtn);
     add (L"qualityCombo=", rQualityCombo);
-    add (L"fontCombo=", rFontCombo);
     add (L"linkEdit=", rLinkEdit);
     add (L"cover=", rCover);
     line += L" drawerAnim=" + std::to_wstring (drawerAnim);
@@ -5627,12 +5583,10 @@ void NativeUi::Impl::LogLayoutRects ()
     Log (line);
 }
 
-// T05 test hook: switch the UI font family through the same ApplyFonts path a config change uses.
+// T05 test hook: the UI font is fixed to the embedded MiSans Bold, so a requested family is only
+// logged and ignored (config.font is never read or written); ApplyFonts re-applies the same face.
 void NativeUi::Impl::ApplyFontTest (const std::wstring& family)
 {
-    if (config.font == family)
-        return;
-    config.font = family;
     ApplyFonts ();
     layoutDirty = true;
     EnsureLayout ();
@@ -6008,9 +5962,9 @@ void NativeUi::Impl::OnMouseLeave ()
 
 void NativeUi::Impl::OnMouseWheel (int delta)
 {
-    if (comboExpandedQuality || comboExpandedFont)
+    if (comboExpandedQuality)
     {
-        ScrollComboList (comboExpandedQuality ? comboQuality : comboFont, delta);
+        ScrollComboList (comboQuality, delta);
         return;
     }
     if (drawerAnim <= 0.5f || ! hwnd)
@@ -6055,13 +6009,13 @@ void NativeUi::Impl::OnCommand (int id, int code, HWND ctl)
             InvalidateRect (hwnd, nullptr, FALSE);
         return;
     }
-    if ((id == kIdQuality || id == kIdFont) && code == CBN_SELCHANGE)
+    if (id == kIdQuality && code == CBN_SELCHANGE)
     {
         if (hwnd)
             InvalidateRect (hwnd, nullptr, FALSE);
         return;
     }
-    if ((id == kIdQuality || id == kIdFont) && code == CBN_CLOSEUP)
+    if (id == kIdQuality && code == CBN_CLOSEUP)
     {
         CollapseCombo (ctl);
         if (hwnd)
@@ -6088,11 +6042,140 @@ LRESULT NativeUi::Impl::OnCtlColor (HDC hdc, HWND ctl, bool listBox)
     return reinterpret_cast<LRESULT> (brushElevated);
 }
 
+// Rebuilds the cached D2D->GDI bridge: an ID2D1DCRenderTarget bound to a 32bpp top-down DIB sized
+// to the closed ComboBox field's client pixels. The native field is then painted by the same D2D
+// routine as the drawer preview (DrawComboFace), so the handover from preview to native control
+// at the end of the drawer slide shows identical glyphs and ink.
+bool NativeUi::Impl::EnsureComboFieldCache (int wPx, int hPx)
+{
+    if (wPx <= 0 || hPx <= 0)
+        return false;
+    if (! comboFieldTarget)
+    {
+        ID2D1Factory* factory = gfx.Factory ();
+        if (! factory)
+            return false;
+        D2D1_RENDER_TARGET_PROPERTIES props {};
+        props.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+        props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+        props.dpiX = 96.f;
+        props.dpiY = 96.f;
+        props.usage = D2D1_RENDER_TARGET_USAGE_NONE;
+        props.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
+        if (FAILED (factory->CreateDCRenderTarget (&props, &comboFieldTarget)) || ! comboFieldTarget)
+        {
+            comboFieldTarget = nullptr;
+            return false;
+        }
+    }
+    if (comboFieldDc && comboFieldBitmap && comboFieldW == wPx && comboFieldH == hPx)
+        return true;
+    HDC dc = CreateCompatibleDC (nullptr);
+    if (! dc)
+        return false;
+    BITMAPINFO bmi {};
+    bmi.bmiHeader.biSize = sizeof (BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = wPx;
+    bmi.bmiHeader.biHeight = -hPx; // top-down rows match D2D's top-left origin
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection (dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (! bmp || ! bits)
+    {
+        if (bmp)
+            DeleteObject (bmp);
+        DeleteDC (dc);
+        return false;
+    }
+    HGDIOBJ oldBmp = SelectObject (dc, bmp);
+    if (comboFieldDc)
+    {
+        if (comboFieldOldBitmap)
+            SelectObject (comboFieldDc, comboFieldOldBitmap);
+        comboFieldOldBitmap = nullptr;
+        DeleteDC (comboFieldDc);
+        comboFieldDc = nullptr;
+    }
+    if (comboFieldBitmap)
+    {
+        DeleteObject (comboFieldBitmap);
+        comboFieldBitmap = nullptr;
+    }
+    comboFieldDc = dc;
+    comboFieldBitmap = bmp;
+    comboFieldOldBitmap = oldBmp;
+    comboFieldW = wPx;
+    comboFieldH = hPx;
+    return true;
+}
+
+void NativeUi::Impl::ReleaseComboFieldCache ()
+{
+    if (comboFieldDc)
+    {
+        if (comboFieldOldBitmap)
+            SelectObject (comboFieldDc, comboFieldOldBitmap);
+        comboFieldOldBitmap = nullptr;
+        DeleteDC (comboFieldDc);
+        comboFieldDc = nullptr;
+    }
+    if (comboFieldBitmap)
+    {
+        DeleteObject (comboFieldBitmap);
+        comboFieldBitmap = nullptr;
+    }
+    comboFieldW = 0;
+    comboFieldH = 0;
+    if (comboFieldTarget)
+    {
+        comboFieldTarget->Release ();
+        comboFieldTarget = nullptr;
+    }
+}
+
 // Paints the closed ComboBox field: #18181B fill, Pal::Border frame (Pal::Accent while the control
 // owns focus), the selected text and exactly one chevron. Used by the owner-draw path
 // (WM_DRAWITEM with itemID == -1) and by the combo's own WM_PAINT / WM_PRINTCLIENT overpaint, so
-// Windows' light themed drop-down button on the right can never reach the screen.
+// Windows' light themed drop-down button on the right can never reach the screen. Renders through
+// the cached D2D DC target with the exact geometry and text format of the drawer preview; falls
+// back to the plain GDI path when the D2D bridge is unavailable so the field is never left blank.
 void NativeUi::Impl::PaintComboField (HDC hdc, const RECT& rc, HWND ctl)
+{
+    if (! hdc || rc.right <= rc.left || rc.bottom <= rc.top)
+        return;
+    const int wPx = static_cast<int> (rc.right - rc.left);
+    const int hPx = static_cast<int> (rc.bottom - rc.top);
+    const float s = scale > 0.f ? scale : 1.f;
+    if (EnsureComboFieldCache (wPx, hPx))
+    {
+        RECT bind {0, 0, wPx, hPx};
+        bool drawn = false;
+        if (SUCCEEDED (comboFieldTarget->BindDC (comboFieldDc, &bind)))
+        {
+            const float dpi = EffDpi ();
+            comboFieldTarget->SetDpi (dpi, dpi);
+            comboFieldTarget->BeginDraw ();
+            Com<ID2D1SolidColorBrush> brush;
+            comboFieldTarget->CreateSolidColorBrush (Pal::Bg, brush.Put ());
+            ScopedSolidBrush scope (comboFieldTarget, brush.Get ());
+            comboFieldTarget->Clear (Hex (0x18181B));
+            DrawComboFace (comboFieldTarget, gfx, D2D1_RECT_F {0.f, 0.f, wPx / s, hPx / s},
+                           ComboCurrentText (ctl), ctl && GetFocus () == ctl);
+            const HRESULT hr = comboFieldTarget->EndDraw ();
+            drawn = SUCCEEDED (hr);
+            if (! drawn)
+                ReleaseComboFieldCache ();
+        }
+        if (drawn && BitBlt (hdc, rc.left, rc.top, wPx, hPx, comboFieldDc, 0, 0, SRCCOPY))
+            return;
+    }
+    PaintComboFieldGdi (hdc, rc, ctl);
+}
+
+void NativeUi::Impl::PaintComboFieldGdi (HDC hdc, const RECT& rc, HWND ctl)
 {
     if (! hdc || rc.right <= rc.left || rc.bottom <= rc.top)
         return;
@@ -6136,7 +6219,7 @@ bool NativeUi::Impl::OnDrawItem (const DRAWITEMSTRUCT* dis)
 {
     if (! dis || ! dis->hwndItem)
         return false;
-    if (dis->hwndItem != comboQuality && dis->hwndItem != comboFont)
+    if (dis->hwndItem != comboQuality)
         return false;
     HDC hdc = dis->hDC;
     const bool isSelField = dis->itemID == static_cast<UINT> (-1);
@@ -6185,7 +6268,7 @@ bool NativeUi::Impl::OnMeasureItem (MEASUREITEMSTRUCT* mis)
 {
     if (! mis || (mis->CtlType != ODT_COMBOBOX && mis->CtlType != ODT_LISTBOX))
         return false;
-    if (mis->CtlID != kIdQuality && mis->CtlID != kIdFont)
+    if (mis->CtlID != kIdQuality)
         return false;
     mis->itemHeight = static_cast<UINT> (std::lround (kComboItemHeightDip * scale));
     return true;
@@ -6524,7 +6607,6 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
     const bool isLink = hwnd == self->editLink;
     const bool isCookie = hwnd == self->editCookie;
     const bool isComboQ = hwnd == self->comboQuality;
-    const bool isComboF = hwnd == self->comboFont;
     WNDPROC old = nullptr;
     if (isLink)
         old = self->editLinkProc;
@@ -6532,12 +6614,10 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
         old = self->editCookieProc;
     else if (isComboQ)
         old = self->comboQualityProc;
-    else if (isComboF)
-        old = self->comboFontProc;
 
-    if ((isComboQ || isComboF) && msg == WM_ERASEBKGND)
+    if (isComboQ && msg == WM_ERASEBKGND)
         return 1;
-    if ((isComboQ || isComboF) && (msg == WM_PAINT || msg == WM_PRINTCLIENT))
+    if (isComboQ && (msg == WM_PAINT || msg == WM_PRINTCLIENT))
     {
         // The default ComboBox paint draws the themed (light) drop-down arrow button inside the
         // client area on the right and leaves the owner-draw chevron next to it as a second arrow.
@@ -6545,7 +6625,7 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
         // field and the D2D preview that stands in for it while the native control is hidden.
         RECT rc {};
         GetClientRect (hwnd, &rc);
-        const bool expanded = isComboQ ? self->comboExpandedQuality : self->comboExpandedFont;
+        const bool expanded = self->comboExpandedQuality;
         if (expanded)
         {
             COMBOBOXINFO info {};
@@ -6574,10 +6654,9 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
         self->PaintComboField (reinterpret_cast<HDC> (wp), rc, hwnd);
         return 0;
     }
-    if ((isLink || isCookie || isComboQ || isComboF) && msg == WM_MOUSEWHEEL)
+    if ((isLink || isCookie || isComboQ) && msg == WM_MOUSEWHEEL)
     {
-        const bool expanded = isComboQ ? self->comboExpandedQuality
-                                       : (isComboF ? self->comboExpandedFont : false);
+        const bool expanded = isComboQ ? self->comboExpandedQuality : false;
         if (expanded)
         {
             self->ScrollComboList (hwnd, static_cast<short> (HIWORD (wp)));
@@ -6676,16 +6755,16 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
     }
     if (isLink && msg == WM_CHAR && (wp == L'\r' || wp == L'\n' || wp == L'\t'))
         return 0;
-    if ((isComboQ || isComboF) && msg == WM_KEYDOWN && wp == VK_ESCAPE)
+    if (isComboQ && msg == WM_KEYDOWN && wp == VK_ESCAPE)
     {
-        const bool expanded = isComboQ ? self->comboExpandedQuality : self->comboExpandedFont;
+        const bool expanded = self->comboExpandedQuality;
         if (expanded)
             self->CollapseCombo (hwnd);
         else
             self->HandleEscape ();
         return 0;
     }
-    if ((isComboQ || isComboF) &&
+    if (isComboQ &&
         (msg == WM_LBUTTONDOWN ||
          (msg == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_SPACE || wp == VK_F4 || wp == VK_DOWN || wp == VK_UP))))
     {
@@ -6706,7 +6785,7 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
     {
         if (isLink) { self->imeCandOpenLink = false; } else { self->imeCandOpenCookie = false; }
     }
-    if ((isLink || isCookie || isComboQ || isComboF) && (msg == WM_SETFOCUS || msg == WM_KILLFOCUS))
+    if ((isLink || isCookie || isComboQ) && (msg == WM_SETFOCUS || msg == WM_KILLFOCUS))
     {
         if (msg == WM_KILLFOCUS)
         {
@@ -6738,8 +6817,6 @@ LRESULT CALLBACK NativeUi::Impl::ComboListProc (HWND hwnd, UINT msg, WPARAM wp, 
     WNDPROC old = nullptr;
     if (combo == self->comboQuality)
         old = self->comboQualityListProc;
-    else if (combo == self->comboFont)
-        old = self->comboFontListProc;
     return old ? CallWindowProcW (old, hwnd, msg, wp, lp) : DefWindowProcW (hwnd, msg, wp, lp);
 }
 
@@ -7775,35 +7852,15 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
                     cr.bottom += extraDip;
             }
         }
-        FillRect (rt, cr, Hex (0x18181B));
-        StrokeRect (rt, cr, Pal::Border, 1.f);
-        const std::wstring txt = ComboCurrentText (ctl);
-        DrawUiText (gfx, rt, txt,
-                    D2D1_RECT_F {cr.left + kComboTextInsetDip, cr.top, cr.right - kComboArrowZoneDip, cr.bottom},
-                    gfx.Format (kNativeStandInTextDip, 400, 2 | 8), Pal::TextPrimary);
-        const float cy = (cr.top + cr.bottom) * 0.5f;
-        const float cx = cr.right - kComboArrowCenterDip;
-        const float s = kComboArrowHalfDip;
-        Com<ID2D1SolidColorBrush> chevronFallback;
-        if (ID2D1SolidColorBrush* chevron = AcquireBrush (rt, Pal::TextSecondary, chevronFallback))
-        {
-            const D2D1_POINT_2F a {cx - s, cy - s * 0.5f};
-            const D2D1_POINT_2F b {cx, cy + s};
-            const D2D1_POINT_2F c {cx + s, cy - s * 0.5f};
-            rt->DrawLine (a, b, chevron, kComboChevronStrokeDip);
-            rt->DrawLine (b, c, chevron, kComboChevronStrokeDip);
-        }
+        const bool focused = ctl && GetFocus () == ctl;
+        DrawComboFace (rt, gfx, cr, ComboCurrentText (ctl), focused);
     };
 
     DrawUiText (gfx, rt, L"02  音质档位", shifted (rQualityLabel), fLabel, Pal::TextPrimary);
     drawComboPreview (rQualityCombo, comboQuality);
     DrawUiText (gfx, rt, qualityHint, shifted (rQualityHint), fHint, Pal::TextTertiary);
 
-    DrawUiText (gfx, rt, L"03  界面字体", shifted (rFontLabel), fLabel, Pal::TextPrimary);
-    drawComboPreview (rFontCombo, comboFont);
-    DrawUiText (gfx, rt, fontHint, shifted (rFontHint), fHint, Pal::TextTertiary);
-
-    DrawUiText (gfx, rt, L"04  运行时目录", shifted (rDataLabel), fLabel, Pal::TextPrimary);
+    DrawUiText (gfx, rt, L"03  运行时目录", shifted (rDataLabel), fLabel, Pal::TextPrimary);
     const D2D1_RECT_F dataBox = shifted (rDataBox);
     FillRound (rt, dataBox, 2.f, Pal::InputWell);
     StrokeRound (rt, dataBox, 2.f, Pal::Border, 1.f);
@@ -7847,6 +7904,7 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
             sc = Pal::Danger;
         DrawUiText (gfx, rt, saveStatus, shifted (rSaveStatus), gfx.Format (11.f, 400, 1), sc);
     }
+    DrawUiText (gfx, rt, L"字体：MiSans Bold · 小米字体", shifted (rFontHint), fHint, Pal::TextSecondary);
     rt->PopAxisAlignedClip ();
 
     if (drawerScrollMax > 0.5f && H > 80.f)

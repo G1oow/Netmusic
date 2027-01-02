@@ -22,7 +22,7 @@
 
 - `Netmusic.vst3\`：VST3 插件 bundle（Windows x64），**完全自包含**——插件二进制、`onnxruntime.dll`、模型与许可全在里面，请保持 `Contents\` 的完整结构。
 - `Netmusic.vst3\Contents\x86_64-win\Netmusic.vst3`：插件二进制；同目录的 `onnxruntime.dll` 为 ONNX Runtime 运行库（插件运行时从同目录加载）。
-- `Netmusic.vst3\Contents\Resources\`：本地分析模型（`beat_this_small0.onnx`、`keynet.onnx` 等）。安装器会自动放好，**没有单独的模型目录选项或额外确认步骤**；插件启动后自动从 bundle 内的 `Contents\Resources\` 加载模型（不再有外置的 `model` 目录）。
+- `Netmusic.vst3\Contents\Resources\`：本地分析模型（`beat_this_small0.onnx`、`drone-v2.onnx` 等）。安装器会自动放好，**没有单独的模型目录选项或额外确认步骤**；插件启动后自动从 bundle 内的 `Contents\Resources\` 加载模型（不再有外置的 `model` 目录）。
 - `Netmusic.vst3\Contents\Resources\licenses\`：第三方许可与来源原文。
 - `INSTALL.md`：本说明。
 - `unins000.exe`（配套 `unins000.dat`）：**Inno Setup 生成的卸载程序**；安装时还会在 Windows「设置 → 应用 → 安装的应用」（控制面板「程序和功能」）登记卸载项 `Netmusic VST3 插件`。
@@ -75,8 +75,8 @@
 - 顶栏两个页签：**解析** 与 **节拍**；右上角「设置」打开设置抽屉。
 - **解析**：粘贴网易云音乐分享链接（`music.163.com/song?id=`、`/m/song?id=`、短链、纯数字编号等），按 Enter 或点「解析」。解析后自动在后台下载音频（FLAC / 320k MP3 / 128k MP3，保留原格式）并开始本地节拍分析。
 - **拖入宿主 / 单击复制**：在「拖拽区」按住拖拽可把缓存音频直接拖进 FL Studio（`CF_HDROP`）；单击则复制该音频文件到剪贴板，可在 FL 轨道 `Ctrl+V` 粘贴。两条路径只允许使用数据目录 `cache\` 下的文件。
-- **节拍页**：显示本地模型估计的 BPM（1 位小数）与调性（如 `C 大调`、`F# 小调`）。「复制 BPM」把 1 位小数 BPM 文本写入剪贴板，再到 FL Studio 速度显示处双击 → `Ctrl+V` → 回车；VST3 没有写入宿主 tempo 的接口，插件不做宿主窗口自动化。「重新分析」跳过旁挂缓存强制重算。
-- **设置抽屉**：音质档位（无损 FLAC（优先，需黑胶 VIP）/ 320k MP3 / 128k MP3）、界面字体、窗口缩放（80%–150%，步进 10%）、显示当前运行时数据目录、保存设置与「清理缓存」（只删除 `cache/`，保留 `config.json`）。
+- **节拍页**：显示本地模型估计的 BPM（四舍五入整数）与调性（如 `C 大调`、`F# 小调`）。「复制 BPM」把整数 BPM 文本写入剪贴板，再到 FL Studio 速度显示处双击 → `Ctrl+V` → 回车；VST3 没有写入宿主 tempo 的接口，插件不做宿主窗口自动化。「重新分析」跳过旁挂缓存强制重算。
+- **设置抽屉**：音质档位（无损 FLAC（优先，需黑胶 VIP）/ 320k MP3 / 128k MP3）、窗口缩放（80%–150%，步进 10%）、显示当前运行时数据目录、保存设置与「清理缓存」（只删除 `cache/`，保留 `config.json`）。
 
 ## 登录态：扫码登录与粘贴 Cookie
 - **扫码登录**：设置抽屉「01 登录态 Cookie」右侧点击「扫码登录」，用网易云音乐 App 扫描二维码并在手机上确认；803 成功后自动写入登录态并刷新界面。若触发网易云风控（提示 `8821` 或 `-462`），按界面中文指引点击「改用粘贴 Cookie」或「刷新二维码」重试。
@@ -85,7 +85,7 @@
 
 ## 运行时数据目录与日志
 - **安装版（由 `{{SETUP_NAME}}` 安装的插件）**：数据固定保存在 `%LOCALAPPDATA%\NetmusicVST`：
-  - `config.json`：登录态（明文）、音质、字体、缩放；
+  - `config.json`：登录态（明文）、音质、缩放（`font` 字段仅保留兼容，界面固定内嵌 MiSans Bold）；
   - `cache\<songId>\...`：下载的音频、`.meta.txt` 元数据与 `.analysis.txt` 分析旁挂缓存；
   - `logs\plugin.log`：编辑器诊断日志。
   即使 `<安装目录>` 或其上级目录碰巧存在 `AGENTS.md` 等文件，也不会写入安装目录；插件安装目录保持纯净（不会在包内生成配置或缓存）。
@@ -101,8 +101,8 @@
 ## 模型与第三方许可
 - 模型文件与许可都在插件 bundle 内：模型在 `Netmusic.vst3\Contents\Resources\`，许可与来源原文在 `Netmusic.vst3\Contents\Resources\licenses\`：
 {{LICENSE_TABLE}}
-- 模型说明：BPM 由 Beat This! small0（MIT，代码与权重）估计；调性由 MusicalKeyCNN 的 ONNX 导出 `keynet.onnx`（模型作者以 MIT 声明发布权重；训练数据含 GiantSteps MTG 与 Beatport EDM Key Dataset，数据集标注 CC BY-SA 4.0，存在残余许可不确定性）估计。两个模型均随包分发；模型缺失/损坏或输入异常（过短/过静/形状不符/输出非有限）时，BPM 与调性各自回退内置 DSP 估计；DSP 回退结果不写入旁挂缓存。
-- 分析结果旁挂缓存带模型指纹与版本（`version=5`、`models=beat-this-small0+musical-key-cnn-keynet`），模型或插件更新后旧缓存自动失效重算。
+- 模型说明：BPM 由 Beat This! small0（MIT，代码与权重）估计；调性由 drone-v2 `drone-v2.onnx`（MIT，代码与权重）估计；界面统一使用内嵌的 MiSans Bold（小米字体，随包附官方许可原件与声明）。两个模型均随包分发；模型缺失/损坏或输入异常（过短/过静/形状不符/输出非有限）时，BPM 与调性各自回退内置 DSP 估计；DSP 回退结果不写入旁挂缓存。
+- 分析结果旁挂缓存带模型指纹与版本（`version=7`、`models=beat-this-small0+drone-v2`），模型或插件更新后旧缓存自动失效重算。
 
 ## 使用边界与版权
 - 本插件仅用于个人学习与合法范围内的音乐分析/制作辅助；请遵守网易云音乐服务条款与音频版权规定，不要用于批量下载、传播或商业再分发受版权保护的音频。

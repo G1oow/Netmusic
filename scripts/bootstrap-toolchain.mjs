@@ -7,7 +7,8 @@
 //   - xwin 0.10.0 (MSVC CRT + Windows SDK, winsysroot layout): GitHub release; packages via Microsoft CDN
 //   - VST3 SDK 3.8.1 (public.sdk + base + pluginterfaces): steinbergmedia commit archives via gh-proxy.org
 //   - ONNX Runtime 1.22.0: NuGet flatcontainer
-//   - Models: Beat This! small (code and weights MIT) and MusicalKeyCNN keynet.onnx (code and weights MIT; CQT front end under rosa/musical-key-cnn-rs MIT)
+//   - Models: Beat This! small (code and weights MIT) for tempo and drone-v2 (code and weights MIT) for key
+//   - Font: MiSans Bold (official MiSans.zip, unmodified TTF) embedded into the plugin as a PE resource
 //   - Inno Setup 6.7.4 + its official ChineseSimplified.isl (same is-6_7_4 tag): GitHub release / raw via gh-proxy.org
 // Usage:
 //   node scripts/bootstrap-toolchain.mjs [--self-test]
@@ -69,11 +70,10 @@ export const INNO_ISL_SIZE = 20905;
 export const INNO_UNINSTALL_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Inno Setup 6_is1';
 
 const BEAT_THIS_HF_REV = '0d66b58ee1b3b42ec5e82334949626295f3ed82b';
-export const KEYNET_RS_PIN = '013a12ef729cf824a8ba553015257b8181a0685f';
-export const MUSICAL_KEY_CNN_PIN = '61d8fc170f262410f66a12057adffc5aceea0b2c';
-// Both bundled models are MIT for code and weights (MusicalKeyCNN's keynet.pt is exported to
-// keynet.onnx by the MIT-licensed musical-key-cnn-rs project). The non-commercial S-KEY model was
-// removed by issue #21.
+export const DRONE_HF_REV = '214d1c7fdefb2510f3828047fc1da51391e00089';
+export const DRONE_REPO_PIN = '2c2481ca37fae2bbded615d2cf881e3774ce95e5';
+// Both bundled models are MIT for code and weights (Beat This! for tempo, drone-v2 for key). The
+// retired MusicalKeyCNN keynet.onnx and the non-commercial S-KEY model are cleaned up below.
 export const MODELS = [
   {
     name: 'beat_this_small0.onnx',
@@ -82,14 +82,14 @@ export const MODELS = [
     licenseNote: '代码与权重均为 MIT',
   },
   {
-    name: 'keynet.onnx',
-    url: `https://raw.githubusercontent.com/padenot/musical-key-cnn-rs/${KEYNET_RS_PIN}/models/keynet.onnx`,
-    sha256: '68a2688c211486e3ec71f353bc5d6d8185a4e3450b2823326fc55233497ac3f7',
-    licenseNote: '代码与权重均为 MIT（MusicalKeyCNN keynet.pt 的 ONNX 导出）',
+    name: 'drone-v2.onnx',
+    url: `https://huggingface.co/lvndry/drone/resolve/${DRONE_HF_REV}/drone-v2.onnx`,
+    sha256: 'd0f0f1dff52150b8c3fe1b7d70958a6fe17cdb862ba921421fecefeb4d302d0f',
+    licenseNote: '代码与权重均为 MIT（drone-v2 调性模型）',
   },
 ];
 // Model files from retired manifests that must not linger in .toolchain/models.
-export const LEGACY_MODEL_FILES = ['skey.onnx'];
+export const LEGACY_MODEL_FILES = ['skey.onnx', 'keynet.onnx'];
 export const MODEL_LICENSE_FILES = [
   {
     name: 'beat-this-LICENSE.txt',
@@ -97,26 +97,30 @@ export const MODEL_LICENSE_FILES = [
     sha256: '909ab6549794a18e9bb243aacfadda4a5f308436fc2846f350755c53c4f06ae1',
   },
   {
-    name: 'musical-key-cnn-LICENSE.txt',
-    url: `https://raw.githubusercontent.com/a1ex90/MusicalKeyCNN/${MUSICAL_KEY_CNN_PIN}/LICENSE`,
-    sha256: 'b067c3dcb70970499fa58350e6327aa806ce3c92bfb01e77ea5df5bb951b125b',
+    name: 'drone-v2-LICENSE.txt',
+    url: `https://raw.githubusercontent.com/lvndry/drone/${DRONE_REPO_PIN}/LICENSE`,
+    sha256: '4dcf65c92e83941a7324122fbc1f50e32cdff175781c2fc3d87a307742962aa4',
   },
   {
-    name: 'musical-key-cnn-rs-LICENSE.txt',
-    url: `https://raw.githubusercontent.com/padenot/musical-key-cnn-rs/${KEYNET_RS_PIN}/LICENSE`,
-    sha256: 'dc3df300579b3d2eb1d1f0b999fdfe60232f592d702f6c52986edf6b46358db4',
-  },
-  {
-    name: 'musical-key-cnn-rs-LICENSE-ROSA.txt',
-    url: `https://raw.githubusercontent.com/padenot/musical-key-cnn-rs/${KEYNET_RS_PIN}/LICENSE-ROSA`,
-    sha256: '4657b3953fe27e2322e1c2188c9a7a33111d6c435a8cae28af8f5704de4f1bf1',
-  },
-  {
-    name: 'musical-key-cnn-rs-SOURCE.md',
-    url: `https://raw.githubusercontent.com/padenot/musical-key-cnn-rs/${KEYNET_RS_PIN}/models/SOURCE.md`,
-    sha256: '8472f3cc9e898afec73e10c7c18eda37d388b1879e4e85274337e9d20d46c9b8',
+    name: 'MiSans-LICENSE.pdf',
+    url: 'https://hyperos.mi.com/font-download/MiSans%E5%AD%97%E4%BD%93%E7%9F%A5%E8%AF%86%E4%BA%A7%E6%9D%83%E8%AE%B8%E5%8F%AF%E5%8D%8F%E8%AE%AE.pdf',
+    sha256: '4a93a27cd2bd81b3b5ecfd0a853144a876fa26938a93a68443c67d74172fcb86',
   },
 ];
+// License snapshots of the retired MusicalKeyCNN keynet model, removed from .toolchain/licenses.
+export const LEGACY_LICENSE_FILES = [
+  'musical-key-cnn-LICENSE.txt',
+  'musical-key-cnn-rs-LICENSE.txt',
+  'musical-key-cnn-rs-LICENSE-ROSA.txt',
+  'musical-key-cnn-rs-SOURCE.md',
+];
+// MiSans Bold (official MiSans.zip, unmodified TTF) is linked into Netmusic.vst3 as an RT_RCDATA
+// resource; only the single member is extracted from the archive.
+export const MISANS_ZIP_URL = 'https://hyperos.mi.com/font-download/MiSans.zip';
+export const MISANS_ZIP_SHA256 = 'b6aa1fc827035922612df8edf36e5609bca1c5441e25cd57572204569b7b81d9';
+export const MISANS_FONT_MEMBER = 'MiSans/ttf/MiSans-Bold.ttf';
+export const MISANS_FONT_NAME = 'MiSans-Bold.ttf';
+export const MISANS_FONT_SHA256 = 'd0c1d327952ed935e86fb78a97a6c182b44f2c2b08777326786b1f8b26d1fe1e';
 
 const LLVM_KEY_FILES = ['bin/clang-cl.exe', 'bin/lld-link.exe'];
 const ORT_KEY_FILES = ['bin/onnxruntime.dll', 'include/onnxruntime_c_api.h', 'LICENSE'];
@@ -133,7 +137,7 @@ const INNO_REQUIRED_FILES = [...INNO_KEY_FILES, INNO_LANGUAGE_REL];
 // Uninstaller files the silent /CURRENTUSER extraction drops next to ISCC.exe; they must not survive.
 const INNO_UNINSTALL_FILES = ['unins000.exe', 'unins000.dat', 'unins000.msg'];
 const STAGING_PREFIX = '_bootstrap_tmp_';
-export const COMPONENT_NAMES = new Set(['llvm', 'xwin', 'vst3', 'onnxruntime', 'models', 'inno']);
+export const COMPONENT_NAMES = new Set(['llvm', 'xwin', 'vst3', 'onnxruntime', 'models', 'fonts', 'inno']);
 
 function normalizeProxy(value) {
   const v = String(value || '').trim();
@@ -620,6 +624,7 @@ export function allDownloadUrls() {
     { kind: 'onnxruntime', url: ORT_URL },
     ...MODELS.map((m) => ({ kind: `model:${m.name}`, url: m.url })),
     ...MODEL_LICENSE_FILES.map((l) => ({ kind: `license:${l.name}`, url: l.url })),
+    { kind: 'font:misans', url: MISANS_ZIP_URL },
     { kind: 'inno', url: INNO_URL },
     { kind: 'inno:isl', url: INNO_ISL_URL },
   ];
@@ -770,6 +775,35 @@ export function bootstrap(options = {}) {
         ensureCachedFile({ url: license.url, filePath: licCache, sha256: license.sha256, proxy, curlRunner, log });
         copyFileAtomic(licCache, licDest);
         if (sha256File(licDest) !== license.sha256) throw new Error(`${license.name} failed sha256 after install`);
+      }
+      for (const legacy of LEGACY_LICENSE_FILES) {
+        const stale = path.join(tc, 'licenses', legacy);
+        if (fs.existsSync(stale)) {
+          fs.rmSync(stale, { force: true });
+          log(`  [obsolete] removed licenses/${legacy}`);
+        }
+      }
+    }
+
+    if (components.has('fonts')) {
+      const fontsDir = path.join(tc, 'fonts');
+      const fontDest = path.join(fontsDir, MISANS_FONT_NAME);
+      if (isNonEmptyFile(fontDest) && sha256File(fontDest) === MISANS_FONT_SHA256) {
+        log(`  [cached] fonts/${MISANS_FONT_NAME}`);
+      } else {
+        const zipCache = path.join(cache, 'fonts', 'MiSans.zip');
+        ensureCachedFile({ url: MISANS_ZIP_URL, filePath: zipCache, sha256: MISANS_ZIP_SHA256, proxy, curlRunner, log });
+        const extractRoot = path.join(stagingRoot, 'misans-extract');
+        fs.rmSync(extractRoot, { recursive: true, force: true });
+        fs.mkdirSync(extractRoot, { recursive: true });
+        run('tar.exe', ['-xf', zipCache, '-C', extractRoot, MISANS_FONT_MEMBER]);
+        const memberPath = path.join(extractRoot, ...MISANS_FONT_MEMBER.split('/'));
+        if (!isNonEmptyFile(memberPath) || sha256File(memberPath) !== MISANS_FONT_SHA256)
+          throw new Error(`extracted ${MISANS_FONT_MEMBER} failed sha256`);
+        fs.mkdirSync(fontsDir, { recursive: true });
+        copyFileAtomic(memberPath, fontDest);
+        if (sha256File(fontDest) !== MISANS_FONT_SHA256) throw new Error(`installed ${MISANS_FONT_NAME} failed sha256`);
+        log(`  [font] ${MISANS_FONT_NAME} (MiSans Bold, 小米字体)`);
       }
     }
 
@@ -930,7 +964,7 @@ export function runSelfTest() {
     };
     const dlRoot = path.join(tmp, 'proxy-dl');
     const urls = allDownloadUrls();
-    ok(urls.length === 15, `expected 15 download descriptors (LLVM, xwin, 3 VST3, ORT, 2 models, 5 model licenses, Inno Setup + its isl), got ${urls.length}`);
+    ok(urls.length === 14, `expected 14 download descriptors (LLVM, xwin, 3 VST3, ORT, 2 models, 3 model licenses, MiSans font zip, Inno Setup + its isl), got ${urls.length}`);
     ok(urls.some((u) => u.url === INNO_URL) && urls.some((u) => u.url === INNO_ISL_URL), 'allDownloadUrls covers the Inno Setup pins');
     for (const item of urls) {
       const payload = Buffer.from(`fixture-payload-for-${item.kind}\0with\0bytes`, 'utf8');
@@ -944,7 +978,7 @@ export function runSelfTest() {
       ok(sha256File(target) === crypto.createHash('sha256').update(payload).digest('hex'));
       ok(!fs.existsSync(`${target}.part`), 'no .part left after rename');
     }
-    eq(recordedArgs.length, 15);
+    eq(recordedArgs.length, 14);
     for (let i = 0; i < recordedArgs.length; i++) {
       const a = recordedArgs[i];
       ok(a.includes('--fail') && a.includes('--location') && a.includes('--silent') && a.includes('--show-error'), 'strict curl flags present');
@@ -1060,16 +1094,21 @@ export function runSelfTest() {
     // 6) model / license manifest pins (issue #21): both bundled models are MIT, pinned to fixed
     //    commit URLs with sha256, and the retired non-commercial S-KEY model is no longer fetched.
     ok(MODELS.length === 2 && MODELS.every((m) => /^[0-9a-f]{64}$/.test(m.sha256) && !m.url.includes('/resolve/main/')));
-    ok(MODELS.some((m) => m.name === 'beat_this_small0.onnx') && MODELS.some((m) => m.name === 'keynet.onnx'),
-      'bundled models are Beat This! small0 + keynet.onnx');
-    ok(!MODELS.some((m) => /skey/i.test(m.name)), 'retired non-commercial S-KEY model is not downloaded');
-    ok(MODEL_LICENSE_FILES.length === 5 && MODEL_LICENSE_FILES.every((l) => /^[0-9a-f]{64}$/.test(l.sha256)),
-      'five model license/provenance snapshots pinned by sha256');
-    ok(MODEL_LICENSE_FILES.some((l) => l.name === 'musical-key-cnn-LICENSE.txt') &&
-       MODEL_LICENSE_FILES.some((l) => l.name === 'musical-key-cnn-rs-LICENSE.txt') &&
-       MODEL_LICENSE_FILES.some((l) => l.name === 'musical-key-cnn-rs-LICENSE-ROSA.txt'),
-      'MusicalKeyCNN + exporter + rosa license snapshots are installed');
-    ok(LEGACY_MODEL_FILES.includes('skey.onnx'), 'legacy S-KEY model is cleaned from .toolchain/models');
+    ok(MODELS.some((m) => m.name === 'beat_this_small0.onnx') && MODELS.some((m) => m.name === 'drone-v2.onnx'),
+      'bundled models are Beat This! small0 + drone-v2.onnx');
+    ok(!MODELS.some((m) => /skey|keynet/i.test(m.name)), 'retired S-KEY and keynet models are not downloaded');
+    ok(MODEL_LICENSE_FILES.length === 3 && MODEL_LICENSE_FILES.every((l) => /^[0-9a-f]{64}$/.test(l.sha256)),
+      'three model/font license snapshots pinned by sha256');
+    ok(MODEL_LICENSE_FILES.some((l) => l.name === 'drone-v2-LICENSE.txt') &&
+       MODEL_LICENSE_FILES.some((l) => l.name === 'MiSans-LICENSE.pdf'),
+      'drone-v2 and MiSans license snapshots are installed');
+    ok(LEGACY_MODEL_FILES.includes('skey.onnx') && LEGACY_MODEL_FILES.includes('keynet.onnx'),
+      'legacy S-KEY and keynet models are cleaned from .toolchain/models');
+    ok(LEGACY_LICENSE_FILES.includes('musical-key-cnn-LICENSE.txt'),
+      'retired MusicalKeyCNN license snapshots are cleaned from .toolchain/licenses');
+    ok(/^[0-9a-f]{64}$/.test(MISANS_ZIP_SHA256) && /^[0-9a-f]{64}$/.test(MISANS_FONT_SHA256) &&
+       MISANS_FONT_MEMBER === 'MiSans/ttf/MiSans-Bold.ttf',
+      'MiSans zip + font member pins are well formed');
     console.log('ok - model and license manifest pins');
 
     // 7) Inno Setup pins, completeness marker and the registry cleanup guard. Offline only: nothing
@@ -1083,6 +1122,7 @@ export function runSelfTest() {
     ok(!/\/(main|master)\//.test(INNO_URL) && !/\/(main|master)\//.test(INNO_ISL_URL), 'no floating branch in Inno Setup pins');
     ok(INNO_SIZE === 10604576 && INNO_ISL_SIZE === 20905, 'Inno Setup payload sizes are pinned');
     ok(COMPONENT_NAMES.has('inno'), 'inno is part of the default bootstrap components');
+    ok(COMPONENT_NAMES.has('fonts'), 'fonts is part of the default bootstrap components');
 
     const innoFake = path.join(tmp, 'inno-fake');
     const putInno = (rel, content = 'x') => {

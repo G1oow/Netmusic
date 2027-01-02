@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   BUNDLE_DIR_NAME,
+  FONT_ASSET,
   LICENSES_DIR_REL,
   LICENSE_FILES,
   MODEL_ASSETS,
@@ -35,7 +36,7 @@ import {
   staleReason,
   stripShowIncludes,
 } from './build-lib.mjs';
-import { generatedVersionHeader, loadVersion, PROJECT_NAME, parseVersion } from './version.mjs';
+import { generatedVersionHeader, loadVersion, PROJECT_NAME, parseVersion, VENDOR } from './version.mjs';
 import { buildVersionObject } from './version-resource.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -103,7 +104,7 @@ const netSources = ['json', 'text', 'weapi', 'http', 'runtime', 'netease', 'qrco
   'analysis', 'onnxrt', 'beatmodel', 'keymodel'].map((n) =>
   path.join(repo, 'src', 'plugin', 'net', `${n}.cpp`),
 );
-const uiSources = ['fonts', 'drag', 'nativeui', 'editor'].map((n) =>
+const uiSources = ['drag', 'nativeui', 'editor'].map((n) =>
   path.join(repo, 'src', 'plugin', 'ui', `${n}.cpp`),
 );
 
@@ -264,6 +265,12 @@ async function main() {
       }
     }
   }
+  for (const lf of FONT_ASSET.licenseFiles || []) {
+    if (!activeLicenseNames.has(lf)) {
+      console.error(`[build] embedded font ${FONT_ASSET.name} requires license ${lf}, which is not shippable in this build mode`);
+      process.exit(2);
+    }
+  }
   const licenseSource = (l) =>
     l.repoPath ? path.join(repo, ...l.repoPath.split('/')) : path.join(tc, ...l.toolchainPath.split('/'));
   for (const l of activeLicenses) {
@@ -305,13 +312,28 @@ async function main() {
     fs.writeFileSync(`${versionHeaderPath}.tmp`, versionHeaderText);
     fs.renameSync(`${versionHeaderPath}.tmp`, versionHeaderPath);
   }
+  // MiSans Bold is linked into Netmusic.vst3 as an RT_RCDATA resource (type 10, id 101) so the UI
+  // never depends on fonts installed on the machine (see ADR 0015).
+  const fontPath = path.join(tc, ...FONT_ASSET.source.split('/'));
+  if (!fs.existsSync(fontPath)) {
+    console.error(`[build] missing ${FONT_ASSET.name} at ${fontPath}\n        run: node scripts/bootstrap-toolchain.mjs`);
+    process.exit(2);
+  }
+  const fontBytes = fs.readFileSync(fontPath);
+  const fontDigest = crypto.createHash('sha256').update(fontBytes).digest('hex');
+  if (fontBytes.length !== FONT_ASSET.size || fontDigest !== FONT_ASSET.sha256) {
+    console.error(`[build] ${FONT_ASSET.name} sha256/size mismatch at ${fontPath}\n        expected ${FONT_ASSET.sha256} (${FONT_ASSET.size} bytes)\n        got      ${fontDigest} (${fontBytes.length} bytes)\n        run: node scripts/bootstrap-toolchain.mjs`);
+    process.exit(2);
+  }
   const versionObjPath = path.join(generatedDir, 'netmusic-version.obj');
-  const versionObjBytes = buildVersionObject(projectVersion);
+  const versionObjBytes = buildVersionObject(projectVersion, VENDOR, {
+    resources: [{ type: FONT_ASSET.resourceType, id: FONT_ASSET.resourceId, data: fontBytes }],
+  });
   if (!fs.existsSync(versionObjPath) || !fs.readFileSync(versionObjPath).equals(versionObjBytes)) {
     fs.writeFileSync(`${versionObjPath}.tmp`, versionObjBytes);
     fs.renameSync(`${versionObjPath}.tmp`, versionObjPath);
   }
-  console.log(`[build] version ${projectVersion.version} (${PROJECT_NAME}, VERSIONINFO resource embedded)`);
+  console.log(`[build] version ${projectVersion.version} (${PROJECT_NAME}, VERSIONINFO + embedded ${FONT_ASSET.name} resource)`);
 
   //--- compile: dependency-file incremental, atomic .obj ---------------------
   const argsHashFor = (src) =>
@@ -487,7 +509,6 @@ async function main() {
   const editortestOut = path.join(repo, 'build', 'editortest.exe');
   const editortestBuild = await compileTargets([
     path.join(repo, 'tools', 'editortest', 'editortest.cpp'),
-    path.join(repo, 'src', 'plugin', 'ui', 'fonts.cpp'),
     path.join(repo, 'src', 'plugin', 'ui', 'drag.cpp'),
     path.join(vst3Sdk, 'public.sdk', 'source', 'vst', 'vstinitiids.cpp'),
     path.join(vst3Sdk, 'public.sdk', 'source', 'common', 'commoniids.cpp'),
@@ -759,13 +780,18 @@ async function runSelfTest() {
     ok(MODEL_ASSETS.length === 2 && MODEL_ASSETS.every((m) => m.redistribution === 'allowed' && m.commercialUse === true),
       'both bundled models allow public + commercial redistribution');
     ok(MODEL_ASSETS.some((m) => m.role === 'bpm' && m.name === 'beat_this_small0.onnx') &&
-       MODEL_ASSETS.some((m) => m.role === 'key' && m.name === 'keynet.onnx'),
-      'model pair is Beat This! small0 + keynet.onnx');
-    ok(!MODEL_ASSETS.some((m) => m.id === 'skey' || /skey/i.test(m.name)), 'retired S-KEY model is not bundled');
+       MODEL_ASSETS.some((m) => m.role === 'key' && m.name === 'drone-v2.onnx'),
+      'model pair is Beat This! small0 + drone-v2.onnx');
+    ok(!MODEL_ASSETS.some((m) => m.id === 'skey' || /skey|keynet/i.test(m.name)), 'retired S-KEY and keynet models are not bundled');
     ok(OBSOLETE_BUNDLE_FILES.includes('Contents/Resources/skey.onnx') &&
-       OBSOLETE_BUNDLE_FILES.includes('Contents/Resources/licenses/skey-weights-NOTICE.txt'),
-      'obsolete S-KEY bundle files are pruned');
-    ok(!fs.existsSync(path.join(repo, 'scripts', 'notices', 'skey-weights-NOTICE.txt')), 'S-KEY notice removed from the repository');
+       OBSOLETE_BUNDLE_FILES.includes('Contents/Resources/licenses/skey-weights-NOTICE.txt') &&
+       OBSOLETE_BUNDLE_FILES.includes('Contents/Resources/keynet.onnx') &&
+       OBSOLETE_TEST_FILES.includes('build/models/keynet.onnx'),
+      'obsolete S-KEY and keynet bundle files are pruned');
+    ok(FONT_ASSET.name === 'MiSans-Bold.ttf' && /^[a-f0-9]{64}$/.test(FONT_ASSET.sha256) &&
+       FONT_ASSET.resourceType === 10 && FONT_ASSET.resourceId === 101 &&
+       FONT_ASSET.licenseFiles.every((lf) => LICENSE_FILES.some((l) => l.bundleName === lf && !l.nonCommercialOnly)),
+      'embedded MiSans font pin, resource id and license references are declared');
     const analysisSrc = fs.readFileSync(path.join(repo, 'src', 'plugin', 'net', 'analysis.cpp'), 'utf8');
     ok(analysisSrc.includes(`kModelFingerprint = "${MODEL_FINGERPRINT}"`), 'cache model fingerprint matches the manifest');
     // Synthetic restricted entries prove the commercial filters still exclude restricted assets
@@ -821,6 +847,12 @@ async function runSelfTest() {
        objA.includes(Buffer.from('Netmusic\0', 'utf16le')) &&
        objA.includes(Buffer.from('G1oow\0', 'utf16le')),
       'VERSIONINFO payload embeds the version and identity strings as UTF-16');
+    const fakeFontRes = Buffer.from('FAKE-MISANS-RESOURCE-PAYLOAD', 'ascii');
+    const objR = buildVersionObject(repoVersion, 'G1oow', { resources: [{ type: 10, id: 101, data: fakeFontRes }] });
+    ok(objR.readUInt16LE(0) === 0x8664 && objR.readUInt16LE(2) === 2 && objR.includes(fakeFontRes) && !objR.equals(objA),
+      'extra resource entries are merged into the same COFF .rsrc tree');
+    ok(objR.readUInt16LE(20 + 32) === 2 && objA.readUInt16LE(20 + 32) === 1,
+      'resource object carries one ADDR32NB relocation per data entry');
 
     console.log(`SELF-TEST OK (${checks} assertions, offline)`);
   } finally {

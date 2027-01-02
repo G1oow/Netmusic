@@ -52,11 +52,13 @@ constexpr float kSilencePeak = 1e-5f;
 constexpr double kMinSignalRms = 1e-3;
 constexpr double kMinOnsetEnergyPerFrame = 0.01;
 constexpr double kMinChromaPeakPerFrame = 0.01;
-// v5: anti-aliased 2:1 decimation into the beat-rate signal + autocorrelation/phase-fit BPM.
-constexpr int kCacheVersion = 5;
+// v7: integer BPM (rounded for display/copy) + drone-v2 key model; v5 added the anti-aliased 2:1
+// decimation into the beat-rate signal + autocorrelation/phase-fit BPM, v6 was an intermediate
+// cache layout never shipped, so older sidecars (3/4/5/6) are all rejected.
+constexpr int kCacheVersion = 7;
 // Identity of the model pair that produced a cached result. Bump whenever the bundled models (or
 // their front-end contracts) change so old sidecars can never be served for a different model.
-constexpr const char* kModelFingerprint = "beat-this-small0+musical-key-cnn-keynet";
+constexpr const char* kModelFingerprint = "beat-this-small0+drone-v2";
 
 const wchar_t* const kTonicNames[12] = {L"C",  L"C#", L"D",  L"D#", L"E",  L"F",
                                         L"F#", L"G",  L"G#", L"A",  L"A#", L"B"};
@@ -732,8 +734,8 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
         }
     }
 
-    // Beat This! and the DSP fallback consume 22050 Hz PCM (anti-aliased 2:1 decimation); the key
-    // model runs on the decoded 44100 Hz PCM (librosa CQT contract).
+    // Beat This!, drone-v2 (22050 Hz CQT) and the DSP fallback all consume the anti-aliased 2:1
+    // decimated beat-rate PCM.
     const std::vector<float> monoBeat = DownsampleToBeatRate (pcm.mono, cancel);
     if (cancel && cancel->load ())
     {
@@ -741,8 +743,8 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
         return result;
     }
 
-    // Models first (Beat This! for tempo, MusicalKeyCNN for key); the DSP estimator fills in
-    // whatever the models cannot provide (missing runtime/model files, very short audio, ...).
+    // Models first (Beat This! for tempo, drone-v2 for key); the DSP estimator fills in whatever
+    // the models cannot provide (missing runtime/model files, very short audio, ...).
     double modelBpm = 0.0;
     int modelTonic = -1;
     bool modelMinor = false;
@@ -767,7 +769,7 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
     }
     try
     {
-        haveKey = KeyModel::EstimateKey (pcm.mono, pcm.sampleRate, modelTonic, modelMinor, modelError, cancel);
+        haveKey = KeyModel::EstimateKey (monoBeat, kBeatRate, modelTonic, modelMinor, modelError, cancel);
     }
     catch (const std::exception&)
     {
@@ -810,9 +812,9 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
         result.error = L"调性估计失败";
         return result;
     }
-    // The sidecar stores bpm with two decimals, so the fresh result is quantized to the same
-    // precision: a cached run and a recomputed run then report exactly the same value.
-    const double rounded = std::round (bpm * 100.0) / 100.0;
+    // BPM is reported and copied as a rounded integer (92.64 -> 93); the sidecar stores the same
+    // rounded value so a cached run and a recomputed run report exactly the same number.
+    const double rounded = std::round (bpm);
     result.ok = true;
     result.bpm = rounded;
     result.bpmInt = std::max (1, static_cast<int> (std::lround (rounded)));

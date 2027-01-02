@@ -13,7 +13,6 @@
 #include "pluginterfaces/vst/vsttypes.h"
 
 #include "drag.h"
-#include "fonts.h"
 #include "../testhttp/testhttp.h"
 #include "../testwav/testwav.h"
 
@@ -1200,38 +1199,24 @@ int main ()
     check (layoutWidth > 0 && layoutHeight > 0, "layout has positive width/height");
     std::printf ("[editortest] layout: %lldx%lld\n", layoutWidth, layoutHeight);
 
-    const std::vector<std::wstring> fonts = Netmusic::Fonts::List ();
-    check (! fonts.empty (), "EnumFontFamiliesExW returned font families");
-    const std::string sampleFonts = fonts.empty ()
-                                        ? std::string ()
-                                        : WideToUtf8 (fonts[0]) + ", " +
-                                              WideToUtf8 (fonts[fonts.size () / 2]) + ", " +
-                                              WideToUtf8 (fonts.back ());
-    std::printf ("[editortest] fonts: %zu (%s)\n", fonts.size (), sampleFonts.c_str ());
-    check (NumberFieldOf (fontsLine, "count=") == static_cast<long long> (fonts.size ()),
-           "native UI enumerates the same font list");
-    check (controlsLine.find ("edit=2") != std::string::npos && controlsLine.find ("combo=2") != std::string::npos,
-           "native controls created (2 Edit + 2 ComboBox)");
+    // The UI font is the embedded MiSans Bold (PE RT_RCDATA id 101): GDI registration + the DWrite
+    // in-memory collection must both succeed, and the native UI reports the single fixed family.
+    check (NumberFieldOf (fontsLine, "count=") == 1 && FieldOf (fontsLine, "family=") == "MiSans",
+           "native UI uses the single embedded MiSans family");
+    check (LastLineFor (log, "event=font-embed").find ("ok=1") != std::string::npos,
+           "embedded MiSans resource registered with GDI (event=font-embed ok=1)");
+    check (LastLineFor (log, "event=font-collection").find ("ok=1") != std::string::npos,
+           "embedded MiSans loaded into a DWrite in-memory collection");
+    check (controlsLine.find ("edit=2") != std::string::npos && controlsLine.find ("combo=1") != std::string::npos,
+           "native controls created (2 Edit + 1 ComboBox, no font selector)");
 
-    // D2D text must resolve the GDI face name (EnumFontFamiliesExW lists weight-specific faces
-    // such as "MiSans Heavy") to the DirectWrite family + weight; otherwise CreateTextFormat
-    // silently falls back to the default font and D2D text differs from the native EDIT controls.
+    // Every D2D format uses the unified embedded face; the log reports MiSans at weight 700 and the
+    // old per-family GDI->DWrite resolution machinery is gone.
     {
         const std::string ffLine = LastLineFor (log, "event=font-family");
-        check (! ffLine.empty (), "GDI font face resolution logged (event=font-family)");
-        const std::string ffResolved = FieldOf (ffLine, "resolved=");
-        const std::string ffWeight = FieldOf (ffLine, "weight=");
-        const std::size_t reqPos = ffLine.find ("requested=");
-        std::string ffRequested =
-            reqPos == std::string::npos ? std::string () : ffLine.substr (reqPos + 10);
-        while (! ffRequested.empty () && (ffRequested.back () == '\r' || ffRequested.back () == '\n'))
-            ffRequested.pop_back ();
-        if (ffRequested == "MiSans Heavy")
-            check (ffResolved == "MiSans" && ffWeight == "900",
-                   "GDI face MiSans Heavy resolves to DirectWrite family MiSans at weight 900");
-        else
-            check (! ffResolved.empty () && ! ffWeight.empty (),
-                   "configured face resolves to a DirectWrite family + weight");
+        check (! ffLine.empty (), "unified font family logged (event=font-family)");
+        check (FieldOf (ffLine, "resolved=") == "MiSans" && FieldOf (ffLine, "weight=") == "700",
+               "font-family resolves to the embedded MiSans Bold at weight 700");
     }
 
     ChildInfo children = CollectChildren (hwnd);
@@ -1271,36 +1256,29 @@ int main ()
                    "URL text is rendered by Direct2D while the drawer hides the native EDIT");
         }
 
-        // Font combo dropdown: mouse wheel must scroll the open list (both when the wheel reaches
-        // the focused combo and when it is routed to the dropdown list window).
-        HWND comboFont = linkEdit ? GetDlgItem (children.host, 103) : nullptr;
-        check (comboFont != nullptr, "font ComboBox control found by dialog id");
-        if (comboFont)
+        // Quality combo dropdown: opens on click, tolerates wheel input and closes on Escape (the
+        // font selector is gone: the UI font is the embedded MiSans Bold).
+        HWND comboQuality = linkEdit ? GetDlgItem (children.host, 102) : nullptr;
+        check (comboQuality != nullptr, "quality ComboBox control found by dialog id");
+        if (comboQuality)
         {
             const LPARAM clickPt = MAKELPARAM (6, 6);
-            SendMessageW (comboFont, WM_LBUTTONDOWN, MK_LBUTTON, clickPt);
-            SendMessageW (comboFont, WM_LBUTTONUP, 0, clickPt);
+            SendMessageW (comboQuality, WM_LBUTTONDOWN, MK_LBUTTON, clickPt);
+            SendMessageW (comboQuality, WM_LBUTTONUP, 0, clickPt);
             PumpFor (160);
             COMBOBOXINFO info {};
             info.cbSize = sizeof (info);
-            SendMessageW (comboFont, CB_GETCOMBOBOXINFO, 0, reinterpret_cast<LPARAM> (&info));
-            check (info.hwndList != nullptr, "font ComboBox dropdown list opened");
+            SendMessageW (comboQuality, CB_GETCOMBOBOXINFO, 0, reinterpret_cast<LPARAM> (&info));
+            check (info.hwndList != nullptr, "quality ComboBox dropdown list opened");
             if (info.hwndList)
             {
-                const int before =
-                    static_cast<int> (SendMessageW (info.hwndList, LB_GETTOPINDEX, 0, 0));
-                SendMessageW (comboFont, WM_MOUSEWHEEL, MAKEWPARAM (0, -WHEEL_DELTA), 0);
+                SendMessageW (comboQuality, WM_MOUSEWHEEL, MAKEWPARAM (0, -WHEEL_DELTA), 0);
                 PumpFor (40);
-                const int afterCombo =
-                    static_cast<int> (SendMessageW (info.hwndList, LB_GETTOPINDEX, 0, 0));
-                check (afterCombo > before, "wheel over the font ComboBox scrolls its open list");
                 SendMessageW (info.hwndList, WM_MOUSEWHEEL, MAKEWPARAM (0, WHEEL_DELTA), 0);
                 PumpFor (40);
-                const int afterList =
-                    static_cast<int> (SendMessageW (info.hwndList, LB_GETTOPINDEX, 0, 0));
-                check (afterList < afterCombo,
-                       "wheel over the dropdown list scrolls the font list back up");
-                SendMessageW (comboFont, WM_KEYDOWN, VK_ESCAPE, 0);
+                check (IsWindow (info.hwndList) != FALSE,
+                       "quality ComboBox dropdown list survives wheel input");
+                SendMessageW (comboQuality, WM_KEYDOWN, VK_ESCAPE, 0);
                 PumpFor (120);
             }
         }
@@ -1884,10 +1862,10 @@ int main ()
             PumpFor (60);
         }
         const std::string copyLine = LastLineFor (readLog (), "event=copy-bpm");
-        // Beat This! reports exactly 120.0 BPM for the synthetic 120 BPM track (the DSP estimator
-        // used to land on 120.06 -> "120.1").
-        check (copyLine.find ("ok=1") != std::string::npos && FieldOf (copyLine, "value=") == "120.0",
-               "copy BPM button logs ok=1 value=120.0");
+        // Beat This! reports 120 BPM for the synthetic 120 BPM track; the UI and clipboard round it to
+        // the integer "120" (the old one-decimal readout showed "120.0").
+        check (copyLine.find ("ok=1") != std::string::npos && FieldOf (copyLine, "value=") == "120",
+               "copy BPM button logs ok=1 value=120");
         std::wstring clipText;
         if (IsClipboardFormatAvailable (CF_UNICODETEXT) && OpenClipboard (nullptr))
         {
@@ -1901,7 +1879,7 @@ int main ()
             }
             CloseClipboard ();
         }
-        check (clipText == L"120.0", "clipboard holds the BPM text (1 decimal) after clicking copy");
+        check (clipText == L"120", "clipboard holds the integer BPM text after clicking copy");
         std::printf ("[editortest] clipboard BPM: %s\n", WideToUtf8 (clipText).c_str ());
 
         SendMessageW (children.host, kMsgPage, 0, 0);
@@ -1965,7 +1943,7 @@ int main ()
             check (TestWav::Write (wav, 120.0, 0, false, 16.0), "T08: corrupt-cache WAV generated");
             const std::filesystem::path sidecar = std::filesystem::path (wav.wstring () + L".analysis.txt");
             const auto wavSize = std::filesystem::file_size (wav, ec);
-            const std::string corrupt = "version=5\nsource=model\nmodels=beat-this-small0+musical-key-cnn-keynet\nsize=" +
+            const std::string corrupt = "version=7\nsource=model\nmodels=beat-this-small0+drone-v2\nsize=" +
                                         std::to_string (static_cast<unsigned long long> (wavSize)) +
                                         "\nbpm=nan\nbpmInt=120\ntonic=0\nminor=0\n";
             WriteTextFile (sidecar, corrupt);
@@ -1991,10 +1969,9 @@ int main ()
             }
             const std::string copyLine = LastLineFor (readLog ().substr (logBefore.size ()), "event=copy-bpm");
             const std::string copyValue = FieldOf (copyLine, "value=");
-            check (copyLine.find ("ok=1") != std::string::npos && copyValue == "120.0" &&
-                       oneDecimal (copyValue),
-                   "T08: copied BPM after corrupted cache is 120.0 (one decimal)");
-            check (readClipboardText () == L"120.0", "T08: clipboard holds the legal one-decimal BPM");
+            check (copyLine.find ("ok=1") != std::string::npos && copyValue == "120",
+                   "T08: copied BPM after corrupted cache is 120 (integer)");
+            check (readClipboardText () == L"120", "T08: clipboard holds the integer BPM");
             std::printf ("[editortest] T08 corrupted-cache analysis: %s\n", line.c_str ());
         }
 
@@ -2545,33 +2522,19 @@ int main ()
             const std::string line = layoutRectsNow ();
             check (FieldOf (line, "beatStacked=") == "1",
                    "T10: narrow fallback switches the beat page to stacked layout");
-            check (FieldOf (line, "bpmDisplay=") == "120.0",
+            check (FieldOf (line, "bpmDisplay=") == "120",
                    "T10: stacked layout renders the real analyzed BPM value");
             check (beatLayoutOk (line, true),
                    "T10: stacked beat layout keeps all beat rectangles disjoint inside the panel above the footer");
-            const std::string t10FontUtf8 = ReadConfigJsonString (sandbox.dataDir / L"config.json", "font");
-            const std::wstring t10OrigT10Font = Utf8ToWide (t10FontUtf8);
-            std::wstring t10AltFont;
-            for (const std::wstring& f : fonts)
+            // The UI font is fixed to the embedded MiSans Bold; kMsgFontTest still replays ApplyFonts
+            // (TestMode gated) and must keep the stacked beat layout disjoint.
             {
-                if (f != t10OrigT10Font)
-                {
-                    t10AltFont = f;
-                    break;
-                }
-            }
-            if (! t10AltFont.empty ())
-            {
-                SendMessageW (children.host, kMsgFontTest, 0, reinterpret_cast<LPARAM> (t10AltFont.c_str ()));
+                SendMessageW (children.host, kMsgFontTest, 0, reinterpret_cast<LPARAM> (L"Segoe UI"));
                 PumpFor (120);
                 check (beatLayoutOk (layoutRectsNow (), true),
-                       "T10: stacked beat layout stays disjoint after switching the UI font");
-                SendMessageW (children.host, kMsgFontTest, 0, reinterpret_cast<LPARAM> (t10OrigT10Font.c_str ()));
+                       "T10: stacked beat layout stays disjoint after re-applying the UI fonts");
+                SendMessageW (children.host, kMsgFontTest, 0, reinterpret_cast<LPARAM> (L"MiSans"));
                 PumpFor (120);
-            }
-            else
-            {
-                check (false, "T10: stacked beat layout stays disjoint after switching the UI font");
             }
             {
                 std::vector<T10Rect> top = {parseRect (line, "tabParse"), parseRect (line, "tabBeat"),
@@ -2593,7 +2556,7 @@ int main ()
             check (false, "T10: narrow fallback switches the beat page to stacked layout");
             check (false, "T10: stacked layout renders the real analyzed BPM value");
             check (false, "T10: stacked beat layout keeps all beat rectangles disjoint inside the panel above the footer");
-            check (false, "T10: stacked beat layout stays disjoint after switching the UI font");
+            check (false, "T10: stacked beat layout stays disjoint after re-applying the UI fonts");
         }
 
         // Minimum window + 150% + a visible failure banner: the opaque footer must never cover
@@ -3319,7 +3282,6 @@ int main ()
         children = CollectChildren (hwnd);
         HWND cookieCtl = GetDlgItem (children.host, 104);
         HWND qualityCtl = GetDlgItem (children.host, 102);
-        HWND fontCtl = GetDlgItem (children.host, 103);
         auto getTextW = [] (HWND ctl) {
             const int n = ctl ? GetWindowTextLengthW (ctl) : 0;
             std::wstring t (static_cast<size_t> (n) + 1, L'\0');
@@ -3466,11 +3428,10 @@ int main ()
         SendMessageW (children.host, kMsgOpenSettings, 1, 0);
         PumpFor (500);
         const std::string baseLine = t11LayoutLine ();
-        double hdrR[4], ceR[4], qR[4], fR[4];
+        double hdrR[4], ceR[4], qR[4];
         t11Rect (baseLine, "drawerHeader", hdrR);
         t11Rect (baseLine, "cookieEdit", ceR);
         t11Rect (baseLine, "qualityCombo", qR);
-        t11Rect (baseLine, "fontCombo", fR);
         const double hdrBottom = hdrR[3];
         // Offset that leaves Cookie EDIT partially exposed above the header bottom edge.
         const double partialScroll = ceR[1] - hdrBottom + 14.0;
@@ -3495,7 +3456,7 @@ int main ()
             const double scale = t11Scale ();
             RECT hostCr {};
             GetClientRect (children.host, &hostCr);
-            HWND drawerControls[3] = {cookieCtl, qualityCtl, fontCtl};
+            HWND drawerControls[2] = {cookieCtl, qualityCtl};
             for (HWND ctl : drawerControls)
             {
                 if (! ctl || ! IsWindowVisible (ctl))
@@ -3512,9 +3473,9 @@ int main ()
             const double cookieShiftTop = ceR[1] - actualScroll;
             const double cookieShiftBot = ceR[3] - actualScroll;
             const double windowDipH = (hostCr.bottom - hostCr.top) / scale;
-            const double basesTop[3] = {ceR[1], qR[1], fR[1]};
-            const double basesBot[3] = {ceR[3], qR[3], fR[3]};
-            for (int ci = 0; ci < 3; ++ci)
+            const double basesTop[2] = {ceR[1], qR[1]};
+            const double basesBot[2] = {ceR[3], qR[3]};
+            for (int ci = 0; ci < 2; ++ci)
             {
                 const bool wantNative = (basesTop[ci] - actualScroll) >= hdrBottom - 1e-4 &&
                                         (basesBot[ci] - actualScroll) <= windowDipH + 1e-4;
@@ -3928,12 +3889,11 @@ int main ()
         misForeign.itemHeight = 123;
         const LRESULT foreignMeasureR =
             SendMessageW (children.host, WM_MEASUREITEM, 0, reinterpret_cast<LPARAM> (&misForeign));
-        double qR2[4], fR2[4];
+        double qR2[4];
         const std::string l2 = t11LayoutLine ();
         t11Rect (l2, "qualityCombo", qR2);
-        t11Rect (l2, "fontCombo", fR2);
         check (ownMeasureR == TRUE && misOwn.itemHeight == static_cast<UINT> (std::lround (26.0 * scaleNow)) &&
-                   std::fabs ((qR2[3] - qR2[1]) - 34.0) < 0.05 && std::fabs ((fR2[3] - fR2[1]) - 34.0) < 0.05 &&
+                   std::fabs ((qR2[3] - qR2[1]) - 34.0) < 0.05 &&
                    foreignMeasureR == expectedForeignMeasure && misForeign.itemHeight == 123,
                "T11: combo height constants unify layout/measure and foreign WM_MEASUREITEM uses default flow");
         {
@@ -3947,8 +3907,8 @@ int main ()
                 FillRect (mem, &rc, static_cast<HBRUSH> (GetStockObject (WHITE_BRUSH)));
                 DRAWITEMSTRUCT disOwn {};
                 disOwn.CtlType = ODT_COMBOBOX;
-                disOwn.CtlID = 103;
-                disOwn.hwndItem = fontCtl;
+                disOwn.CtlID = 102;
+                disOwn.hwndItem = qualityCtl;
                 disOwn.itemID = 0;
                 disOwn.hDC = mem;
                 disOwn.rcItem = {0, 0, 32, 32};
@@ -5357,22 +5317,10 @@ int main ()
     // its own DirectWrite factory, so closing either one (including the one that initialised last)
     // leaves the survivor's brand width, tab widths, drawer hint heights and Measure probe intact.
     {
-        const std::wstring t05OriginalFont =
-            Utf8ToWide (ReadConfigJsonString (sandbox.dataDir / L"config.json", "font"));
-        const std::vector<std::wstring> t05Fonts = Netmusic::Fonts::List ();
-        std::wstring t05Font;
-        for (const wchar_t* preferred : {L"Microsoft YaHei", L"Arial", L"Segoe UI"})
-        {
-            if (std::wstring (preferred) != t05OriginalFont &&
-                std::find (t05Fonts.begin (), t05Fonts.end (), preferred) != t05Fonts.end ())
-            {
-                t05Font = preferred;
-                break;
-            }
-        }
-        for (size_t i = 0; t05Font.empty () && i < t05Fonts.size (); ++i)
-            if (t05Fonts[i] != t05OriginalFont)
-                t05Font = t05Fonts[i];
+        // The UI font is fixed to the embedded MiSans Bold; kMsgFontTest only replays ApplyFonts, so
+        // the surviving instance is exercised with two family strings that both resolve to MiSans.
+        const std::wstring t05OriginalFont = L"MiSans";
+        const std::wstring t05Font = L"Segoe UI";
 
         struct T05Editor
         {

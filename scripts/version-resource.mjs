@@ -131,23 +131,88 @@ export function resourceDirectory(dataLength) {
   return { buf, dataEntryOff };
 }
 
-// Minimal COFF object with .rsrc$01 (directory + one relocation) and .rsrc$02 (version data).
-export function buildVersionObject(parsed, vendor = VENDOR, options = {}) {
-  const data = versionInfoBlock(parsed, vendor, options);
-  const { buf: rsrc, dataEntryOff } = resourceDirectory(data.length);
+// Generic resource directory for [{ type, id, data, dataOffset }] entries (sorted by type then id,
+// one language each). Layout: root dir, every type dir, then per resource a name dir immediately
+// followed by its 16-byte data entry. For a single RT_VERSION entry this is byte-identical to
+// resourceDirectory().
+export function multiResourceDirectory(entries) {
+  const sorted = [...entries].sort((a, b) => a.type - b.type || a.id - b.id);
+  const types = [];
+  for (const entry of sorted) {
+    const last = types[types.length - 1];
+    if (last && last.type === entry.type) last.items.push(entry);
+    else types.push({ type: entry.type, items: [entry] });
+  }
+  let off = 16 + 8 * types.length;
+  for (const type of types) {
+    type.dirOff = off;
+    off += 16 + 8 * type.items.length;
+  }
+  const dataEntries = [];
+  for (const type of types) {
+    for (const item of type.items) {
+      item.nameDirOff = off;
+      off += 24;
+      item.dataEntryOff = off;
+      off += 16;
+      dataEntries.push(item);
+    }
+  }
+  const buf = Buffer.alloc(off);
+  const writeDirHeader = (dirOff, idCount) => {
+    buf.writeUInt16LE(0, dirOff + 12); // NumberOfNamedEntries
+    buf.writeUInt16LE(idCount, dirOff + 14);
+  };
+  const writeEntry = (entryOff, id, childOff, isSubdir) => {
+    buf.writeUInt32LE(id >>> 0, entryOff);
+    buf.writeUInt32LE(isSubdir ? (0x80000000 | childOff) >>> 0 : childOff, entryOff + 4);
+  };
+  writeDirHeader(0, types.length);
+  types.forEach((type, i) => writeEntry(16 + 8 * i, type.type, type.dirOff, true));
+  for (const type of types) {
+    writeDirHeader(type.dirOff, type.items.length);
+    type.items.forEach((item, i) => writeEntry(type.dirOff + 16 + 8 * i, item.id, item.nameDirOff, true));
+    for (const item of type.items) {
+      writeDirHeader(item.nameDirOff, 1);
+      writeEntry(item.nameDirOff + 16, LANG_US_EN, item.dataEntryOff, false);
+      buf.writeUInt32LE(item.dataOffset >>> 0, item.dataEntryOff); // OffsetToData (ADDR32NB relocation)
+      buf.writeUInt32LE(item.data.length, item.dataEntryOff + 4);
+      buf.writeUInt32LE(0, item.dataEntryOff + 8); // CodePage (binary resource)
+      buf.writeUInt32LE(0, item.dataEntryOff + 12);
+    }
+  }
+  return {
+    buf,
+    dataEntries: dataEntries.map((e) => ({ dataEntryOff: e.dataEntryOff, dataOffset: e.dataOffset, data: e.data })),
+  };
+}
+
+// Minimal COFF object carrying one or more resources: .rsrc$01 (directory + ADDR32NB relocations)
+// and .rsrc$02 (concatenated 4-byte-aligned data). entries: [{ type, id, data }].
+export function buildResourceObject(entries) {
+  let dataOffset = 0;
+  const withOffsets = entries.map((e) => {
+    const data = Buffer.from(e.data);
+    const item = { type: e.type, id: e.id, data, dataOffset };
+    dataOffset += align4(data.length);
+    return item;
+  });
+  const { buf: rsrc, dataEntries } = multiResourceDirectory(withOffsets);
   const rsrcRaw = Buffer.alloc(align4(rsrc.length));
   rsrc.copy(rsrcRaw);
-  const dataRaw = Buffer.alloc(align4(data.length));
-  data.copy(dataRaw);
+  const dataRaw = Buffer.alloc(dataOffset);
+  for (const item of withOffsets) item.data.copy(dataRaw, item.dataOffset);
 
   const numSections = 2;
   const rawPtrRsrc = 20 + 40 * numSections;
   const rawPtrData = rawPtrRsrc + rsrcRaw.length;
   const relocPtr = rawPtrData + dataRaw.length;
-  const reloc = Buffer.alloc(10);
-  reloc.writeUInt32LE(dataEntryOff, 0);
-  reloc.writeUInt32LE(0, 4); // symbol 0 = .rsrc$02
-  reloc.writeUInt16LE(3, 8); // IMAGE_REL_AMD64_ADDR32NB
+  const reloc = Buffer.alloc(10 * dataEntries.length);
+  dataEntries.forEach((entry, i) => {
+    reloc.writeUInt32LE(entry.dataEntryOff, 10 * i);
+    reloc.writeUInt32LE(0, 10 * i + 4); // symbol 0 = .rsrc$02
+    reloc.writeUInt16LE(3, 10 * i + 8); // IMAGE_REL_AMD64_ADDR32NB
+  });
   const strName = '.rsrc$02\0';
   const strTable = Buffer.alloc(4 + strName.length);
   strTable.writeUInt32LE(strTable.length, 0);
@@ -183,12 +248,23 @@ export function buildVersionObject(parsed, vendor = VENDOR, options = {}) {
     obj.writeUInt16LE(0, o); o += 2;
     obj.writeUInt32LE(0x40000040, o); o += 4; // INITIALIZED_DATA | MEM_READ
   };
-  writeSection('.rsrc$01', rsrc.length, rsrcRaw, rawPtrRsrc, relocPtr, 1);
-  writeSection('.rsrc$02', data.length, dataRaw, rawPtrData, 0, 0);
+  writeSection('.rsrc$01', rsrc.length, rsrcRaw, rawPtrRsrc, relocPtr, dataEntries.length);
+  writeSection('.rsrc$02', dataRaw.length, dataRaw, rawPtrData, 0, 0);
   rsrcRaw.copy(obj, rawPtrRsrc);
   dataRaw.copy(obj, rawPtrData);
   reloc.copy(obj, relocPtr);
   symTable.copy(obj, symTablePtr);
   strTable.copy(obj, symTablePtr + symTable.length);
   return obj;
+}
+
+// options.resources: optional extra resources [{ type, id, data }] merged into the same .rsrc tree
+// (e.g. the embedded MiSans font as RT_RCDATA id 101). Without it the output is byte-identical to
+// the historical single-RT_VERSION object.
+export function buildVersionObject(parsed, vendor = VENDOR, options = {}) {
+  const opts = options || {};
+  const data = versionInfoBlock(parsed, vendor, opts);
+  const extra = Array.isArray(opts.resources) ? opts.resources : [];
+  const entries = [{ type: RT_VERSION, id: RES_ID_VERSION, data }, ...extra.map((r) => ({ type: r.type, id: r.id, data: r.data }))];
+  return buildResourceObject(entries);
 }

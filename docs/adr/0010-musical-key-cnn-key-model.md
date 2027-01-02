@@ -2,7 +2,9 @@
 
 <!-- status: accepted (supersedes the S-KEY part of 0008) -->
 
-> 状态：已接受。部分取代 ADR 0008：BPM 继续用 Beat This! small0（MIT），调性从 S-KEY（权重仅限非商业研究）换成 MusicalKeyCNN 的 ONNX 导出 `keynet.onnx`（MIT 声明，随包与商业再分发均允许）；随之解码采样率改为 44100 Hz（Beat This! 与 DSP 回退取偶样本 2:1 下采样到 22050 Hz）、旁挂缓存升级为 `version=4` 并新增 `models=<模型指纹>` 强制校验、随包许可文件增至 8 个、旧 S-KEY 资产在构建与引导时自动清理。后续 #25 修复 BPM 周期估计（正激活自相关 + 内点相位最小二乘）并把 Beat This! 与 DSP 回退共用的 22050 Hz 输入改为 65-tap Blackman-sinc 抗混叠 2:1 抽取（约 10.36 kHz 截止、10–11 kHz 过渡带滚降以抑制混叠），旁挂缓存随之升级为 `version=5`。
+> 状态：**已被 ADR 0015 取代**（调性模型由 MusicalKeyCNN `keynet.onnx` 换为 drone-v2 `drone-v2.onnx`，旁挂缓存 `version=7`，随包许可 7 个文件；以下内容为历史记录）。
+>
+> 原状态：已接受。部分取代 ADR 0008：BPM 继续用 Beat This! small0（MIT），调性从 S-KEY（权重仅限非商业研究）换成 MusicalKeyCNN 的 ONNX 导出 `keynet.onnx`（MIT 声明，随包与商业再分发均允许）；随之解码采样率改为 44100 Hz（Beat This! 与 DSP 回退取偶样本 2:1 下采样到 22050 Hz）、旁挂缓存升级为 `version=4` 并新增 `models=<模型指纹>` 强制校验、随包许可文件增至 8 个、旧 S-KEY 资产在构建与引导时自动清理。后续 #25 修复 BPM 周期估计（正激活自相关 + 内点相位最小二乘）并把 Beat This! 与 DSP 回退共用的 22050 Hz 输入改为 65-tap Blackman-sinc 抗混叠 2:1 抽取（约 10.36 kHz 截止、10–11 kHz 过渡带滚降以抑制混叠），旁挂缓存随之升级为 `version=5`。
 
 ADR 0008 的调性模型 S-KEY 权重仅限非商业研究，导致默认构建无法公开/商业分发。本 ADR 记录 issue #21 的选型过程、MusicalKeyCNN 的落地方式、实测评估与残余风险。
 

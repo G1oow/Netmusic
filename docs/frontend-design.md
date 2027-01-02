@@ -13,7 +13,7 @@
 界面定位为**高反差工业黑胶 / 工作室硬件面板**，与宿主（FL Studio）深色工作流协调，同时避免「通用 AI 深色 SaaS」模板感：
 
 - **哑光炭黑 + 石墨灰 + 暖纸白 + 极克制信号朱红**：主操作/强调只用一种高饱和强调色（信号朱红 `#E63B2E`，呼应网易云与硬件采样键），其余大面积保持无彩深灰与高对比纸白排版。
-- **硬朗边角与结构线**：统一使用 `0–2px` 圆角、像素对齐 `1px` 结构描边、工业角标（`DrawCornerTicks`）与等宽技术标注（`CONSOLAS`）。
+- **硬朗边角与结构线**：统一使用 `0–2px` 圆角、像素对齐 `1px` 结构描边、工业角标（`DrawCornerTicks`）与技术标注（`MiSans Bold`）。
 - **排版与结构承担视觉层次**：依靠字号/字重/颜色/留白和分区线建立层级，不靠发光、玻璃拟态或柔和阴影。
 - **禁止事项（AI 模板味红线）**：
   - 禁止黑紫/蓝青 SaaS 配色、彩色渐变、发光光晕与毛玻璃背景；
@@ -85,9 +85,9 @@
 
 ### 3.1 字体族
 
-- 界面字体：跟随 `config.font`，为空回退 `Segoe UI`；`zh-CN` 区域，CJK 由系统字体回退负责。
-- **GDI 单字重家族名解析**：字体列表来自 `EnumFontFamiliesExW`，其中部分字重/字形是独立的 GDI 家族名（`MiSans Heavy`、`Segoe UI Semibold`、`Microsoft YaHei Light`、`MiSans-Regular` 等），而 DirectWrite 只识别排版家族（`MiSans` / `Segoe UI` / `Microsoft YaHei`）。`CreateTextFormat` 对未知家族名不报错，而是**静默回退默认字体**，导致 D2D 文本（抽屉预览、URL 框隐藏后的自绘文本等）与原生 `EDIT`/`COMBOBOX`（GDI `lfFaceName` 能选中该字面）字体不一致，切换时出现字体跳变。`UiGraphics::ResolveFamily()` 在 `Init()`/`SetFamily()` 时把选定名字解析为 `(DirectWrite 家族, 字重)`：先 `FindFamilyName` 直接命中；否则按 DWrite 家族名前缀 + 样式词（`Thin/ExtraLight/Light/SemiLight/Normal|Regular|Book/Medium/DemiBold|SemiBold/Bold/ExtraBold/Heavy|Black`，分隔符空格/`-`/`_`，兼容 GDI 31 字符截断的 `Semib`/`Semil` 前缀）匹配，命中后 `Format()` 对非 mono 文本统一使用该字重，从而与原生控件字面一致；日志记录 `event=font-family resolved=<家族> weight=<n> requested=<设定值>`。`Consolas`（`flags&32`）不受影响。
-- 等宽字体：`flags` 含 `32`（mono）时强制使用 `Consolas`，用于版本号、`URL` 前缀、数字标签、技术标注与路径。
+- 界面字体（ADR 0015）：全界面固定使用内嵌的 **MiSans Bold**（小米字体，原版 TTF 作为 PE RT_RCDATA id 101 链接进 `Netmusic.vst3`，运行时从模块资源读取）。GDI 经 `AddFontMemResourceEx` 注册（EDIT/COMBOBOX 用 `L"MiSans"` + `FW_BOLD`），D2D 用 `IDWriteFactory5` 内存字体集合（`CreateTextFormat` 统一 `L"MiSans"` + `DWRITE_FONT_WEIGHT_BOLD`）；设置抽屉不再提供字体选择，`config.font` 仅保留 JSON 兼容。
+- 字体资源加载失败（缺失/加载失败）时回退系统字体并记录日志，不崩溃。
+- 原等宽位（`flags` 含 `32`）不再切换 `Consolas`，统一 MiSans Bold（保留各调用字号层次）。
 - 原生控件（`EDIT` / `COMBOBOX`）：`fontUi` 与 DirectWrite 排版一致使用 `config.font`（空则 `Segoe UI`），`lfWeight=FW_SEMIBOLD/NORMAL`，`CLEARTYPE_QUALITY`；单行链接框字号 `13px`，Cookie 多行框 `13px`，下拉项行高 `26px`（`OnMeasureItem`）、闭合项高与布局高 `34 DIP`（`CB_SETITEMHEIGHT(-1)`，窗口含边框物理高 `40px` @96 DPI）；抽屉内 Combo/Cookie/URL 的 D2D 占位预览统一使用 `kNativeStandInTextDip`（`13 DIP`）。
 
 ### 3.2 `flags` 位掩码
@@ -99,7 +99,7 @@
 | `4` | 水平居中 |
 | `8` | 垂直居中 |
 | `16` | 右对齐 |
-| `32` | 等宽 `Consolas` |
+| `32` | （历史）原等宽位，现同样使用 MiSans Bold |
 
 ### 3.3 字号与字重层级
 
@@ -162,8 +162,8 @@
 ### 4.6 设置抽屉（`Drawer`）
 
 - 宽度 `min(346, W * 0.88)`，头部高 `48`，主体水平内边距 `18`。
-- 自顶向下：`01 登录态 Cookie`（标签行右侧 `扫码按钮`；编辑框高 84 + 提示；扫码激活时提示下方追加二维码块）→ `02 音质档位`（Combo 高 34 + 提示）→ `03 界面字体`（Combo 高 34 + 提示）→ `04  运行时目录`（标签 + 只读等宽路径框 + 下方数据目录提示行，见下）→ 按钮行（`保存设置` 56% / `清理缓存` 44%，间距 10，高 34）→ 保存状态文本。
-- 运行时数据目录块（`04  运行时目录`）：标签左对齐 `11.5px / 700` `Pal::TextPrimary`；其下只读等宽框 `rDataBox`（圆角 `2`、底 `Pal::InputWell`、`1px` `Pal::Border`，高 `max(30, 文本高 + 14)`，文本 `10.5px / 400` 等宽 `Consolas` `Pal::TextSecondary`，左右内边距 `9`、上下 `7`，不可编辑也不参与命中测试）；框下提示行 `rDataNote`（提示为空时不占位，高 `max(14, 文本高)`，`10.5px / 400` 单行省略 + 垂直居中，默认 `Pal::TextTertiary`，**不可写时改 `Pal::Danger`**）。提示与模式在插件创建时计算一次并写日志 `event=data-dir mode=<override|installed|repo> writable=<0|1> warn=<0|1> pathHex=<hex> noteHex=<hex>`（UTF-8 hex，不落明文路径）。四种提示文案：不可写 `目录不可写：登录态、缓存与日志可能无法保存`（`warn=1`）；`override`（`NETMUSIC_DATA_DIR` 生效）`由 NETMUSIC_DATA_DIR 指定（测试/自定义）`；`installed`（安装/分发版，数据目录 `%LOCALAPPDATA%\NetmusicVST`）`安装版默认数据目录（含明文登录态，请勿分享）`；`repo`（开发构建，仓库 `.runtime`）`开发构建：仓库 .runtime 目录`。
+- 自顶向下：`01 登录态 Cookie`（标签行右侧 `扫码按钮`；编辑框高 84 + 提示；扫码激活时提示下方追加二维码块）→ `02 音质档位`（Combo 高 34 + 提示）→ `03  运行时目录`（标签 + 只读路径框 + 下方数据目录提示行，见下）→ 按钮行（`保存设置` 56% / `清理缓存` 44%，间距 10，高 34）→ 保存状态文本 → 固定署名行 `字体：MiSans Bold · 小米字体`。
+- 运行时数据目录块（`03  运行时目录`）：标签左对齐 `11.5px / 700` `Pal::TextPrimary`；其下只读框 `rDataBox`（圆角 `2`、底 `Pal::InputWell`、`1px` `Pal::Border`，高 `max(30, 文本高 + 14)`，文本 `10.5px / 400` 等宽 `Consolas` `Pal::TextSecondary`，左右内边距 `9`、上下 `7`，不可编辑也不参与命中测试）；框下提示行 `rDataNote`（提示为空时不占位，高 `max(14, 文本高)`，`10.5px / 400` 单行省略 + 垂直居中，默认 `Pal::TextTertiary`，**不可写时改 `Pal::Danger`**）。提示与模式在插件创建时计算一次并写日志 `event=data-dir mode=<override|installed|repo> writable=<0|1> warn=<0|1> pathHex=<hex> noteHex=<hex>`（UTF-8 hex，不落明文路径）。四种提示文案：不可写 `目录不可写：登录态、缓存与日志可能无法保存`（`warn=1`）；`override`（`NETMUSIC_DATA_DIR` 生效）`由 NETMUSIC_DATA_DIR 指定（测试/自定义）`；`installed`（安装/分发版，数据目录 `%LOCALAPPDATA%\NetmusicVST`）`安装版默认数据目录（含明文登录态，请勿分享）`；`repo`（开发构建，仓库 `.runtime`）`开发构建：仓库 .runtime 目录`。
 - 扫码登录按钮（`WQrLogin`）：位于 `01 登录态 Cookie` 标签行右侧，高 22、宽 ≥72；次级按钮态（`Bg` 底 + `BorderStrong` 1px 框，悬停 `Elevated` + `Accent` 框 + `TextPrimary` 字，按下 `+1px`）。文案：`Idle` 为 `扫码登录`，`Loading` 为 `获取中…`（禁用态 `TextTertiary`，不响应点击），其它激活状态为 `刷新二维码`。点击触发 `StartQrLogin()`（后台线程取 `unikey` 并每 2s 轮询），日志 `event=qr-start`。
 - 扫码登录块（仅 `qrState != Idle` 时占位）：`Waiting` / `Scanned` 且二维码可用时显示 `144×144` 白底方框（`#FFFFFF` 底 + `BorderStrong` 1px 框 + 4 模块静区 + `#0C0C0D` 深色模块，与右侧 12px 间距文案列并排）；`Loading` / `Expired` / `Confirmed` / `Error` 或编码失败时不显示方框，只占一块状态文案（`rQrStatus`：状态标题 + 说明）。状态标题语义色：等待 `TextPrimary`、已扫码 `Accent`、成功 `Success`、过期 `Warning`、失败 `Danger`、加载中 `TextSecondary`；说明统一 `10.5px / 400` `TextSecondary`，块高度随文案撑开抽屉滚动高度。
   - 状态文案：`Loading`「正在获取登录二维码…」；`Waiting`「请扫码登录」+ 用 App 扫一扫并在手机确认的说明；`Scanned`「已扫码，请在手机上确认」；`Confirmed`「扫码登录成功」+ 已保存到 `config.json`；`Expired`「二维码已过期」；`Error`「获取二维码失败」+ 服务端/风控原因（如 8821 行为验证、-462 环境风险）。
@@ -185,12 +185,12 @@
 
 - 进入方式：顶栏页签切换（`SwitchPage(1)`，日志 `event=page value=1`）。节拍页**不显示**搜索行、状态条、曲目卡与拖拽区；URL 原生 `EDIT` 隐藏（`UpdateChildren` 仅在 `page == 0` 显示链接框），`焦点` 回到宿主窗口。横幅（Banner）与页脚在节拍页照常显示。
 - 面板 `rBeatPanel`：`{pad, contentTop, W-pad, contentBottom}`，最小高 `232`；`Surface` 底 + `Border` 1px 边框 + 左侧 2px 朱红竖条 + 7px 角标。
-- 面板内自上而下：`02 // BEAT & KEY`（左）/ `LOCAL ANALYSIS`（右）→ 曲目标题行（`标题 — 歌手`，单行省略）→ 1px 分隔线 → 大号等宽 BPM 数值（`46px / 800`，1 位小数如 `120.1`，无结果时 `--`）+ `BPM` 单位标注 → 右侧 `KEY // 调性` 标签与调性值（`20px / 700`，如 `C 大调`、`F# 小调`）→ 状态行（未解析 / 本地分析中… / 分析完成 · 本地模型估计，半速/倍速可能有两种解读，请与曲目核对 / 分析失败：<原因>，颜色分别 `TextTertiary` / `TextSecondary` / `Success` / `Danger`）→ 提示行（`按钮把 BPM（1 位小数）写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。`）。
+- 面板内自上而下：`02 // BEAT & KEY`（左）/ `LOCAL ANALYSIS`（右）→ 曲目标题行（`标题 — 歌手`，单行省略）→ 1px 分隔线 → 大号 BPM 数值（`46px / 800`，整数如 `93`、`120`，无结果时 `--`）+ `BPM` 单位标注 → 右侧 `KEY // 调性` 标签与调性值（`20px / 700`，如 `C 大调`、`F# 小调`）→ 状态行（未解析 / 本地分析中… / 分析完成 · 本地模型估计，半速/倍速可能有两种解读，请与曲目核对 / 分析失败：<原因>，颜色分别 `TextTertiary` / `TextSecondary` / `Success` / `Danger`）→ 提示行（`按钮把 BPM（整数）写入剪贴板：FL Studio 速度显示处双击 → Ctrl+V → 回车。`）。
 - 窄窗堆叠（`beatLayoutStacked`）：当 BPM 数值行三项测量宽度之和超过面板内宽（`560px @150%` 等窄有效宽度）时，调性块移到 BPM 行下方单独成行；此时 BPM/单位/调性/状态/提示/按钮矩形仍两两不相交、位于面板内且不越过页脚。按钮行在超窄面板内按比例收缩；横幅显示时仅页脚带以上的可见矩形可点击（点页脚带不会触发复制）。
 - 按钮行贴面板底部（距底 20）：主按钮 `复制 BPM`（`Accent` 底 + `OnAccent` 字，宽 ≥132，无结果时禁用态沿用解析按钮的暗朱红 `#2D1B1A`/`#8F6865`/`#4A2826`；点击后 1.2s 内文案变为 `已复制 BPM`）+ 次级按钮 `重新分析`（宽 ≥96，分析中显示 `分析中…` 且不可点）。
 - 调性名称：12 个音名（`C, C#, D, D#, E, F, F#, G, G#, A, A#, B`）+ ` 大调` / ` 小调`。
-- 数据来源：本地模型分析（Beat This! / MusicalKeyCNN，见 ADR 0008 / 0010；不可用时回退 ADR 0007 的 DSP）。分析在后台线程运行，成功/失败写入日志 `event=analysis ok=1 bpm=<原始两位小数> bpmInt=<取整> tonic=<0-11> minor=<0|1> cached=<0|1> key=<名称>` / `event=analysis ok=0 error=<原因>`；分析结果旁挂缓存文件 `<音频文件名>.analysis.txt`（`version=5`、`source=model`、`models=<模型指纹>`，与音频同目录，`ClearCache` 一并清除），版本、模型指纹或音频尺寸变化时自动失效重算。
-- BPM 保留 1 位小数展示与复制（`%.1f`，如 `120.1`；缓存与日志另存两位小数原始值 `bpm` 与取整值 `bpmInt`），估计值折叠进 `85–185` BPM 区间以消除半速/倍速歧义；调性由 MusicalKeyCNN 模型给出，模型不可用时回退 DSP（4096 点 FFT 峰值 chroma + Krumhansl-Kessler 调性轮廓）。
+- 数据来源：本地模型分析（Beat This! / drone-v2，见 ADR 0008 / 0015；不可用时回退 ADR 0007 的 DSP）。分析在后台线程运行，成功/失败写入日志 `event=analysis ok=1 bpm=<取整后整数> bpmInt=<取整> tonic=<0-11> minor=<0|1> cached=<0|1> key=<名称>` / `event=analysis ok=0 error=<原因>`；分析结果旁挂缓存文件 `<音频文件名>.analysis.txt`（`version=7`、`source=model`、`models=beat-this-small0+drone-v2`，与音频同目录，`ClearCache` 一并清除），版本、模型指纹或音频尺寸变化时自动失效重算。
+- BPM 四舍五入为整数展示与复制（`result.bpm` 与 `bpmInt` 同值，如 `93`、`120`），估计值折叠进 `85–185` BPM 区间以消除半速/倍速歧义；调性由 drone-v2 模型给出，模型不可用时回退 DSP（4096 点 FFT 峰值 chroma + Krumhansl-Kessler 调性轮廓）。
 
 ---
 
@@ -273,7 +273,7 @@
 - 链接框 `Enter` 触发 `StartResolve()`；`Esc` 关闭抽屉/隐藏横幅。
 - 链接框拦截 `WM_PASTE`：读取剪贴板文本并用 `SanitizeSingleLine` 清洗为单行（换行/制表转空格 + Trim）后再 `EM_REPLACESEL`。
 - 「粘贴」按钮（`PasteLinkAction`）：读取剪贴板 `CF_UNICODETEXT`，清洗后填入 URL 框，焦点与插入符置尾；剪贴板为空或不可读时显示提示横幅并聚焦输入框。
-- 组合框（品质/字体）：`CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED`，子类化拦截点击/Enter/Space/F4/上下键展开；`OnMeasureItem` 行高 `lround(26*scale)`、`CB_SETITEMHEIGHT(-1)` 闭合项高 `34 DIP`（布局高 34 DIP、窗口含边框物理高 40 DIP @96 DPI）。自绘列表项使用 `brushElevated`（`#18181B`）底 / 选中 `brushSel` 底 + 左侧 `3px` 朱红竖条 + 亮字。**闭合选择字段统一由 `PaintComboField` 绘制**（`WM_PAINT`、`WM_PRINTCLIENT` 与 `OnDrawItem` 的 `itemID == -1` 共用，`WM_ERASEBKGND` 拦截）：`#18181B` 满铺背景、`Pal::Border`（聚焦 `Pal::Accent`）1px 边框、`Pal::TextPrimary` 文本（左内边距 `kComboTextInsetDip=10` DIP、右留 `kComboArrowZoneDip=26` DIP）、右侧唯一一枚折线箭头（`kComboArrowCenterDip=15`、`kComboArrowHalfDip=4`、线宽 `kComboChevronStrokeDip=1.3` DIP），不再让 Windows 浅色主题下拉箭头按钮露出形成亮块/双箭头；展开态下 `WM_PAINT` 只覆盖列表框 `hwndList` 顶边以上的选择字段区域。展开的 `WM_MOUSEWHEEL` 由组合框子类与下拉列表子类接管（`ScrollComboList`：`CB_GETCOMBOBOXINFO` 取 `hwndList`，按可见行数用 `LB_SETTOPINDEX` 每次滚动 `min(3, visible/3)` 行），并优先于抽屉滚轮处理。
+- 组合框（品质）：`CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED`，子类化拦截点击/Enter/Space/F4/上下键展开；`OnMeasureItem` 行高 `lround(26*scale)`、`CB_SETITEMHEIGHT(-1)` 闭合项高 `34 DIP`（布局高 34 DIP、窗口含边框物理高 40 DIP @96 DPI）。自绘列表项使用 `brushElevated`（`#18181B`）底 / 选中 `brushSel` 底 + 左侧 `3px` 朱红竖条 + 亮字。**闭合选择字段统一由 `PaintComboField` 绘制**（`WM_PAINT`、`WM_PRINTCLIENT` 与 `OnDrawItem` 的 `itemID == -1` 共用，`WM_ERASEBKGND` 拦截；ADR 0015 起改用与抽屉预览共享的 D2D 绘制函数：`ID2D1DCRenderTarget` + 缓存 32bpp DIB + `BitBlt`，避免 GDI/D2D 字体跳变，失败回退 GDI）：`#18181B` 满铺背景、`Pal::Border`（聚焦 `Pal::Accent`）1px 边框、`Pal::TextPrimary` 文本（左内边距 `kComboTextInsetDip=10` DIP、右留 `kComboArrowZoneDip=26` DIP）、右侧唯一一枚折线箭头（`kComboArrowCenterDip=15`、`kComboArrowHalfDip=4`、线宽 `kComboChevronStrokeDip=1.3` DIP），不再让 Windows 浅色主题下拉箭头按钮露出形成亮块/双箭头；展开态下 `WM_PAINT` 只覆盖列表框 `hwndList` 顶边以上的选择字段区域。展开的 `WM_MOUSEWHEEL` 由组合框子类与下拉列表子类接管（`ScrollComboList`：`CB_GETCOMBOBOXINFO` 取 `hwndList`，按可见行数用 `LB_SETTOPINDEX` 每次滚动 `min(3, visible/3)` 行），并优先于抽屉滚轮处理。
 
 ### 7.3 拖拽区
 
@@ -295,7 +295,7 @@
 ### 7.5 节拍页交互
 
 - 页签点击：`WTabParse` / `WTabBeat` 在 `WM_LBUTTONUP` 时调用 `SwitchPage()`；切页清空 `hover` / `active`，重算布局并同步子窗口可见性。切到节拍页且已有曲目、尚未分析时自动开始分析。
-- `复制 BPM`（`WBeatCopy`）：仅当 `beatState == Done` 时可命中；`CopyBpmAction()` 把 1 位小数的 BPM 文本（如 `120.1`）以 `CF_UNICODETEXT` 写入剪贴板，页脚提示 `已复制 BPM <n> · 在 FL Studio 速度显示处双击后 Ctrl+V 粘贴`，日志 `event=copy-bpm ok=1 value=<n>`；无结果时横幅提示 `尚无 BPM 结果 · 请先在「解析」页解析曲目`（分析中提示 `BPM 分析中，请稍候`），日志 `event=copy-bpm ok=0 reason=none`；剪贴板失败时错误横幅 + `event=copy-bpm ok=0 reason=clipboard`。
+- `复制 BPM`（`WBeatCopy`）：仅当 `beatState == Done` 时可命中；`CopyBpmAction()` 把整数 BPM 文本（如 `120`）以 `CF_UNICODETEXT` 写入剪贴板，页脚提示 `已复制 BPM <n> · 在 FL Studio 速度显示处双击后 Ctrl+V 粘贴`，日志 `event=copy-bpm ok=1 value=<n>`；无结果时横幅提示 `尚无 BPM 结果 · 请先在「解析」页解析曲目`（分析中提示 `BPM 分析中，请稍候`），日志 `event=copy-bpm ok=0 reason=none`；剪贴板失败时错误横幅 + `event=copy-bpm ok=0 reason=clipboard`。
 - `重新分析`（`WBeatRetry`）：`StartAnalysis(true)` 跳过旁挂缓存强制重算，日志 `event=analysis-start force=1`。
 - 解析成功（`OnFetchResult` 成功分支）后自动触发一次分析（`event=analysis-start`）；切换曲目/重新解析时递增 `beatToken`，旧线程结果按 token 丢弃，取消标志在解码循环内检查。
 - 不做宿主窗口自动化：VST3 没有写宿主 tempo 的接口，插件只把 BPM 放入剪贴板，由用户在 FL Studio 速度显示处双击粘贴。
@@ -304,7 +304,7 @@
 
 ## 8. 资源与验证规范
 
-- 字体族动态枚举（`fonts.cpp`，`EnumFontFamiliesExW`），切换后通过 `ApplyFonts()` 重建 `HFONT` 与 `IDWriteTextFormat` 缓存；`UiGraphics::ResolveFamily()` 将 GDI 单字重家族名解析为 DirectWrite 家族 + 字重（`event=font-family resolved=<家族> weight=<n> requested=<设定值>`）。
+- 字体：内嵌 MiSans Bold（见 3.1），不再有字体枚举与选择器；`ApplyFonts()` 仅按缩放重建 `HFONT` 与 `IDWriteTextFormat` 缓存。
 - 封面：后台线程 WinHTTP 下载 + WIC 解码（BGRA 预乘；长边 `> 512` 的封面解码时等比缩放到长边 `512`，见 §6.3），主线程建位图并按位图实际尺寸居中方形裁切（`PushAxisAlignedClip`）；无封面时显示 `Pal::InputWell` 底 + 对角细线 + `COVER` 标注。
 - 封面渲染域与恢复：封面位图按渲染域隔离（主窗口渲染目标与离屏快照目标各自建立位图，重建目标时释放缓存），宽图水平居中裁切、竖图垂直居中裁切（不拉伸）；主窗口真实像素读回与离屏快照像素一致；`EndDraw` 非 `D2DERR_RECREATE_TARGET` 失败会记录日志并释放渲染目标与封面缓存，下一帧重建后恢复绘制，`D2DERR_RECREATE_TARGET` 路径同样重建恢复。
 - 快照与回归验证（`build/editortest.exe`）：
@@ -313,10 +313,10 @@
   - 通过真实 `IComponent::setState` 恢复隔离 cache 目录内的合成 WAV（`applyLocalTrackOnMain`，`event=state-restore ok=1 cache=1 hasTrack=1`，不使用已删除的 `kMsgPreviewTrack` 后门）触发解析成功态，两次采样 `build/native-ui-active.png` 应不同，验证斜纹滚动生效；
   - 验证原生 `EDIT`/`ComboBox` 数量与抽屉开关可见性、`CF_HDROP` 数据对象（`Drag::CreateDataObject` 与单击复制后的剪贴板 `CF_HDROP`）；
   - 原生子控件真实像素验证（`CaptureNativeChildPixels`）：对真实子窗口 HWND 取 `PrintWindow`（回退 `WM_PRINTCLIENT`）像素，断言控件处于可见状态、哨兵色未被覆盖、与背景的对比墨迹像素达到阈值（关闭态质量 ComboBox、显示中的分享链接 EDIT，以及 `WM_DRAWITEM` owner-draw 字段的实心深底 + 亮色文字）；它与**离屏快照**（`NETMUSIC_SNAPSHOT` 经 WIC 写出的 PNG）严格区分——离屏快照只渲染 D2D 内容（封面、自绘文本与色块），不包含原生 EDIT/ComboBox 像素，也不包含 Cookie 文本，因此不能用离屏快照替代原生子控件的真实像素断言。
-  - 字体解析：断言日志 `event=font-family resolved=<家族> weight=<字重> requested=<设定字体>`；当前配置为 `MiSans Heavy` 时断言 `resolved=MiSans weight=900`（防止 GDI 单字重家族名在 DirectWrite 静默回退默认字体）；
-  - URL 框：原生 `EDIT` 高度 ≥ 28 px 且 `ES_MULTILINE | ES_AUTOHSCROLL`、无 `ES_WANTRETURN`；`EM_GETRECT().left ≥ 6`、`top ≥ 3`（垂直居中 + 左右边距）；长链接 `EM_GETLINECOUNT == 1`（不换行）；点击前缀/边距（宿主 `WLinkBox` 命中）后 `GetFocus() == editLink`；`WM_CHAR 0x01` 触发全选；宿主窗口挂 `Ctrl+A`/`Backspace`/`Delete`/`Enter` 加速键时用 `SendInput` 注入，断言全选与退格/删除生效、Enter 触发 `event=fetchResult`，且加速键回调命中 0 次（验证线程 `WH_KEYBOARD` 钩子先于宿主抢占）；`SetCursorPos` 到 EDIT 上并发送 `WM_MOUSEMOVE` 后快照与待机快照不同（橙色 Glow 生效），移到别处+`WM_MOUSELEAVE` 后快照恢复；打开设置抽屉时链接 `EDIT` 隐藏（`visibleLinkEdits == 0`、`GetWindowRgn == ERROR` 无残留区域）且文本保留，抽屉打开期间快照随 URL 文本变化（证明文本改由 D2D 绘制、不会被原生控件盖住抽屉），关闭后链接 `EDIT` 恢复可见；点击抽屉遮罩上的 URL 框关闭抽屉并在动画结束后聚焦 `editLink`；字体 ComboBox 展开后向组合框/下拉列表发送 `WM_MOUSEWHEEL` 会改变 `LB_GETTOPINDEX`；
+  - 字体：断言内嵌 MiSans 资源加载成功（`AddFontMemResourceEx` 生效、自定义 DWrite 集合存在 MiSans）；不再有字体下拉与 `ResolveFamily` 日志；
+  - URL 框：原生 `EDIT` 高度 ≥ 28 px 且 `ES_MULTILINE | ES_AUTOHSCROLL`、无 `ES_WANTRETURN`；`EM_GETRECT().left ≥ 6`、`top ≥ 3`（垂直居中 + 左右边距）；长链接 `EM_GETLINECOUNT == 1`（不换行）；点击前缀/边距（宿主 `WLinkBox` 命中）后 `GetFocus() == editLink`；`WM_CHAR 0x01` 触发全选；宿主窗口挂 `Ctrl+A`/`Backspace`/`Delete`/`Enter` 加速键时用 `SendInput` 注入，断言全选与退格/删除生效、Enter 触发 `event=fetchResult`，且加速键回调命中 0 次（验证线程 `WH_KEYBOARD` 钩子先于宿主抢占）；`SetCursorPos` 到 EDIT 上并发送 `WM_MOUSEMOVE` 后快照与待机快照不同（橙色 Glow 生效），移到别处+`WM_MOUSELEAVE` 后快照恢复；打开设置抽屉时链接 `EDIT` 隐藏（`visibleLinkEdits == 0`、`GetWindowRgn == ERROR` 无残留区域）且文本保留，抽屉打开期间快照随 URL 文本变化（证明文本改由 D2D 绘制、不会被原生控件盖住抽屉），关闭后链接 `EDIT` 恢复可见；点击抽屉遮罩上的 URL 框关闭抽屉并在动画结束后聚焦 `editLink`；音质 ComboBox 展开后向组合框/下拉列表发送 `WM_MOUSEWHEEL` 会改变 `LB_GETTOPINDEX`；
   - 单击拖拽区中心：日志出现 `event=copy-file ok=1`，不出现 `event=drag-start`，剪贴板 `CF_HDROP` 暴露缓存路径；
-  - 节拍页（`build/editortest.exe`）：`startBeatFromLocalWav` 先经真实 `IComponent::setState` 恢复隔离 cache 内的合成 WAV，再用 `kMsgPage` 走 `SwitchPage` 切页并触发自动分析（不使用已删除的 `kMsgBeatTest` 后门）；断言 `event=page value=1`、`event=beat-page copy=<x>,<y>,<w>,<h>`、`event=analysis ok=1`（合成 120 BPM C 大调 WAV，见 `tools/testwav/testwav.h`）；节拍页 URL `EDIT` 隐藏（`visibleLinkEdits == 0`）；写出 `build/native-ui-beat.png`；按日志像素矩形点击复制按钮后断言 `event=copy-bpm ok=1 value=120.0` 且剪贴板 `CF_UNICODETEXT == "120.0"`（BPM 保留 1 位小数，模型估计 120 BPM 精确为 `120.0`）；`kMsgPage 0` 切回解析页后 URL `EDIT` 恢复可见；
+  - 节拍页（`build/editortest.exe`）：`startBeatFromLocalWav` 先经真实 `IComponent::setState` 恢复隔离 cache 内的合成 WAV，再用 `kMsgPage` 走 `SwitchPage` 切页并触发自动分析（不使用已删除的 `kMsgBeatTest` 后门）；断言 `event=page value=1`、`event=beat-page copy=<x>,<y>,<w>,<h>`、`event=analysis ok=1`（合成 120 BPM C 大调 WAV，见 `tools/testwav/testwav.h`）；节拍页 URL `EDIT` 隐藏（`visibleLinkEdits == 0`）；写出 `build/native-ui-beat.png`；按日志像素矩形点击复制按钮后断言 `event=copy-bpm ok=1 value=120` 且剪贴板 `CF_UNICODETEXT == "120"`（BPM 四舍五入为整数，模型估计 120 BPM 精确为 `120`）；`kMsgPage 0` 切回解析页后 URL `EDIT` 恢复可见；
   - `kMsgZoom`（±1 步 = ±10%，不写 config）：`event=zoom value=110 layout=713x510 px=784x561`，EDIT 高度随缩放变化；`-1` 步恢复 `layout=784x561`。
   - 扫码登录（`build/editortest.exe`）：不使用状态注入钩子（`kMsgQrTest`/`kMsgQrStart`/`ApplyQrTestHook` 已删除），改为真实点击「扫码登录 / 刷新二维码」按钮并配合本地回环 HTTP（仅测试模式 `NETMUSIC_API_BASE`）脚本化响应驱动全流程：`801→802→803`（多行 `Set-Cookie` 首行带含逗号 `Expires` 的无关 Cookie）断言隔离 `config.json` 写入正确登录 Cookie、Cookie EDIT 回填、顶栏登录态更新、`event=qr-login ok=1` 且全日志不含 Cookie 明文/hex；二维码矩阵绘于抽屉可视区内；向 Cookie `EDIT` 发送 `WM_MOUSEWHEEL` 断言 `event=drawer-scroll y>0` 且原生控件随滚动上移；`801→802→8821` 与 HTTP 非 200 body 带 `8821`/`-462` 进入中文风控 `Error` 态并展示「改用粘贴 Cookie」按钮（自动滚动保证完整位于 `[header.bottom, H]` 内，含 `560×460 @150%` 小窗高缩放），真实点击后 `GetFocus()==editCookie` 且 `event=qr-cookie-guide focus=1 visible=1`；`801→800` 过期后刷新重取新 key；超长 unikey 编码失败进入终态 `Error` 且取消轮询（2.5s 内 0 次轮询请求）；连续刷新两次并立即关闭重开只生效最新代际、重开后 Cookie EDIT 位置与首次打开一致（`layoutDirty`/`EnsureLayout` 顺序回归）；测试结束恢复原始 Cookie（真实点击保存 + 还原 `config.json` 字节）与非持久化缩放。
 

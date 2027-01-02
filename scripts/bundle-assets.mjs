@@ -2,7 +2,8 @@
 // with Netmusic. `build.mjs` copies them into the dev bundle `dist/Netmusic.vst3` (and test copies
 // in `build/`); `package-release.mjs` stages runtime assets, models and licenses inside the
 // self-contained `Netmusic.vst3` bundle (models under `Contents/Resources/`, see ADR 0013).
-// `source` / `toolchainPath` are relative to .toolchain/ (gitignored, see scripts/bootstrap-toolchain.mjs).
+// `source` / `toolchainPath` are relative to .toolchain/ (gitignored, see scripts/bootstrap-toolchain.mjs);
+// `repoPath` is relative to the repository root (for notices authored in-tree).
 // `sourceUrl` / `sourceRevision` / `sha256` / `size` pin every downloaded file for #20 packaging and
 // license-gate verification. `redistribution`: 'allowed' | 'non-commercial-research' | 'forbidden';
 // `commercialUse` states whether the asset may ship in a commercial build. Commercial builds
@@ -15,7 +16,7 @@
 export const BUNDLE_DIR_NAME = 'Netmusic.vst3';
 export const LICENSES_DIR_REL = 'Contents/Resources/licenses';
 
-export const MODEL_FINGERPRINT = 'beat-this-small0+musical-key-cnn-keynet';
+export const MODEL_FINGERPRINT = 'beat-this-small0+drone-v2';
 
 export const RUNTIME_ASSETS = [
   {
@@ -55,29 +56,43 @@ export const MODEL_ASSETS = [
     licenseFiles: ['beat-this-LICENSE.txt'],
   },
   {
-    id: 'musical-key-cnn-keynet',
-    modelId: 'musical-key-cnn-keynet',
+    id: 'drone-v2',
+    modelId: 'drone-v2',
     role: 'key',
-    name: 'keynet.onnx',
-    source: 'models/keynet.onnx',
+    name: 'drone-v2.onnx',
+    source: 'models/drone-v2.onnx',
     sourceUrl:
-      'https://raw.githubusercontent.com/padenot/musical-key-cnn-rs/013a12ef729cf824a8ba553015257b8181a0685f/models/keynet.onnx',
-    sourceRevision: '013a12ef729cf824a8ba553015257b8181a0685f',
-    sha256: '68a2688c211486e3ec71f353bc5d6d8185a4e3450b2823326fc55233497ac3f7',
-    size: 1852765,
-    bundleTarget: 'Contents/Resources/keynet.onnx',
-    testTarget: 'build/models/keynet.onnx',
+      'https://huggingface.co/lvndry/drone/resolve/214d1c7fdefb2510f3828047fc1da51391e00089/drone-v2.onnx',
+    sourceRevision: '214d1c7fdefb2510f3828047fc1da51391e00089',
+    sha256: 'd0f0f1dff52150b8c3fe1b7d70958a6fe17cdb862ba921421fecefeb4d302d0f',
+    size: 462056,
+    bundleTarget: 'Contents/Resources/drone-v2.onnx',
+    testTarget: 'build/models/drone-v2.onnx',
     redistribution: 'allowed',
     commercialUse: true,
     licenseLabel: 'MIT（代码与权重）',
-    licenseFiles: [
-      'musical-key-cnn-LICENSE.txt',
-      'musical-key-cnn-rs-LICENSE.txt',
-      'musical-key-cnn-rs-LICENSE-ROSA.txt',
-      'musical-key-cnn-rs-SOURCE.md',
-    ],
+    licenseFiles: ['drone-v2-LICENSE.txt'],
   },
 ];
+
+// MiSans Bold is not shipped as a loose file: its unmodified bytes are linked into Netmusic.vst3 as
+// an RT_RCDATA resource (type 10, id 101) by scripts/build.mjs (see ADR 0015). The pin lives here so
+// the build can verify the toolchain copy and keep the notice/license files in the manifest.
+export const FONT_ASSET = {
+  id: 'misans-bold',
+  name: 'MiSans-Bold.ttf',
+  source: 'fonts/MiSans-Bold.ttf',
+  sourceUrl: 'https://hyperos.mi.com/font-download/MiSans.zip',
+  sourceRevision: 'MiSans.zip',
+  sha256: 'd0c1d327952ed935e86fb78a97a6c182b44f2c2b08777326786b1f8b26d1fe1e',
+  size: 8009316,
+  resourceType: 10,
+  resourceId: 101,
+  redistribution: 'allowed',
+  commercialUse: true,
+  licenseLabel: 'MiSans Bold（小米字体）',
+  licenseFiles: ['MiSans-LICENSE.pdf', 'MiSans-NOTICE.txt'],
+};
 
 // `nonCommercialOnly: true` license/notice files are only shipped when the bundle contains
 // non-commercial research weights (i.e. not in --commercial builds). No bundled asset currently
@@ -117,37 +132,28 @@ export const LICENSE_FILES = [
     nonCommercialOnly: false,
   },
   {
-    bundleName: 'musical-key-cnn-LICENSE.txt',
-    toolchainPath: 'licenses/musical-key-cnn-LICENSE.txt',
-    sourceUrl: 'https://raw.githubusercontent.com/a1ex90/MusicalKeyCNN/61d8fc170f262410f66a12057adffc5aceea0b2c/LICENSE',
-    sha256: 'b067c3dcb70970499fa58350e6327aa806ce3c92bfb01e77ea5df5bb951b125b',
-    licenseLabel: 'MusicalKeyCNN MIT（代码与 keynet.pt 权重）',
-    nonCommercialOnly: false,
-  },
-  {
-    bundleName: 'musical-key-cnn-rs-LICENSE.txt',
-    toolchainPath: 'licenses/musical-key-cnn-rs-LICENSE.txt',
-    sourceUrl: 'https://raw.githubusercontent.com/padenot/musical-key-cnn-rs/013a12ef729cf824a8ba553015257b8181a0685f/LICENSE',
-    sha256: 'dc3df300579b3d2eb1d1f0b999fdfe60232f592d702f6c52986edf6b46358db4',
-    licenseLabel: 'musical-key-cnn-rs MIT（keynet.onnx 导出与 CQT 前端）',
-    nonCommercialOnly: false,
-  },
-  {
-    bundleName: 'musical-key-cnn-rs-LICENSE-ROSA.txt',
-    toolchainPath: 'licenses/musical-key-cnn-rs-LICENSE-ROSA.txt',
+    bundleName: 'drone-v2-LICENSE.txt',
+    toolchainPath: 'licenses/drone-v2-LICENSE.txt',
     sourceUrl:
-      'https://raw.githubusercontent.com/padenot/musical-key-cnn-rs/013a12ef729cf824a8ba553015257b8181a0685f/LICENSE-ROSA',
-    sha256: '4657b3953fe27e2322e1c2188c9a7a33111d6c435a8cae28af8f5704de4f1bf1',
-    licenseLabel: 'rosa CQT 算法 MIT',
+      'https://raw.githubusercontent.com/lvndry/drone/2c2481ca37fae2bbded615d2cf881e3774ce95e5/LICENSE',
+    sha256: '4dcf65c92e83941a7324122fbc1f50e32cdff175781c2fc3d87a307742962aa4',
+    licenseLabel: 'drone-v2 MIT（代码与权重）',
     nonCommercialOnly: false,
   },
   {
-    bundleName: 'musical-key-cnn-rs-SOURCE.md',
-    toolchainPath: 'licenses/musical-key-cnn-rs-SOURCE.md',
+    bundleName: 'MiSans-LICENSE.pdf',
+    toolchainPath: 'licenses/MiSans-LICENSE.pdf',
     sourceUrl:
-      'https://raw.githubusercontent.com/padenot/musical-key-cnn-rs/013a12ef729cf824a8ba553015257b8181a0685f/models/SOURCE.md',
-    sha256: '8472f3cc9e898afec73e10c7c18eda37d388b1879e4e85274337e9d20d46c9b8',
-    licenseLabel: 'MusicalKeyCNN 模型来源说明',
+      'https://hyperos.mi.com/font-download/MiSans%E5%AD%97%E4%BD%93%E7%9F%A5%E8%AF%86%E4%BA%A7%E6%9D%83%E8%AE%B8%E5%8F%AF%E5%8D%8F%E8%AE%AE.pdf',
+    sha256: '4a93a27cd2bd81b3b5ecfd0a853144a876fa26938a93a68443c67d74172fcb86',
+    licenseLabel: 'MiSans 字体知识产权许可协议（小米官方原件）',
+    nonCommercialOnly: false,
+  },
+  {
+    bundleName: 'MiSans-NOTICE.txt',
+    repoPath: 'licenses/MiSans-NOTICE.txt',
+    sha256: '7f3b6f092248350c6e8974298a965ea2cfa441652669233d956b7603b2a84ad4',
+    licenseLabel: 'MiSans Bold 版权与来源声明（小米字体）',
     nonCommercialOnly: false,
   },
 ];
@@ -166,10 +172,16 @@ export function selectLicensesForAssets(allAssets, activeAssets, licenseFiles, {
   });
 }
 
-// Files shipped by earlier manifests (the non-commercial S-KEY key model) that must be removed
-// from dist/ and build/ so a stale copy can never end up in a release package.
+// Files shipped by earlier manifests (the retired MusicalKeyCNN keynet.onnx key model, its license
+// snapshots and the non-commercial S-KEY model) that must be removed from dist/ and build/ so a
+// stale copy can never end up in a release package.
 export const OBSOLETE_BUNDLE_FILES = [
   'Contents/Resources/skey.onnx',
   'Contents/Resources/licenses/skey-weights-NOTICE.txt',
+  'Contents/Resources/keynet.onnx',
+  'Contents/Resources/licenses/musical-key-cnn-LICENSE.txt',
+  'Contents/Resources/licenses/musical-key-cnn-rs-LICENSE.txt',
+  'Contents/Resources/licenses/musical-key-cnn-rs-LICENSE-ROSA.txt',
+  'Contents/Resources/licenses/musical-key-cnn-rs-SOURCE.md',
 ];
-export const OBSOLETE_TEST_FILES = ['build/models/skey.onnx'];
+export const OBSOLETE_TEST_FILES = ['build/models/skey.onnx', 'build/models/keynet.onnx'];

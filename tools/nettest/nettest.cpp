@@ -395,14 +395,14 @@ int CmdKeyCqt (int argc, wchar_t** argv)
     }
     Audio::Pcm pcm;
     std::wstring error;
-    if (! Audio::DecodeMono (argv[2], 44100, pcm, error))
+    if (! Audio::DecodeMono (argv[2], 22050, pcm, error))
     {
         Print (L"error", error);
         return 1;
     }
     int frames = 0;
     const ULONGLONG cqtStart = GetTickCount64 ();
-    const std::vector<float> cqt = KeyModel::ComputeLogCqt (pcm.mono.data (), pcm.mono.size (), frames);
+    const std::vector<float> cqt = KeyModel::ComputeLogCqt (pcm.mono.data (), pcm.mono.size (), 22050, frames);
     const ULONGLONG cqtMs = GetTickCount64 () - cqtStart;
     Print (L"frames", std::to_wstring (frames));
     Print (L"samples", std::to_wstring (pcm.mono.size ()));
@@ -1833,7 +1833,7 @@ int CmdAnalyzeTest ()
     const std::filesystem::path exeDir = std::filesystem::path (std::wstring (exeBuf, exeLen)).parent_path ();
     const std::filesystem::path realModels = exeDir / L"models";
     const bool haveModels = std::filesystem::exists (realModels / L"beat_this_small0.onnx", ec) &&
-                            std::filesystem::exists (realModels / L"keynet.onnx", ec) &&
+                            std::filesystem::exists (realModels / L"drone-v2.onnx", ec) &&
                             std::filesystem::exists (exeDir / L"onnxruntime.dll", ec);
     TCheck (ok, L"t08-models-available", haveModels);
     const std::filesystem::path emptyModels = dir / L"empty-models";
@@ -1871,8 +1871,8 @@ int CmdAnalyzeTest ()
         ss << in.rdbuf ();
         const std::string body = ss.str ();
         TCheck (ok, L"t08-model-sidecar-fingerprint",
-                body.find ("version=5\n") != std::string::npos &&
-                    body.find ("models=beat-this-small0+musical-key-cnn-keynet\n") != std::string::npos);
+                body.find ("version=7\n") != std::string::npos &&
+                    body.find ("models=beat-this-small0+drone-v2\n") != std::string::npos);
     }
 
     // 3) Second model run is served from the sidecar.
@@ -1884,11 +1884,11 @@ int CmdAnalyzeTest ()
     // --- corrupted sidecars are rejected and recomputed ----------------------------------
     const uint64_t sampleSize = std::filesystem::file_size (sample, ec);
     const std::string sizeText = std::to_string (static_cast<unsigned long long> (sampleSize));
-    const std::string modelFingerprint = "beat-this-small0+musical-key-cnn-keynet";
+    const std::string modelFingerprint = "beat-this-small0+drone-v2";
     auto sidecarText = [&] (const std::string& bpm, const std::string& bpmInt, const std::string& tonic,
-                            const std::string& minor, const std::string& version = "5",
+                            const std::string& minor, const std::string& version = "7",
                             const std::string& source = "model",
-                            const std::string& models = "beat-this-small0+musical-key-cnn-keynet",
+                            const std::string& models = "beat-this-small0+drone-v2",
                             const std::string& size = std::string ()) {
         std::string body = "version=" + version + "\n";
         if (! source.empty ())
@@ -1919,32 +1919,32 @@ int CmdAnalyzeTest ()
         {L"tonic-range", sidecarText ("120.00", "120", "12", "0")},
         {L"minor-invalid", sidecarText ("120.00", "120", "0", "2")},
         {L"missing-minor", sidecarText ("120.00", "120", "0", "")},
-        {L"missing-source", sidecarText ("120.00", "120", "0", "0", "5", "")},
-        {L"missing-models", sidecarText ("120.00", "120", "0", "0", "5", "model", "")},
-        {L"models-wrong-old-skey", sidecarText ("120.00", "120", "0", "0", "5", "model", "beat-this-small0+skey")},
-        {L"models-wrong-keynet-only", sidecarText ("120.00", "120", "0", "0", "5", "model", "beat-this-small0+keynet")},
+        {L"missing-source", sidecarText ("120.00", "120", "0", "0", "7", "")},
+        {L"missing-models", sidecarText ("120.00", "120", "0", "0", "7", "model", "")},
+        {L"models-wrong-old-skey", sidecarText ("120.00", "120", "0", "0", "7", "model", "beat-this-small0+skey")},
+        {L"models-wrong-keynet-only", sidecarText ("120.00", "120", "0", "0", "7", "model", "beat-this-small0+keynet")},
         {L"version-3", sidecarText ("120.00", "120", "0", "0", "3")},
         {L"version-4-legacy", sidecarText ("120.00", "120", "0", "0", "4")},
         {L"version-6-future", sidecarText ("120.00", "120", "0", "0", "6")},
-        {L"size-mismatch", sidecarText ("120.00", "120", "0", "0", "5", "model", modelFingerprint, sizeText + "0")},
+        {L"size-mismatch", sidecarText ("120.00", "120", "0", "0", "7", "model", modelFingerprint, sizeText + "0")},
         {L"garbage-bpm", sidecarText ("120abc", "120", "0", "0")},
         {L"duplicate-bpm",
-         "version=5\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
+         "version=7\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
              "\nbpm=nan\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
         {L"duplicate-source",
-         "version=5\nsource=dsp\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
+         "version=7\nsource=dsp\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
              "\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
         {L"duplicate-version",
-         "version=3\nversion=5\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
+         "version=3\nversion=7\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
              "\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
         {L"duplicate-models",
-         "version=5\nsource=model\nmodels=beat-this-small0+keynet\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
+         "version=7\nsource=model\nmodels=beat-this-small0+keynet\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
              "\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
         {L"nul-bpm-suffix", sidecarText (std::string ("120.00\0junk", 11), "120", "0", "0")},
         {L"nul-size-suffix",
-         sidecarText ("120.00", "120", "0", "0", "5", "model", modelFingerprint, sizeText + std::string ("\0x", 2))},
+         sidecarText ("120.00", "120", "0", "0", "7", "model", modelFingerprint, sizeText + std::string ("\0x", 2))},
         {L"nul-models-suffix",
-         sidecarText ("120.00", "120", "0", "0", "5", "model", modelFingerprint + std::string ("\0x", 2))},
+         sidecarText ("120.00", "120", "0", "0", "7", "model", modelFingerprint + std::string ("\0x", 2))},
         {L"oversized", sidecarText ("120.00", "120", "0", "0") + std::string (5000, 'x')},
     };
     for (const BadCache& bad : badCases)
@@ -2001,7 +2001,7 @@ int CmdAnalyzeTest ()
                                           dcDsp.error.find (L"安静") != std::wstring::npos);
     TCheck (ok, L"t08-dc-dsp-no-cache", ! std::filesystem::exists (dcSidecar, ec));
 
-    // --- 2 s short audio: MusicalKeyCNN skips quietly (below the 3 s gate), DSP key fills in ----
+    // --- 2 s short audio: drone-v2 skips quietly (below the 3 s gate), DSP key fills in ---------
     setModels (realModels);
     const std::filesystem::path shortWav = dir / L"short-2s.wav";
     TCheck (ok, L"t08-short-generated", TestWav::Write (shortWav, 120.0, 0, false, 2.0));
@@ -2025,7 +2025,7 @@ int CmdAnalyzeTest ()
                                                    shortRes.keyName == L"C 大调");
     TCheck (ok, L"t08-short-no-sidecar", ! std::filesystem::exists (shortSidecar, ec));
 
-    // The 3 s gate still runs the real MusicalKeyCNN model (C major on the synthetic triad).
+    // The 3 s gate still runs the real drone-v2 model (C major on the synthetic triad).
     const std::filesystem::path boundWav = dir / L"bound-3s.wav";
     TCheck (ok, L"t08-bound-generated", TestWav::Write (boundWav, 120.0, 0, false, 3.0));
     {
@@ -2315,9 +2315,9 @@ std::string MakeBeatTwoOutputModel (bool secondWrongType)
     return model;
 }
 
-// Key-model-shaped constant model: input "spectrogram" [1,1,105,T], output "logits" [1,24] filled
-// with the given value. Used to prove NaN/Inf logits are rejected and fall back to the DSP key
-// estimator without poisoning the cache.
+// Key-model-shaped constant model: input "features" [1,192,T], output "logits" [1,24] filled with
+// the given value. Used to prove NaN/Inf logits are rejected and fall back to the DSP key estimator
+// without poisoning the cache.
 std::string MakeConstant24Model (float value)
 {
     std::string raw (24 * sizeof (float), '\0');
@@ -2335,7 +2335,7 @@ std::string MakeConstant24Model (float value)
     std::string graph;
     graph += OnnxProto::BytesField (1, node);
     graph += OnnxProto::BytesField (2, "g");
-    graph += OnnxProto::BytesField (11, OnnxValueInfo ("spectrogram", 1, 4));
+    graph += OnnxProto::BytesField (11, OnnxValueInfo ("features", 1, 3));
     graph += OnnxProto::BytesField (12, OnnxValueInfo ("logits", 1, 0));
     std::string model;
     model += OnnxProto::VarintField (1, 7);
@@ -2379,7 +2379,7 @@ int CmdOnnxTest ()
     const std::filesystem::path realModels = exeDir / L"models";
     const std::filesystem::path realDll = exeDir / L"onnxruntime.dll";
     const bool haveAssets = std::filesystem::exists (realModels / L"beat_this_small0.onnx", ec) &&
-                            std::filesystem::exists (realModels / L"keynet.onnx", ec) &&
+                            std::filesystem::exists (realModels / L"drone-v2.onnx", ec) &&
                             std::filesystem::exists (realDll, ec);
     TCheck (ok, L"t09-assets-available", haveAssets);
     if (! haveAssets)
@@ -2619,7 +2619,7 @@ int CmdOnnxTest ()
         const std::filesystem::path badTypeModels = dir / L"badtype-models";
         std::filesystem::create_directories (badTypeModels, ec);
         WriteBinaryFile (badTypeModels / L"beat_this_small0.onnx", MakeBeatTwoOutputModel (true));
-        WriteBinaryFile (badTypeModels / L"keynet.onnx", MakeOnnxModel ("spectrogram", 4, OnnxTestModel::CastInt64));
+        WriteBinaryFile (badTypeModels / L"drone-v2.onnx", MakeOnnxModel ("features", 3, OnnxTestModel::CastInt64));
         const std::filesystem::path fbWav = dir / L"t09-fallback-type.wav";
         TestWav::Write (fbWav, 120.0, 0, false, 8.0);
         const std::filesystem::path fbSidecar (fbWav.wstring () + L".analysis.txt");
@@ -2634,7 +2634,7 @@ int CmdOnnxTest ()
         const std::filesystem::path badShapeModels = dir / L"badshape-models";
         std::filesystem::create_directories (badShapeModels, ec);
         WriteBinaryFile (badShapeModels / L"beat_this_small0.onnx", MakeBeatTwoOutputModel (false));
-        WriteBinaryFile (badShapeModels / L"keynet.onnx", MakeOnnxModel ("spectrogram", 4, OnnxTestModel::ReduceMeanAll));
+        WriteBinaryFile (badShapeModels / L"drone-v2.onnx", MakeOnnxModel ("features", 3, OnnxTestModel::ReduceMeanAll));
         const std::filesystem::path fbWav = dir / L"t09-fallback-shape.wav";
         TestWav::Write (fbWav, 120.0, 0, false, 8.0);
         const std::filesystem::path fbSidecar (fbWav.wstring () + L".analysis.txt");
@@ -2657,7 +2657,7 @@ int CmdOnnxTest ()
         // NaN key logits: BPM still from Beat This!, key falls back to DSP, nothing cached.
         const std::filesystem::path nanModels = dir / L"key-nan-models";
         const bool staged = copyModel (nanModels, L"beat_this_small0.onnx") &&
-                            WriteBinaryFile (nanModels / L"keynet.onnx",
+                            WriteBinaryFile (nanModels / L"drone-v2.onnx",
                                              MakeConstant24Model (std::numeric_limits<float>::quiet_NaN ()));
         TCheck (ok, L"t09-key-nan-models-written", staged);
         const std::filesystem::path fbWav = dir / L"t09-key-nan.wav";
@@ -2674,7 +2674,7 @@ int CmdOnnxTest ()
         // Inf key logits: same isolated fallback.
         const std::filesystem::path infModels = dir / L"key-inf-models";
         const bool staged = copyModel (infModels, L"beat_this_small0.onnx") &&
-                            WriteBinaryFile (infModels / L"keynet.onnx",
+                            WriteBinaryFile (infModels / L"drone-v2.onnx",
                                              MakeConstant24Model (std::numeric_limits<float>::infinity ()));
         TCheck (ok, L"t09-key-inf-models-written", staged);
         const std::filesystem::path fbWav = dir / L"t09-key-inf.wav";
@@ -2686,11 +2686,11 @@ int CmdOnnxTest ()
         TCheck (ok, L"t09-key-inf-fallback-no-cache", ! std::filesystem::exists (fbSidecar, ec));
     }
     {
-        // Truncated / non-ONNX keynet file and a completely missing keynet file.
+        // Truncated / non-ONNX drone-v2 file and a completely missing drone-v2 file.
         const std::filesystem::path truncModels = dir / L"key-truncated-models";
         TCheck (ok, L"t09-key-truncated-models-written",
                 copyModel (truncModels, L"beat_this_small0.onnx") &&
-                    WriteBinaryFile (truncModels / L"keynet.onnx", "not an onnx model"));
+                    WriteBinaryFile (truncModels / L"drone-v2.onnx", "not an onnx model"));
         const std::filesystem::path fbWav = dir / L"t09-key-truncated.wav";
         TestWav::Write (fbWav, 120.0, 0, false, 8.0);
         const std::filesystem::path fbSidecar (fbWav.wstring () + L".analysis.txt");
@@ -2710,10 +2710,10 @@ int CmdOnnxTest ()
         TCheck (ok, L"t09-key-missing-fallback-no-cache", ! std::filesystem::exists (missingSidecar, ec));
     }
     {
-        // BPM model fails while the real keynet.onnx is present: key still comes from MusicalKeyCNN.
+        // BPM model fails while the real drone-v2.onnx is present: key still comes from drone-v2.
         const std::filesystem::path beatBadModels = dir / L"beat-bad-models";
         TCheck (ok, L"t09-beat-bad-models-written",
-                copyModel (beatBadModels, L"keynet.onnx") &&
+                copyModel (beatBadModels, L"drone-v2.onnx") &&
                     WriteBinaryFile (beatBadModels / L"beat_this_small0.onnx", MakeBeatTwoOutputModel (true)));
         const std::filesystem::path fbWav = dir / L"t09-beat-bad.wav";
         TestWav::Write (fbWav, 120.0, 0, false, 8.0);
@@ -2760,14 +2760,14 @@ int CmdOnnxTest ()
     {
         std::wstring err;
         Onnx::Session session;
-        const bool loaded = session.Load ((realModels / L"keynet.onnx").wstring (), err);
+        const bool loaded = session.Load ((realModels / L"drone-v2.onnx").wstring (), err);
         TCheck (ok, L"t09-deferred-session-loaded", loaded);
         Onnx::Shutdown ();
         TCheck (ok, L"t09-deferred-api-null", Onnx::Api () == nullptr);
         TCheck (ok, L"t09-deferred-still-mapped", copyOk && ! exclusiveOpen (copyDll));
         Onnx::Session blocked;
         std::wstring blockErr;
-        const bool blockedLoaded = blocked.Load ((realModels / L"keynet.onnx").wstring (), blockErr);
+        const bool blockedLoaded = blocked.Load ((realModels / L"drone-v2.onnx").wstring (), blockErr);
         TCheck (ok, L"t09-deferred-load-blocked", ! blockedLoaded && blockErr == L"模型运行库已卸载");
         TCheck (ok, L"t09-deferred-load-no-reload", Onnx::EnvCreationCountForTest () == envAfterShutdown + 1);
         TCheck (ok, L"t09-deferred-still-mapped-2", copyOk && ! exclusiveOpen (copyDll));
@@ -3019,32 +3019,35 @@ int CmdModelInstallTest (int argc, wchar_t** argv)
     return ok ? 0 : 1;
 }
 
-// Automated reference alignment for the MusicalKeyCNN front end (issue #21): the deterministic
-// synthetic signal below was run through librosa 1.1.0 cqt(sr=44100, hop_length=8820, n_bins=105,
-// bins_per_octave=24, fmin=65) + onnxruntime keynet.onnx in the scratch venv; the CQT probes,
-// global mean/L2 and model logits are asserted against that reference.
+// Automated reference alignment for the drone-v2 front end: the deterministic synthetic signal
+// below was run through the drone reference front end (single-rate CQT: n_fft 32768, hop 4096,
+// fmin 16.351597933828117 * 2^(8/12), 24 bins/octave, 1 % L1 sparsity, rows 8..199) emulated in
+// Python and through librosa 1.1.0 cqt(sr=22050, hop_length=4096, fmin=..., n_bins=208,
+// bins_per_octave=24) + onnxruntime drone-v2.onnx in the scratch venv; the CQT probes, global
+// mean/L2 and model logits are asserted against that reference (algorithm vs librosa logits differ
+// by at most 0.171 on this signal, same argmax).
 int CmdKeyParityTest ()
 {
     bool ok = true;
     wchar_t exeBuf[1024] = {};
     const DWORD exeLen = GetModuleFileNameW (nullptr, exeBuf, 1024);
     const std::filesystem::path exeDir = std::filesystem::path (std::wstring (exeBuf, exeLen)).parent_path ();
-    const std::filesystem::path modelPath = exeDir / L"models" / L"keynet.onnx";
+    const std::filesystem::path modelPath = exeDir / L"models" / L"drone-v2.onnx";
     std::error_code ec;
     const bool haveAssets = std::filesystem::exists (modelPath, ec) && std::filesystem::exists (exeDir / L"onnxruntime.dll", ec);
-    TCheck (ok, L"t21-keynet-assets", haveAssets);
+    TCheck (ok, L"t21-drone-assets", haveAssets);
     if (! haveAssets)
     {
         Print (L"keyparity", L"FAIL");
         return 1;
     }
 
-    constexpr int kSamples = 88200; // 2 s at 44.1 kHz -> 11 CQT frames
+    constexpr int kSamples = 44100; // 2 s at 22.05 kHz -> 11 CQT frames
     constexpr double kTwoPi = 6.28318530717958647692;
     std::vector<float> mono (kSamples);
     for (int i = 0; i < kSamples; ++i)
     {
-        const double t = static_cast<double> (i) / 44100.0;
+        const double t = static_cast<double> (i) / 22050.0;
         const double s = std::sin (kTwoPi * 0.37 * t);
         const double env = 0.55 + 0.45 * s * s;
         const double sig = env * (0.42 * std::sin (kTwoPi * 130.8128 * t) +
@@ -3054,9 +3057,9 @@ int CmdKeyParityTest ()
         mono[static_cast<size_t> (i)] = static_cast<float> (sig);
     }
     int frames = 0;
-    const std::vector<float> cqt = KeyModel::ComputeLogCqt (mono.data (), mono.size (), frames, nullptr);
-    TCheck (ok, L"t21-key-cqt-shape", frames == 11 && cqt.size () == static_cast<size_t> (105 * 11));
-    if (frames == 11 && cqt.size () == static_cast<size_t> (105 * 11))
+    const std::vector<float> cqt = KeyModel::ComputeLogCqt (mono.data (), mono.size (), 22050, frames, nullptr);
+    TCheck (ok, L"t21-key-cqt-shape", frames == 11 && cqt.size () == static_cast<size_t> (192 * 11));
+    if (frames == 11 && cqt.size () == static_cast<size_t> (192 * 11))
     {
         struct Probe
         {
@@ -3065,9 +3068,9 @@ int CmdKeyParityTest ()
             double expected;
         };
         const Probe probes[] = {
-            {2, 0, 0.36195782},   {2, 5, 0.00033169},   {17, 2, 0.00041694},  {33, 7, 0.13216360},
-            {47, 10, 0.91771281}, {60, 0, 0.20219783},  {81, 4, 0.00026810},  {90, 8, 0.00009271},
-            {104, 10, 0.04545910}, {0, 10, 0.09915026}, {40, 5, 0.42036515},  {70, 3, 0.00039963},
+            {2, 0, 0.1951216},    {2, 5, 0.00000132},   {17, 2, 0.00111456},   {33, 7, 0.00007547},
+            {47, 10, 2.13924932}, {60, 0, 0.41229144},  {81, 4, 0.00031303},   {90, 8, 0.00008528},
+            {104, 10, 0.00022918}, {181, 10, 0.00006995}, {40, 5, 0.00151151}, {70, 3, 0.07130133},
         };
         double maxProbeErr = 0.0;
         for (const Probe& p : probes)
@@ -3076,7 +3079,9 @@ int CmdKeyParityTest ()
                                    static_cast<size_t> (p.frame)];
             maxProbeErr = std::max (maxProbeErr, std::fabs (got - p.expected));
         }
-        TCheck (ok, L"t21-key-cqt-probes", maxProbeErr <= 5e-4);
+        // The native front end differs from librosa's by at most ~0.029 on this signal (different
+        // FFT/downsample implementation); the probes keep that envelope.
+        TCheck (ok, L"t21-key-cqt-probes", maxProbeErr <= 0.035);
         double sum = 0.0;
         double sumSq = 0.0;
         for (float v : cqt)
@@ -3086,25 +3091,27 @@ int CmdKeyParityTest ()
         }
         const double mean = sum / static_cast<double> (cqt.size ());
         const double l2 = std::sqrt (sumSq);
+        // Global moments of the reference algorithm emulation (mean_cpp/l2_cpp in drone_parity.json).
         TCheck (ok, L"t21-key-cqt-mean-l2",
-                std::fabs (mean - 0.28644395) <= 1e-4 && std::fabs (l2 - 23.05794706) <= 1e-3);
+                std::fabs (mean - 0.11746817) <= 1e-3 && std::fabs (l2 - 19.40650568) <= 0.02);
 
-        // Reference logits from librosa.cqt + ONNX Runtime on the same synthetic signal.
-        const float reference[24] = {1.1141967f, 0.7693151f, 0.7514572f, 0.4922056f, 1.0476816f, 0.8199543f,
-                                     0.9313462f, 0.5101959f, 1.0641586f, 0.8045139f, 0.9160783f, 0.6973784f,
-                                     0.2805416f, 0.2942521f, 0.0322235f, 0.1253451f, 0.1438833f, 0.0751239f,
-                                     0.1083219f, 0.2600390f, 0.0967884f, 0.1716131f, 0.0921813f, 0.3251353f};
+        // Logits of the reference algorithm emulation (drone_parity.json: logits_cpp_sim, argmax 1);
+        // librosa-fed logits differ from these by at most 0.171 with the same argmax.
+        const float reference[24] = {-1.5401074f, 2.5675454f,  -4.3802791f, -0.6857159f, -5.7287483f, -0.4586692f,
+                                     -4.9602613f, -2.6623671f, -5.8096561f, -1.8513565f, -3.5295713f, -0.0457063f,
+                                     -4.5253916f, -1.3899300f, -3.6675406f, -1.3118829f, -3.7075632f, -3.3303435f,
+                                     -5.5402622f, -2.7960844f, -3.9838252f, -1.2876636f, -6.2792759f, -2.5207253f};
         Onnx::Session session;
         std::wstring err;
         const bool loaded = session.Load (modelPath.wstring (), err);
-        TCheck (ok, L"t21-keynet-model-loaded", loaded);
+        TCheck (ok, L"t21-drone-model-loaded", loaded);
         if (loaded)
         {
-            const int64_t shape[4] = {1, 1, 105, static_cast<int64_t> (frames)};
+            const int64_t shape[3] = {1, 192, static_cast<int64_t> (frames)};
             std::vector<std::vector<float>> outputs;
             std::vector<std::vector<int64_t>> shapes;
-            const bool ran = session.Run ("spectrogram", cqt.data (), shape, 4, {{1, 24}}, outputs, shapes, err, nullptr);
-            TCheck (ok, L"t21-keynet-run", ran && outputs.size () == 1 && outputs[0].size () == 24);
+            const bool ran = session.Run ("features", cqt.data (), shape, 3, {{1, 24}}, outputs, shapes, err, nullptr);
+            TCheck (ok, L"t21-drone-run", ran && outputs.size () == 1 && outputs[0].size () == 24);
             if (ran && outputs.size () == 1 && outputs[0].size () == 24)
             {
                 double maxLogitDiff = 0.0;
@@ -3116,12 +3123,12 @@ int CmdKeyParityTest ()
                     if (outputs[0][static_cast<size_t> (i)] > outputs[0][static_cast<size_t> (best)])
                         best = i;
                 }
-                TCheck (ok, L"t21-keynet-logits-tolerance", maxLogitDiff <= 0.01);
-                TCheck (ok, L"t21-keynet-argmax", best == 0);
+                TCheck (ok, L"t21-drone-logits-tolerance", maxLogitDiff <= 0.1);
+                TCheck (ok, L"t21-drone-argmax", best == 1);
                 wchar_t buf[192];
                 std::swprintf (buf, 192, L"maxCqtProbeErr=%.6f maxLogitDiff=%.6f argmax=%d", maxProbeErr, maxLogitDiff, best);
                 Print (L"keyparity-stats", buf);
-                if (maxLogitDiff > 0.01 || best != 0)
+                if (maxLogitDiff > 0.1 || best != 1)
                     Print (L"keyparity-debug", err);
             }
         }

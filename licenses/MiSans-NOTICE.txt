@@ -1,0 +1,24 @@
+MiSans 字体（MiSans Bold）版权与许可声明
+========================================
+
+本软件（Netmusic VST）的界面统一使用 MiSans Bold 字体（DirectWrite 家族名 "MiSans"，字重 Bold）。
+字体以原始字节形式作为 PE 资源内嵌在 Netmusic.vst3 中，不随安装包单独分发 .ttf 文件。
+
+版权：Copyright (c) Beijing Xiaomi Mobile Software Co., Ltd. & Hanyi Fonts
+来源：https://hyperos.mi.com/font （官方下载包 MiSans.zip 内 MiSans/ttf/MiSans-Bold.ttf）
+字体文件 SHA-256：d0c1d327952ed935e86fb78a97a6c182b44f2c2b08777326786b1f8b26d1fe1e
+字体文件大小：8,009,316 字节
+
+MiSans 字体依据《MiSans 字体知识产权许可协议》授权使用。本软件嵌入并使用未经修改的
+MiSans Bold 字体原件，未对字体进行改编、重命名或单独分发；完整协议原文见同目录
+MiSans-LICENSE.pdf（小米官方原件，未作任何修改）。
+
+MiSans Bold font notice
+-----------------------
+
+Netmusic VST embeds the unmodified MiSans Bold typeface (family name "MiSans") inside
+Netmusic.vst3 as a PE resource and does not distribute the .ttf file separately.
+Copyright (c) Beijing Xiaomi Mobile Software Co., Ltd. & Hanyi Fonts.
+Source: https://hyperos.mi.com/font (MiSans.zip, member MiSans/ttf/MiSans-Bold.ttf).
+Licensed under the MiSans Font Intellectual Property License Agreement; the verbatim
+agreement is shipped alongside this notice as MiSans-LICENSE.pdf.

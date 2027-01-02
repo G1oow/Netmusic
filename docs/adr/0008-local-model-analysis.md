@@ -2,7 +2,7 @@
 
 <!-- status: accepted (resource/licensing details refined by the build asset manifest; key model superseded by 0010; installed model path per 0013: models live inside the bundle Contents/Resources, 0012's sibling ./model is retired) -->
 
-> 状态：部分取代（ADR 0010）。BPM 仍为 Beat This! small0（MIT）；**调性模型已从 S-KEY 换为 MusicalKeyCNN（`keynet.onnx`，MIT 声明）**，解码采样率、CQT 前端、`version=5`（v4 起带模型指纹，v5 为改进 BPM 周期估计后的缓存版本）+ `models=<模型指纹>` 缓存、8 个随包许可文件与旧 S-KEY 资产清理见 ADR 0010。本文其余部分（ONNX Runtime 动态加载、log-mel 前端、DSP 回退、体积/耗时基线）仍有效。
+> 状态：部分取代（ADR 0010，其后调性模型又被 ADR 0015 换为 drone-v2）。BPM 仍为 Beat This! small0（MIT，结果四舍五入为整数显示与复制）；**调性模型已从 S-KEY 换为 drone-v2（`drone-v2.onnx`，MIT，见 ADR 0015；ADR 0010 的 MusicalKeyCNN `keynet.onnx` 已废止）**，解码采样率、CQT 前端、`version=5`（v4 起带模型指纹，v5 为改进 BPM 周期估计后的缓存版本）+ `models=<模型指纹>` 缓存、7 个随包许可文件与旧 S-KEY 资产清理见 ADR 0010。本文其余部分（ONNX Runtime 动态加载、log-mel 前端、DSP 回退、体积/耗时基线）仍有效。
 
 ADR 0007 的纯 DSP 估计（自相关 + Krumhansl-Kessler）在半速/倍速与调性准确率上有上限。按用户决定改为**本机模型推理**，DSP 管线保留为模型不可用时的回退。
 

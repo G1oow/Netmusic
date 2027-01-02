@@ -1111,7 +1111,7 @@ function verifyPackage({ plan, setupPath, shaPath, setupName, repoRoot, probeExe
     modelTestExe = path.join(binDir, 'nettest-modeltest.exe');
     fs.copyFileSync(nettestExe, modelTestExe);
     const lowerModelNames = new Set(modelNames.map((n) => n.toLowerCase()));
-    const hasBothRealModels = lowerModelNames.has('beat_this_small0.onnx') && lowerModelNames.has('keynet.onnx');
+    const hasBothRealModels = lowerModelNames.has('beat_this_small0.onnx') && lowerModelNames.has('drone-v2.onnx');
     const modelInstallArgs = ['modelinstalltest', '--expect-model-dir', expectedModelDir];
     if (hasBothRealModels) {
       const analyzeDir = path.join(verifyRoot, 'model-wav');
@@ -1762,13 +1762,13 @@ function runSelfTest() {
         Boolean(forbiddenPathReason('Netmusic.vst3/logs/plugin.log')) &&
         Boolean(forbiddenPathReason('probe.exe')) &&
         Boolean(forbiddenPathReason('model/cache/x')) &&
-        !forbiddenPathReason('Netmusic.vst3/Contents/Resources/keynet.onnx') &&
+        !forbiddenPathReason('Netmusic.vst3/Contents/Resources/drone-v2.onnx') &&
         !forbiddenPathReason('INSTALL.md'),
       'forbidden path scanner catches config/cache/logs/sidecar/test-exe entries but not model files',
     );
     ok(
       Boolean(forbiddenPathReason('model/beat.onnx')) &&
-        Boolean(forbiddenPathReason('Netmusic.vst3/model/keynet.onnx')) &&
+        Boolean(forbiddenPathReason('Netmusic.vst3/model/drone-v2.onnx')) &&
         Boolean(forbiddenPathReason('.netmusic-install.json')) &&
         Boolean(forbiddenPathReason('Netmusic.vst3/.netmusic-install.json')) &&
         Boolean(forbiddenPathReason('uninstall.exe')) &&
