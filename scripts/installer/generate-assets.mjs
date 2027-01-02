@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Deterministic brand-asset generator for the Netmusic NSIS installer.
 // Pure Node built-ins, zero external dependencies. Re-running produces byte-identical files:
-//   assets/rail-vinyl.bmp  192x192 24-bit BI_RGB bottom-up vinyl disc (left rail artwork)
+//   assets/rail-vinyl.bmp  144x144 24-bit BI_RGB bottom-up vinyl disc (2x of the 72x72 Preview A SVG, shown at 72x72 DIP)
 //   assets/netmusic.ico    multi-size (16..256) 32-bit BGRA DIB icon (installer/uninstaller)
 import fs from 'node:fs';
 import path from 'node:path';
@@ -185,15 +185,60 @@ function paintVinyl(canvas, cx, cy, R, opts = {}) {
   }
 }
 
-// ---------- rail-vinyl.bmp : 192x192 24-bit BI_RGB bottom-up ----------
+// ---------- rail-vinyl.bmp : 144x144 24-bit BI_RGB bottom-up (exact Preview A 72x72 SVG geometry) ----------
+function sdArcButt(x, y, cx, cy, r, a0, a1, ex0, ey0, ex1, ey1) {
+  let ang = Math.atan2(y - cy, x - cx);
+  if (ang < a0) ang += Math.PI * 2;
+  if (ang >= a0 && ang <= a1) return Math.abs(Math.hypot(x - cx, y - cy) - r);
+  return Math.min(Math.hypot(x - ex0, y - ey0), Math.hypot(x - ex1, y - ey1));
+}
+
 function buildRailBmp() {
-  const W = 192, H = 192, S = 4;
+  const W = 144, H = 144, S = 4;
+  const k = (W / 72) * S; // device px per SVG unit (8 at 144px, S=4)
   const cv = new Canvas(W, H, S);
   cv.paint((x, y, idx, c) => c.blend(idx, C.rail, 1)); // opaque rail background #121214
-  paintVinyl(cv, (W * S) / 2, (H * S) / 2, 86 * S, { grooves: true });
+  // <circle cx="36" cy="36" r="33" fill="#141416" stroke="#4A4A52" stroke-width="1"/>
+  cv.paint((x, y, idx, c) => {
+    c.blend(idx, C.card, Canvas.cov(sdCircle(x / k, y / k, 36, 36, 33) * k));
+  });
+  cv.paint((x, y, idx, c) => {
+    const d = Math.abs(sdCircle(x / k, y / k, 36, 36, 33)) * k - 0.5 * k;
+    c.blend(idx, C.strong, Canvas.cov(d));
+  });
+  // grooves r=28 / 24 / 20 stroke #242428 stroke-width 1
+  cv.paint((x, y, idx, c) => {
+    let best = 0;
+    for (const r of [28, 24, 20]) {
+      const d = Math.abs(sdCircle(x / k, y / k, 36, 36, r)) * k - 0.5 * k;
+      const cov = Canvas.cov(d);
+      if (cov > best) best = cov;
+    }
+    c.blend(idx, C.grooveLine, best);
+  });
+  // <path d="M 15 26 A 24 24 0 0 1 26 15" fill="none" stroke="#3A3A40" stroke-width="2"/>
+  // exact SVG endpoint->center conversion (r=24, large-arc=0, sweep=1)
+  const acx = 36.554834, acy = 36.554834, a0 = -2.686636, a1 = -2.025956;
+  cv.paint((x, y, idx, c) => {
+    const d = sdArcButt(x / k, y / k, acx, acy, 24, a0, a1, 15, 26, 26, 15) * k - 1.0 * k;
+    c.blend(idx, C.arc, Canvas.cov(d));
+  });
+  // <circle cx="36" cy="36" r="13" fill="#F3F3EF"/>
+  cv.paint((x, y, idx, c) => {
+    c.blend(idx, C.text, Canvas.cov(sdCircle(x / k, y / k, 36, 36, 13) * k));
+  });
+  // <circle cx="36" cy="36" r="10.5" fill="none" stroke="#E63B2E" stroke-width="1.5"/>
+  cv.paint((x, y, idx, c) => {
+    const d = Math.abs(sdCircle(x / k, y / k, 36, 36, 10.5)) * k - 0.75 * k;
+    c.blend(idx, C.accent, Canvas.cov(d));
+  });
+  // <circle cx="36" cy="36" r="2.5" fill="#0C0C0D"/>
+  cv.paint((x, y, idx, c) => {
+    c.blend(idx, C.bg, Canvas.cov(sdCircle(x / k, y / k, 36, 36, 2.5) * k));
+  });
   const rgba = cv.resolve();
 
-  const stride = (W * 3 + 3) & ~3; // 576 for 192px
+  const stride = (W * 3 + 3) & ~3; // 432 for 144px
   const pixels = Buffer.alloc(stride * H);
   for (let y = 0; y < H; y++) {
     const srcRow = (H - 1 - y) * W * 4; // BMP is bottom-up
@@ -311,11 +356,11 @@ function assert(cond, msg) {
 }
 
 function verifyBmp(buf) {
-  assert(buf.length === 54 + 576 * 192, 'rail-vinyl.bmp size ' + buf.length);
+  assert(buf.length === 54 + 432 * 144, 'rail-vinyl.bmp size ' + buf.length);
   assert(buf.toString('ascii', 0, 2) === 'BM', 'BMP magic');
   assert(buf.readUInt32LE(10) === 54, 'BMP pixel offset');
   assert(buf.readUInt32LE(14) === 40, 'BMP header size');
-  assert(buf.readInt32LE(18) === 192 && buf.readInt32LE(22) === 192, 'BMP dimensions');
+  assert(buf.readInt32LE(18) === 144 && buf.readInt32LE(22) === 144, 'BMP dimensions');
   assert(buf.readUInt16LE(28) === 24, 'BMP bit depth');
   assert(buf.readUInt32LE(30) === 0, 'BMP BI_RGB');
   let nonZero = 0, accent = 0, bg = 0;
@@ -325,10 +370,10 @@ function verifyBmp(buf) {
     if (Math.abs(r - 0x12) <= 1 && Math.abs(g - 0x12) <= 1 && Math.abs(b - 0x14) <= 1) bg++;
     if (Math.abs(r - 0xE6) <= 6 && Math.abs(g - 0x3B) <= 6 && Math.abs(b - 0x2E) <= 6) accent++;
   }
-  const total = 192 * 192;
+  const total = 144 * 144;
   assert(nonZero === total, 'BMP has non-zero pixels everywhere');
-  assert(bg > total * 0.2, 'BMP rail background coverage ' + bg);
-  assert(accent > 300, 'BMP vermilion accent pixels ' + accent);
+  assert(bg > total * 0.25, 'BMP rail background coverage ' + bg);
+  assert(accent > 120, 'BMP vermilion accent pixels ' + accent);
   return { bytes: buf.length, bg, accent };
 }
 

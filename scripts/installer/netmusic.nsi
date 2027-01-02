@@ -50,6 +50,8 @@ VIAddVersionKey "LegalCopyright" "Copyright (C) Netmusic contributors"
 !include WinMessages.nsh
 !include FileFunc.nsh
 !pragma warning disable 8000
+!pragma warning disable 6001
+!pragma warning disable 6010
 
 !define UNINSTALL_KEY_BASE "Software\Microsoft\Windows\CurrentVersion\Uninstall"
 !define FL_DEFAULT_KEY "SOFTWARE\Image-Line\Shared\Plugin search paths"
@@ -75,19 +77,22 @@ VIAddVersionKey "LegalCopyright" "Copyright (C) Netmusic contributors"
 !define C_ERR      0x00EF4444
 !define C_WHITE    0x00FFFFFF
 !define C_DIV      0x00282424
-!define C_SELCARD  0x00171518
+!define C_SELCARD  0x00181517
+!define C_DIV2     0x00242428
+!define C_LINE2    0x00242428
 
-; Static control styles: WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS|SS_NOTIFY plus extras
-!define STY_L      0x54000100
-!define STY_LC     0x54000301
-!define STY_LE     0x54004100
-!define STY_LCR    0x54000302
-!define STY_LM     0x54000300
-!define STY_LME    0x54004300
+; Static control styles: WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS|SS_NOTIFY|SS_NOPREFIX plus extras
+!define STY_L      0x54000180
+!define STY_LC     0x54000381
+!define STY_LE     0x54004180
+!define STY_LCR    0x54000382
+!define STY_LM     0x54000380
+!define STY_LME    0x54004380
 !define STY_BMP    0x5400010E
 !define STY_EDIT   0x54010080
+!define STY_EDITNB 0x54010000
 !define STY_MLEDIT 0x541110C4
-!define STY_INFO   0x54000844
+!define STY_INFO   0x54200844
 !define EX_NONE    0
 
 !define /ifndef EM_SETREADONLY 0x00CF
@@ -370,6 +375,45 @@ Var PrevUnModeFlag
 Var PrevUnResolved
 Var ProbeLoc
 Var SavedInstdir
+Var FntH18
+Var FntBold12
+Var FntBold13
+Var FntSmall11
+Var FntBtn12B
+Var FntBtn12S
+Var FntCk
+Var FntCns11
+Var FntCns12
+Var FntCns11B
+Var FntCns14
+Var FntPct36
+Var FntErr10
+Var TopX
+Var DragActive
+Var DragOffX
+Var DragOffY
+Var ModeTagOut
+Var ModeTag
+Var ModeTagText
+Var FootNote
+Var CAIn
+Var CATitle
+Var CADesc
+Var CATag
+Var CARadioIn
+Var CBIn
+Var CBTag
+Var CBRadioIn
+Var P2ModeBtnOut
+Var P2ModeBtnIn
+Var P3Note1
+Var P3Note2
+Var P3Note3
+Var P3Note4
+Var P4Ready
+Var P4CkRow
+Var CBTitle
+Var CBDesc
 
 
 ; ---------------------------------------------------------------------------
@@ -413,6 +457,12 @@ Var SavedInstdir
   SendMessage ${out} ${WM_SETFONT} ${font} 1
 !macroend
 
+!macro MKDISBTN x y w h text out font
+  !insertmacro DipCreate ${STY_LC} ${EX_NONE} ${x} ${y} ${w} ${h} "${text}" ${out}
+  SetCtlColors ${out} ${C_SUB} ${C_LINE}
+  SendMessage ${out} ${WM_SETFONT} ${font} 1
+!macroend
+
 ; two-layer secondary button: frame rect (x,y,w,h), inner label at +1/+1/-2/-2
 !macro MKSECBTN x y w h text outFrame outInner font
   IntOp $R0 ${x} * $Dpi
@@ -440,15 +490,15 @@ Var SavedInstdir
   SendMessage ${outInner} ${WM_SETFONT} ${font} 1
 !macroend
 
-; self-drawn checkbox: 17x17 box at (x,y), vertically centered text label at (x+26, y, w, 17)
+; self-drawn checkbox: 15x15 box at (x,y), vertically centered text label at (x+24, y-1, w, 17)
 !macro MKCHECK x y text w outBox outInner outText font
   IntOp $R0 ${x} * $Dpi
   IntOp $R0 $R0 / 96
   IntOp $R1 ${y} * $Dpi
   IntOp $R1 $R1 / 96
-  IntOp $R2 17 * $Dpi
+  IntOp $R2 15 * $Dpi
   IntOp $R2 $R2 / 96
-  nsDialogs::CreateControl STATIC ${STY_LC} ${EX_NONE} $R0 $R1 $R2 $R2 ""
+  nsDialogs::CreateControl STATIC ${STY_L} ${EX_NONE} $R0 $R1 $R2 $R2 ""
   Pop ${outBox}
   SetCtlColors ${outBox} ${C_STRONG} ${C_STRONG}
   IntOp $R3 1 * $Dpi
@@ -457,20 +507,19 @@ Var SavedInstdir
   IntOp $R5 $R1 + $R3
   IntOp $R6 $R2 - $R3
   IntOp $R6 $R6 - $R3
-  IntOp $R7 1 * $Dpi
-  IntOp $R7 $R7 / 96
-  IntOp $R5 $R5 + $R7
-  IntOp $R6 $R6 - $R7
-  nsDialogs::CreateControl STATIC ${STY_LC} ${EX_NONE} $R4 $R5 $R6 $R6 ""
+  nsDialogs::CreateControl STATIC ${STY_L} ${EX_NONE} $R4 $R5 $R6 $R6 ""
   Pop ${outInner}
   SetCtlColors ${outInner} ${C_WHITE} ${C_GROOVE}
-  SendMessage ${outInner} ${WM_SETFONT} $FntTick 1
-  IntOp $R7 26 * $Dpi
+  SendMessage ${outInner} ${WM_SETFONT} $FntCk 1
+  IntOp $R7 24 * $Dpi
   IntOp $R7 $R7 / 96
   IntOp $R4 $R0 + $R7
   IntOp $R7 ${w} * $Dpi
   IntOp $R7 $R7 / 96
-  nsDialogs::CreateControl STATIC ${STY_LME} ${EX_NONE} $R4 $R1 $R7 $R2 "${text}"
+  IntOp $R5 $R1 - $R3
+  IntOp $R8 17 * $Dpi
+  IntOp $R8 $R8 / 96
+  nsDialogs::CreateControl STATIC ${STY_LME} ${EX_NONE} $R4 $R5 $R7 $R8 "${text}"
   Pop ${outText}
   SetCtlColors ${outText} ${C_TEXT} ${C_CARD}
   SendMessage ${outText} ${WM_SETFONT} ${font} 1
@@ -498,87 +547,183 @@ Var SavedInstdir
   !insertmacro HideOuter ${pageHwnd}
 !macroend
 
-!macro MKFOOTER note
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 0 506 900 54 "" $0
-  SetCtlColors $0 ${C_TEXT} ${C_RAIL}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 0 506 900 1 "" $0
+; footer panel x=1 y=444 w=818 h=54 (#121214) with 1px top divider (#2A2A2E)
+!macro MKFOOT note outNote
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 444 818 1 "" $0
   SetCtlColors $0 ${C_LINE} ${C_LINE}
-  !insertmacro MKTEXT 20 522 560 16 ${STY_LM} "${note}" $0 $FntSmall ${C_DIM} ${C_RAIL}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 445 818 53 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_RAIL}
+  !insertmacro MKTEXT 23 462 560 18 ${STY_LM} "${note}" ${outNote} $FntSmall11 ${C_DIM} ${C_RAIL}
 !macroend
 
 !macro MKKICK kick
-  !insertmacro MKTEXT 204 20 460 16 ${STY_LM} "${kick}" $0 $FntSmall ${C_DIM} ${C_BG}
-  !insertmacro MKTEXT 600 20 276 16 ${STY_LCR} "VST3 // v${T_APP_VERSION}" $0 $FntSmall ${C_DIM} ${C_BG}
+  !insertmacro MKTEXT 203 62 320 16 ${STY_LM} "${kick}" $0 $FntCns11 ${C_DIM} ${C_BG}
 !macroend
 
-!macro RAILSTEP idx y num txt fn
+; right-aligned bordered MODE tag x=674 y=59 w=123 h=23 (label text from $ModeTagText)
+!macro MKMODETAG
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 674 59 123 23 "" $ModeTagOut
+  SetCtlColors $ModeTagOut ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 675 60 121 21 "" $0
+  SetCtlColors $0 ${C_SUB} ${C_CARD}
+  !insertmacro MKTEXT 681 60 110 21 ${STY_LM} "$ModeTagText" $ModeTag $FntCns11 ${C_SUB} ${C_CARD}
+!macroend
+
+; frameless top bar: 1px outer client frame (#2A2A2E) + 38px bar (#121214) + close hit area
+!macro MKTOPBAR P sub
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 0 0 820 1 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 0 498 820 1 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 0 0 1 499 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 819 0 1 499 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 1 818 38 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_RAIL}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 38 818 1 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 15 12 3 14 "" $0
+  SetCtlColors $0 ${C_ACCENT} ${C_ACCENT}
+  !insertmacro MKTEXT 27 10 80 18 ${STY_LM} "NETMUSIC" $0 $FntBold12 ${C_TEXT} ${C_RAIL}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 110 13 1 12 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro MKTEXT 120 10 70 18 ${STY_LM} "${sub}" $0 $FntSmall ${C_SUB} ${C_RAIL}
+  !insertmacro MKTEXT 705 11 75 17 ${STY_LM} "VST3 // ${T_APP_VERSION}" $0 $FntSmall11 ${C_DIM} ${C_RAIL}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 776 1 43 38 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_RAIL}
+  ${NSD_OnClick} $0 ${P}OnTbClose
+  !insertmacro MKTEXT 790 10 18 18 ${STY_LC} "×" $TopX $FntCns14 ${C_DIM} ${C_RAIL}
+  ${NSD_OnClick} $TopX ${P}OnTbClose
+!macroend
+
+!macro MKDRAG P
+  ${NSD_CreateTimer} ${P}TopDragTick 30
+!macroend
+
+!macro RAILSTEP idx y num txt
+  ; rail steps are display-only (no page jump from the rail)
   ${If} $RailActive == ${idx}
-    !insertmacro DipCreate ${STY_L} ${EX_NONE} 0 ${y} 180 38 "" $0
+    !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 ${y} 179 35 "" $0
     SetCtlColors $0 ${C_TEXT} ${C_ACTIVE}
-    !insertmacro DipCreate ${STY_L} ${EX_NONE} 0 ${y} 2 38 "" $0
+    !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 ${y} 2 35 "" $0
     SetCtlColors $0 ${C_ACCENT} ${C_ACCENT}
-    !insertmacro MKTEXT 16 ${y} 26 38 ${STY_LC} "${num}" $0 $FntSmall ${C_ACCENT} ${C_ACTIVE}
-    !insertmacro MKTEXT 44 ${y} 128 38 ${STY_LM} "${txt}" $0 $FntBody ${C_TEXT} ${C_ACTIVE}
-    ${NSD_OnClick} $0 ${fn}
+    !insertmacro MKTEXT 19 ${y} 16 35 ${STY_LM} "${num}" $0 $FntCns11 ${C_ACCENT} ${C_ACTIVE}
+    !insertmacro MKTEXT 41 ${y} 130 35 ${STY_LM} "${txt}" $0 $FntSmall ${C_TEXT} ${C_ACTIVE}
   ${Else}
-    !insertmacro DipCreate ${STY_L} ${EX_NONE} 0 ${y} 180 38 "" $0
+    !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 ${y} 179 35 "" $0
     SetCtlColors $0 ${C_TEXT} ${C_RAIL}
-    !insertmacro MKTEXT 16 ${y} 26 38 ${STY_LC} "${num}" $0 $FntSmall ${C_DIM} ${C_RAIL}
-    !insertmacro MKTEXT 44 ${y} 128 38 ${STY_LM} "${txt}" $0 $FntBody ${C_SUB} ${C_RAIL}
-    ${NSD_OnClick} $0 ${fn}
+    !insertmacro MKTEXT 19 ${y} 16 35 ${STY_LM} "${num}" $0 $FntCns11 ${C_DIM} ${C_RAIL}
+    !insertmacro MKTEXT 41 ${y} 130 35 ${STY_LM} "${txt}" $0 $FntSmall ${C_SUB} ${C_RAIL}
   ${EndIf}
 !macroend
 
 !macro GEN_BUILDRAIL P
 Function ${P}BuildRail
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 0 0 180 506 "" $0
+  ; rail x=1 y=39 w=179 h=405 (#121214) + 1px right divider at x=180
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 39 179 405 "" $0
   SetCtlColors $0 ${C_TEXT} ${C_RAIL}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 179 0 1 506 "" $0
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 180 39 1 405 "" $0
   SetCtlColors $0 ${C_LINE} ${C_LINE}
-  !insertmacro DipCreate ${STY_BMP} ${EX_NONE} 38 20 104 104 "" $0
+  ; vinyl 72x72 at (17,57) + caption
+  !insertmacro DipCreate ${STY_BMP} ${EX_NONE} 17 57 72 72 "" $0
   ${NSD_SetStretchedBitmap} $0 "$PLUGINSDIR\rail-vinyl.bmp" $BmpHandle
-  !insertmacro MKTEXT 38 132 104 14 ${STY_LC} "NETMUSIC.VST3" $0 $FntSmall ${C_SUB} ${C_RAIL}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 16 440 148 1 "" $0
+  !insertmacro MKTEXT 17 137 147 16 ${STY_LM} "NETMUSIC.VST3" $0 $FntCns11 ${C_SUB} ${C_RAIL}
+  ; rail foot: top divider y=362, three lines y=377/396/416
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 362 179 1 "" $0
   SetCtlColors $0 ${C_LINE} ${C_LINE}
-  !insertmacro MKTEXT 16 448 148 14 ${STY_LM} "FLAC / MP3 ORIGINAL" $0 $FntSmall ${C_DIM} ${C_RAIL}
-  !insertmacro MKTEXT 16 464 148 14 ${STY_LM} "BUNDLE INCLUDED" $0 $FntSmall ${C_DIM} ${C_RAIL}
-  !insertmacro MKTEXT 16 480 148 14 ${STY_LM} "v${T_APP_VERSION}" $0 $FntSmall ${C_DIM} ${C_RAIL}
+  !insertmacro MKTEXT 17 377 147 16 ${STY_LM} "FLAC / MP3 ORIGINAL" $0 $FntCns11 ${C_DIM} ${C_RAIL}
+  !insertmacro MKTEXT 17 396 147 16 ${STY_LM} "BUNDLE INCLUDED" $0 $FntCns11 ${C_DIM} ${C_RAIL}
+  !insertmacro MKTEXT 17 416 147 16 ${STY_LM} "MODELS LOCAL" $0 $FntCns11 ${C_DIM} ${C_RAIL}
   ${If} $RailUninst == 1
-    !insertmacro RAILSTEP 1 170 "01" "确认卸载" "${P}OnRail1"
-    !insertmacro RAILSTEP 2 208 "02" "正在移除" "${P}OnRail2"
-    !insertmacro RAILSTEP 3 246 "03" "卸载完成" "${P}OnRail3"
+    !insertmacro RAILSTEP 1 170 "01" "确认卸载"
+    !insertmacro RAILSTEP 2 205 "02" "正在移除"
+    !insertmacro RAILSTEP 3 240 "03" "卸载完成"
   ${Else}
-    !insertmacro RAILSTEP 1 170 "01" "安装方式" "${P}OnRail1"
-    !insertmacro RAILSTEP 2 208 "02" "目录与扫描" "${P}OnRail2"
-    !insertmacro RAILSTEP 3 246 "03" "正在写入" "${P}OnRail3"
-    !insertmacro RAILSTEP 4 284 "04" "安装完成" "${P}OnRail4"
+    !insertmacro RAILSTEP 1 170 "01" "安装方式"
+    !insertmacro RAILSTEP 2 205 "02" "目录与扫描"
+    !insertmacro RAILSTEP 3 240 "03" "正在写入"
+    !insertmacro RAILSTEP 4 275 "04" "安装完成"
   ${EndIf}
 FunctionEnd
 !macroend
 
 !macro GEN_FIXOUTER P
 Function ${P}FixOuterWindow
-  IntOp $1 900 * $Dpi
+  ; frameless window: strip WS_CAPTION(0xC00000) WS_THICKFRAME(0x40000) WS_MAXIMIZEBOX(0x10000)
+  ; WS_MINIMIZEBOX(0x20000) WS_BORDER(0x800000) and keep WS_SYSMENU; client area is 820x499 DIP
+  IntOp $1 820 * $Dpi
   IntOp $1 $1 / 96
-  IntOp $2 560 * $Dpi
+  IntOp $2 499 * $Dpi
   IntOp $2 $2 / 96
-  System::Call 'user32::GetWindowLong(p $HWNDPARENT, i -16) i .r0'
-  IntOp $3 $0 & 0xFFF8FFFF
-  System::Call 'user32::SetWindowLong(p $HWNDPARENT, i -16, i $3) i .r0'
-  System::Call 'user32::GetWindowLong(p $HWNDPARENT, i -20) i .r0'
-  System::Call '*(i 0, i 0, i $1, i $2) p .r4'
-  System::Call 'user32::AdjustWindowRectEx(p $4, i $3, i 0, i $0) i .r5'
-  System::Call '*$4(i .r6, i .r7, i .r8, i .r9)'
-  System::Free $4
+  System::Call 'user32::GetWindowLongW(p $HWNDPARENT, i -16) i .r0'
+  IntOp $3 $0 & 0x00C70000
+  IntOp $4 $0 - $3
+  System::Call 'user32::SetWindowLongW(p $HWNDPARENT, i -16, i $4) i .r0'
+  System::Call 'user32::GetWindowLongW(p $HWNDPARENT, i -20) i .r0'
+  System::Call '*(i 0, i 0, i $1, i $2) p .r5'
+  System::Call 'user32::AdjustWindowRectEx(p $5, i $4, i 0, i $0) i .r6'
+  System::Call '*$5(i .r6, i .r7, i .r8, i .r9)'
+  System::Free $5
   IntOp $6 $8 - $6
   IntOp $7 $9 - $7
-  System::Call 'user32::GetSystemMetrics(i 0) i .r0'
-  System::Call 'user32::GetSystemMetrics(i 1) i .r1'
-  IntOp $8 $0 - $6
+  System::Call 'user32::GetSystemMetrics(i 0) i .r8'
+  System::Call 'user32::GetSystemMetrics(i 1) i .r9'
+  IntOp $8 $8 - $6
   IntOp $8 $8 / 2
-  IntOp $9 $1 - $7
+  IntOp $9 $9 - $7
   IntOp $9 $9 / 2
   System::Call 'user32::SetWindowPos(p $HWNDPARENT, p 0, i $8, i $9, i $6, i $7, i 0x0024)'
+FunctionEnd
+!macroend
+
+!macro GEN_DRAG P
+Function ${P}TopDragTick
+  ; frameless window drag without WndProc subclassing: poll VK_LBUTTON + cursor + window rect
+  System::Call 'user32::GetAsyncKeyState(i 1) i .r0'
+  IntOp $0 $0 & 0x8000
+  ${If} $0 == 0
+    StrCpy $DragActive 0
+    Return
+  ${EndIf}
+  System::Call 'user32::GetForegroundWindow() p .r0'
+  ${If} $0 != $HWNDPARENT
+    StrCpy $DragActive 0
+    Return
+  ${EndIf}
+  System::Call '*(i 0, i 0) p .r1'
+  System::Call 'user32::GetCursorPos(p $1) i .r2'
+  System::Call '*$1(i .r2, i .r3)'
+  System::Free $1
+  System::Call '*(i 0, i 0, i 0, i 0) p .r1'
+  System::Call 'user32::GetWindowRect(p $HWNDPARENT, p $1) i .r4'
+  System::Call '*$1(i .r4, i .r5, i .r6, i .r7)'
+  System::Free $1
+  ${If} $DragActive == 1
+    IntOp $R0 $2 - $DragOffX
+    IntOp $R1 $3 - $DragOffY
+    System::Call 'user32::SetWindowPos(p $HWNDPARENT, p 0, i $R0, i $R1, i 0, i 0, i 0x0015)'
+    Return
+  ${EndIf}
+  ; start dragging only when the press lands on the top bar outside the close hit area
+  IntOp $R0 $2 - $4
+  IntOp $R1 $3 - $5
+  IntOp $R2 820 * $Dpi
+  IntOp $R2 $R2 / 96
+  ${If} $R0 < 0
+  ${OrIf} $R0 >= $R2
+  ${OrIf} $R1 < 0
+  ${OrIf} $R1 >= 39
+    Return
+  ${EndIf}
+  IntOp $R3 776 * $Dpi
+  IntOp $R3 $R3 / 96
+  ${If} $R0 >= $R3
+    Return
+  ${EndIf}
+  StrCpy $DragActive 1
+  StrCpy $DragOffX $R0
+  StrCpy $DragOffY $R1
 FunctionEnd
 !macroend
 
@@ -599,42 +744,38 @@ Function ${P}FixZOrder
 FunctionEnd
 !macroend
 
+!macro MKFONT px weight face out
+  IntOp $R0 ${px} * $Dpi
+  IntOp $R0 $R0 / 96
+  IntOp $R0 $R0 * -1
+  System::Call 'gdi32::CreateFontW(i $R0, i 0, i 0, i 0, i ${weight}, i 0, i 0, i 0, i 1, i 0, i 0, i 5, i 0, w "${face}") p .r0'
+  StrCpy ${out} $0
+!macroend
+
 !macro GEN_MKFONTS P
 Function ${P}MakeFonts
   ; GDI CreateFontW takes exact negative pixel em-height (no point-size *4/3 rescale)
-  ; and CLEARTYPE_QUALITY (5) with Microsoft YaHei UI (no embedded bitmap strikes).
-  IntOp $R0 22 * $Dpi
-  IntOp $R0 $R0 / 96
-  IntOp $R0 $R0 * -1
-  System::Call 'gdi32::CreateFontW(i $R0, i 0, i 0, i 0, i 700, i 0, i 0, i 0, i 1, i 0, i 0, i 5, i 0, w "Microsoft YaHei UI") p .r0'
-  StrCpy $FntTitle $0
-  IntOp $R0 15 * $Dpi
-  IntOp $R0 $R0 / 96
-  IntOp $R0 $R0 * -1
-  System::Call 'gdi32::CreateFontW(i $R0, i 0, i 0, i 0, i 700, i 0, i 0, i 0, i 1, i 0, i 0, i 5, i 0, w "Microsoft YaHei UI") p .r0'
-  StrCpy $FntCard $0
-  IntOp $R0 13 * $Dpi
-  IntOp $R0 $R0 / 96
-  IntOp $R0 $R0 * -1
-  System::Call 'gdi32::CreateFontW(i $R0, i 0, i 0, i 0, i 700, i 0, i 0, i 0, i 1, i 0, i 0, i 5, i 0, w "Microsoft YaHei UI") p .r0'
-  StrCpy $FntBtn $0
-  System::Call 'gdi32::CreateFontW(i $R0, i 0, i 0, i 0, i 400, i 0, i 0, i 0, i 1, i 0, i 0, i 5, i 0, w "Microsoft YaHei UI") p .r0'
-  StrCpy $FntBody $0
-  IntOp $R0 12 * $Dpi
-  IntOp $R0 $R0 / 96
-  IntOp $R0 $R0 * -1
-  System::Call 'gdi32::CreateFontW(i $R0, i 0, i 0, i 0, i 400, i 0, i 0, i 0, i 1, i 0, i 0, i 5, i 0, w "Microsoft YaHei UI") p .r0'
-  StrCpy $FntSmall $0
-  IntOp $R0 40 * $Dpi
-  IntOp $R0 $R0 / 96
-  IntOp $R0 $R0 * -1
-  System::Call 'gdi32::CreateFontW(i $R0, i 0, i 0, i 0, i 700, i 0, i 0, i 0, i 1, i 0, i 0, i 5, i 0, w "Microsoft YaHei UI") p .r0'
-  StrCpy $FntPct $0
-  IntOp $R0 14 * $Dpi
-  IntOp $R0 $R0 / 96
-  IntOp $R0 $R0 * -1
-  System::Call 'gdi32::CreateFontW(i $R0, i 0, i 0, i 0, i 700, i 0, i 0, i 0, i 1, i 0, i 0, i 5, i 0, w "Microsoft YaHei UI") p .r0'
-  StrCpy $FntTick $0
+  ; and CLEARTYPE_QUALITY (5). Chinese text always uses the UI face (never SimSun bitmap
+  ; fallback); pure ASCII technical labels use Consolas.
+  !insertmacro MKFONT 22 700 "Microsoft YaHei UI" $FntTitle
+  !insertmacro MKFONT 18 700 "Microsoft YaHei UI" $FntH18
+  !insertmacro MKFONT 15 700 "Microsoft YaHei UI" $FntCard
+  !insertmacro MKFONT 13 400 "Microsoft YaHei UI" $FntBody
+  !insertmacro MKFONT 13 700 "Microsoft YaHei UI" $FntBtn
+  !insertmacro MKFONT 13 700 "Microsoft YaHei UI" $FntBold13
+  !insertmacro MKFONT 12 400 "Microsoft YaHei UI" $FntSmall
+  !insertmacro MKFONT 12 700 "Microsoft YaHei UI" $FntBold12
+  !insertmacro MKFONT 12 700 "Microsoft YaHei UI" $FntBtn12B
+  !insertmacro MKFONT 12 600 "Microsoft YaHei UI" $FntBtn12S
+  !insertmacro MKFONT 11 400 "Microsoft YaHei UI" $FntSmall11
+  !insertmacro MKFONT 11 700 "Microsoft YaHei UI" $FntCk
+  !insertmacro MKFONT 40 700 "Microsoft YaHei UI" $FntPct
+  !insertmacro MKFONT 14 700 "Microsoft YaHei UI" $FntTick
+  !insertmacro MKFONT 11 400 "Consolas" $FntCns11
+  !insertmacro MKFONT 12 400 "Consolas" $FntCns12
+  !insertmacro MKFONT 11 700 "Consolas" $FntCns11B
+  !insertmacro MKFONT 14 400 "Consolas" $FntCns14
+!insertmacro MKFONT 36 700 "Consolas" $FntPct36
 FunctionEnd
 !macroend
 
@@ -1107,6 +1248,7 @@ FunctionEnd
 !insertmacro GEN_FIXZORDER ""
 !insertmacro GEN_MKFONTS ""
 !insertmacro GEN_BUILDRAIL ""
+!insertmacro GEN_DRAG ""
 !insertmacro GEN_GUIINIT ""
 
 ; ---------------------------------------------------------------------------
@@ -2111,15 +2253,15 @@ Function UiSetProgress
     ${NSD_SetText} $P3Pct $R1
   ${EndIf}
   ${If} $P3Fill != ""
-    IntOp $R2 672 * $Dpi
+    IntOp $R2 594 * $Dpi
     IntOp $R2 $R2 / 96
     IntOp $R3 $R2 * $0
     IntOp $R3 $R3 / 100
-    IntOp $R4 6 * $Dpi
-    IntOp $R4 $R4 / 96
     ${If} $R3 < 1
       StrCpy $R3 1
     ${EndIf}
+    IntOp $R4 4 * $Dpi
+    IntOp $R4 $R4 / 96
     System::Call 'user32::SetWindowPos(p $P3Fill, p 0, i 0, i 0, i $R3, i $R4, i 0x0016)'
   ${EndIf}
   System::Call 'user32::RedrawWindow(p $HPage, p 0, p 0, i 0x0185)'
@@ -2131,29 +2273,33 @@ Function UiSetTag
     Return
   ${EndIf}
   ${If} $R2 == 1
-    SetCtlColors $R0 ${C_ACCENT} ${C_BG}
+    SetCtlColors $R0 ${C_ACCENT} ${C_CARD}
     ${NSD_SetText} $R0 "[..]"
   ${ElseIf} $R2 == 2
-    SetCtlColors $R0 ${C_OK} ${C_BG}
+    SetCtlColors $R0 ${C_OK} ${C_CARD}
     ${NSD_SetText} $R0 "[OK]"
   ${ElseIf} $R2 == 3
-    SetCtlColors $R0 ${C_ERR} ${C_BG}
+    SetCtlColors $R0 ${C_ERR} ${C_CARD}
     ${NSD_SetText} $R0 "[!!]"
   ${Else}
-    SetCtlColors $R0 ${C_DIM} ${C_BG}
+    SetCtlColors $R0 ${C_DIM} ${C_CARD}
     ${NSD_SetText} $R0 "[--]"
   ${EndIf}
   ${If} $R1 != ""
-    ${If} $R2 == 1
-      SetCtlColors $R1 ${C_TEXT} ${C_BG}
-    ${ElseIf} $R2 == 3
-      SetCtlColors $R1 ${C_ERR} ${C_BG}
+    ${If} $R2 == 3
+      SetCtlColors $R1 ${C_ERR} ${C_CARD}
+    ${ElseIf} $R2 == 0
+      SetCtlColors $R1 ${C_SUB} ${C_CARD}
     ${Else}
-      SetCtlColors $R1 ${C_SUB} ${C_BG}
+      SetCtlColors $R1 ${C_TEXT} ${C_CARD}
     ${EndIf}
   ${EndIf}
   System::Call 'user32::InvalidateRect(p $R0, p 0, i 1)'
   System::Call 'user32::UpdateWindow(p $R0)'
+  ${If} $R1 != ""
+    System::Call 'user32::InvalidateRect(p $R1, p 0, i 1)'
+    System::Call 'user32::UpdateWindow(p $R1)'
+  ${EndIf}
 FunctionEnd
 
 Function UpdateCheckBox
@@ -2177,24 +2323,54 @@ Function UpdateCheckBox
 FunctionEnd
 
 Function UpdateModeCards
-  ${If} $InstallModeSel == 0
-    SetCtlColors $CAFrame ${C_ACCENT} ${C_ACCENT}
-    SetCtlColors $CABar ${C_ACCENT} ${C_ACCENT}
-    SetCtlColors $CARadioOuter ${C_ACCENT} ${C_ACCENT}
-    SetCtlColors $CARadioDot ${C_ACCENT} ${C_ACCENT}
-    SetCtlColors $CBFrame ${C_LINE} ${C_LINE}
-    SetCtlColors $CBBar ${C_CARD} ${C_CARD}
-    SetCtlColors $CBRadioOuter ${C_STRONG} ${C_STRONG}
-    SetCtlColors $CBRadioDot ${C_GROOVE} ${C_GROOVE}
-  ${Else}
-    SetCtlColors $CAFrame ${C_LINE} ${C_LINE}
-    SetCtlColors $CABar ${C_CARD} ${C_CARD}
-    SetCtlColors $CARadioOuter ${C_STRONG} ${C_STRONG}
-    SetCtlColors $CARadioDot ${C_GROOVE} ${C_GROOVE}
+  ; keep the top-right MODE tag in sync with the selected option
+  ${If} $ModeTag != ""
+    StrCpy $ModeTagText "MODE: CURRENT USER"
+    ${If} $InstallModeSel == 1
+      StrCpy $ModeTagText "MODE: ALL USERS"
+    ${EndIf}
+    ${NSD_SetText} $ModeTag $ModeTagText
+  ${EndIf}
+  ${If} $CAFrame == ""
+    Return
+  ${EndIf}
+  ${If} $InstallModeSel == 1
+    ; row B (All Users) selected
     SetCtlColors $CBFrame ${C_ACCENT} ${C_ACCENT}
-    SetCtlColors $CBBar ${C_ACCENT} ${C_ACCENT}
+    SetCtlColors $CBIn ${C_TEXT} ${C_SELCARD}
     SetCtlColors $CBRadioOuter ${C_ACCENT} ${C_ACCENT}
+    SetCtlColors $CBRadioIn ${C_SELCARD} ${C_SELCARD}
     SetCtlColors $CBRadioDot ${C_ACCENT} ${C_ACCENT}
+    SetCtlColors $CBTitle ${C_TEXT} ${C_SELCARD}
+    SetCtlColors $CBDesc ${C_SUB} ${C_SELCARD}
+    SetCtlColors $CBTag ${C_ACCENT} ${C_SELCARD}
+    ; row A (Current User) unselected
+    SetCtlColors $CAFrame ${C_LINE} ${C_LINE}
+    SetCtlColors $CAIn ${C_TEXT} ${C_CARD}
+    SetCtlColors $CARadioOuter ${C_STRONG} ${C_STRONG}
+    SetCtlColors $CARadioIn ${C_CARD} ${C_CARD}
+    SetCtlColors $CARadioDot ${C_CARD} ${C_CARD}
+    SetCtlColors $CATitle ${C_TEXT} ${C_CARD}
+    SetCtlColors $CADesc ${C_SUB} ${C_CARD}
+    SetCtlColors $CATag ${C_SUB} ${C_CARD}
+  ${Else}
+    ; row A (Current User) selected
+    SetCtlColors $CAFrame ${C_ACCENT} ${C_ACCENT}
+    SetCtlColors $CAIn ${C_TEXT} ${C_SELCARD}
+    SetCtlColors $CARadioOuter ${C_ACCENT} ${C_ACCENT}
+    SetCtlColors $CARadioIn ${C_SELCARD} ${C_SELCARD}
+    SetCtlColors $CARadioDot ${C_ACCENT} ${C_ACCENT}
+    SetCtlColors $CATitle ${C_TEXT} ${C_SELCARD}
+    SetCtlColors $CADesc ${C_SUB} ${C_SELCARD}
+    ; row B (All Users) unselected
+    SetCtlColors $CBFrame ${C_LINE} ${C_LINE}
+    SetCtlColors $CBIn ${C_TEXT} ${C_CARD}
+    SetCtlColors $CBRadioOuter ${C_STRONG} ${C_STRONG}
+    SetCtlColors $CBRadioIn ${C_CARD} ${C_CARD}
+    SetCtlColors $CBRadioDot ${C_CARD} ${C_CARD}
+    SetCtlColors $CBTitle ${C_TEXT} ${C_CARD}
+    SetCtlColors $CBDesc ${C_SUB} ${C_CARD}
+    SetCtlColors $CBTag ${C_SUB} ${C_CARD}
   ${EndIf}
   ${If} $HPage != ""
     System::Call 'user32::RedrawWindow(p $HPage, p 0, p 0, i 0x0185)'
@@ -2337,6 +2513,8 @@ Function WaitCreate
   StrCpy $RailActive 0
   StrCpy $HPage ""
   StrCpy $WaitFill ""
+  StrCpy $WaitTrack ""
+  StrCpy $ModeTag ""
   nsDialogs::Create 1018
   Pop $HPage
   ${If} $HPage == error
@@ -2344,22 +2522,27 @@ Function WaitCreate
   ${EndIf}
   SetCtlColors $HPage ${C_TEXT} ${C_BG}
   !insertmacro FillClient $HPage
+  !insertmacro MKTOPBAR "" "安装程序"
   Call BuildRail
-  !insertmacro MKKICK "UPDATE / WAIT"
-  !insertmacro MKTEXT 204 44 600 32 ${STY_L} "等待 FL Studio 退出" $0 $FntTitle ${C_TEXT} ${C_BG}
-  !insertmacro MKTEXT 204 86 676 44 ${STY_L} "正在等待宿主进程（PID $WaitPid）退出后自动完成覆盖安装。请先保存工程并关闭 FL Studio；安装器不会强行结束该进程。" $0 $FntBody ${C_SUB} ${C_BG}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 152 672 4 "" $WaitTrack
-  SetCtlColors $WaitTrack ${C_GROOVE} ${C_GROOVE}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 152 8 4 "" $WaitFill
+  Call SetModeTagText
+  !insertmacro MKKICK "00 // WAITING FOR HOST"
+  !insertmacro MKMODETAG
+  !insertmacro MKTEXT 203 90 594 24 ${STY_L} "等待 FL Studio 退出" $0 $FntH18 ${C_TEXT} ${C_BG}
+  !insertmacro MKTEXT 203 118 594 36 ${STY_L} "正在等待宿主进程（PID $WaitPid）退出后自动完成覆盖安装。请先保存工程并关闭 FL Studio；安装器不会强行结束该进程。" $0 $FntSmall ${C_SUB} ${C_BG}
+  !insertmacro MKTEXT 203 166 430 22 ${STY_LM} "等待宿主进程退出…" $0 $FntSmall ${C_SUB} ${C_BG}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 200 594 4 "" $WaitTrack
+  SetCtlColors $WaitTrack ${C_ACTIVE} ${C_ACTIVE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 200 4 4 "" $WaitFill
   SetCtlColors $WaitFill ${C_ACCENT} ${C_ACCENT}
-  !insertmacro MKTEXT 204 174 672 18 ${STY_L} "最长等待 30 分钟；超时会自动取消本次自动更新，稍后仍可手动运行安装程序。" $0 $FntSmall ${C_DIM} ${C_BG}
-  !insertmacro MKFOOTER "自动更新：插件已下载并校验新版本，安装器等待宿主退出后覆盖安装。"
-  !insertmacro MKSECBTN 636 512 100 34 "取消" $WaitCancelOut $WaitCancelIn $FntBtn
+  !insertmacro MKTEXT 203 218 594 34 ${STY_L} "最长等待 30 分钟；超时会自动取消本次自动更新，稍后仍可手动运行安装程序。" $0 $FntSmall11 ${C_DIM} ${C_BG}
+  !insertmacro MKFOOT "自动更新：插件已下载并校验新版本，安装器等待宿主退出后覆盖安装。" $FootNote
+  !insertmacro MKSECBTN 693 455 104 33 "取消" $WaitCancelOut $WaitCancelIn $FntBtn12S
   ${NSD_OnClick} $WaitCancelOut OnWaitCancel
   ${NSD_OnClick} $WaitCancelIn OnWaitCancel
   System::Call 'kernel32::GetTickCount() i .r0'
   StrCpy $WaitStartTick $0
   StrCpy $WaitAnim 0
+  !insertmacro MKDRAG ""
   ${NSD_CreateTimer} WaitTick 400
   Call FixZOrder
   nsDialogs::Show
@@ -2388,7 +2571,7 @@ Function WaitTick
   ${EndIf}
   ${If} $WaitFill != ""
     IntOp $R1 $R0 / 12
-    IntOp $R1 $R1 % 672
+    IntOp $R1 $R1 % 594
     ${If} $R1 < 12
       StrCpy $R1 12
     ${EndIf}
@@ -2410,6 +2593,13 @@ Function OnWaitCancel
   SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
 FunctionEnd
 
+Function SetModeTagText
+  StrCpy $ModeTagText "MODE: CURRENT USER"
+  ${If} $InstallModeSel == 1
+    StrCpy $ModeTagText "MODE: ALL USERS"
+  ${EndIf}
+FunctionEnd
+
 ; ---------------------------------------------------------------------------
 ; 01 安装方式
 ; ---------------------------------------------------------------------------
@@ -2421,6 +2611,9 @@ Function P1Create
   StrCpy $RailActive 1
   StrCpy $HPage ""
   StrCpy $CAFrame ""
+  StrCpy $CBFrame ""
+  StrCpy $ModeTag ""
+  StrCpy $InfoEdit ""
   nsDialogs::Create 1018
   Pop $HPage
   ${If} $HPage == error
@@ -2428,76 +2621,89 @@ Function P1Create
   ${EndIf}
   SetCtlColors $HPage ${C_TEXT} ${C_BG}
   !insertmacro FillClient $HPage
+  !insertmacro MKTOPBAR "" "安装程序"
   Call BuildRail
-  !insertmacro MKKICK "STEP 01 / 04"
-  !insertmacro MKTEXT 204 44 600 32 ${STY_L} "选择安装方式" $0 $FntTitle ${C_TEXT} ${C_BG}
-  !insertmacro MKTEXT 204 86 676 20 ${STY_LE} "仅当前用户安装无需管理员权限；为所有用户安装会写入系统 VST3 目录并请求 UAC 提权。" $0 $FntBody ${C_SUB} ${C_BG}
-  ; --- card A: CurrentUser ---
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 130 328 120 "" $CAFrame
-  SetCtlColors $CAFrame ${C_LINE} ${C_LINE}
-  ${NSD_OnClick} $CAFrame OnPickCU
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 205 131 326 118 "" $0
-  SetCtlColors $0 ${C_TEXT} ${C_CARD}
-  ${NSD_OnClick} $0 OnPickCU
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 205 131 3 118 "" $CABar
-  SetCtlColors $CABar ${C_CARD} ${C_CARD}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 224 150 16 16 "" $CARadioOuter
-  SetCtlColors $CARadioOuter ${C_STRONG} ${C_STRONG}
-  ${NSD_OnClick} $CARadioOuter OnPickCU
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 228 152 8 8 "" $CARadioDot
-  SetCtlColors $CARadioDot ${C_GROOVE} ${C_GROOVE}
-  ${NSD_OnClick} $CARadioDot OnPickCU
-  !insertmacro MKTEXT 250 146 262 22 ${STY_LM} "仅当前用户（推荐）" $0 $FntCard ${C_TEXT} ${C_CARD}
-  ${NSD_OnClick} $0 OnPickCU
-  !insertmacro MKTEXT 224 174 292 18 ${STY_LM} "免管理员权限 · 无需 UAC" $0 $FntSmall ${C_OK} ${C_CARD}
-  ${NSD_OnClick} $0 OnPickCU
-  !insertmacro MKTEXT 224 196 292 48 ${STY_L} "安装到 %LOCALAPPDATA%\Programs\Common\VST3\Netmusic，只影响当前账户，最适合个人电脑。" $0 $FntSmall ${C_SUB} ${C_CARD}
-  ${NSD_OnClick} $0 OnPickCU
-  ; --- card B: AllUsers ---
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 552 130 328 120 "" $CBFrame
+  Call SetModeTagText
+  !insertmacro MKKICK "01 // INSTALL MODE"
+  !insertmacro MKMODETAG
+  !insertmacro MKTEXT 203 90 594 25 ${STY_L} "选择安装方式" $0 $FntH18 ${C_TEXT} ${C_BG}
+  !insertmacro MKTEXT 203 118 594 18 ${STY_L} "两种模式装出的插件完全一致，只是写入位置与系统权限范围不同。" $0 $FntSmall ${C_SUB} ${C_BG}
+  ; --- option row B (top): All Users ---
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 150 594 61 "" $CBFrame
   SetCtlColors $CBFrame ${C_LINE} ${C_LINE}
   ${NSD_OnClick} $CBFrame OnPickAU
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 553 131 326 118 "" $0
-  SetCtlColors $0 ${C_TEXT} ${C_CARD}
-  ${NSD_OnClick} $0 OnPickAU
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 553 131 3 118 "" $CBBar
-  SetCtlColors $CBBar ${C_CARD} ${C_CARD}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 572 150 16 16 "" $CBRadioOuter
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 151 592 59 "" $CBIn
+  SetCtlColors $CBIn ${C_TEXT} ${C_CARD}
+  ${NSD_OnClick} $CBIn OnPickAU
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 218 165 14 14 "" $CBRadioOuter
   SetCtlColors $CBRadioOuter ${C_STRONG} ${C_STRONG}
   ${NSD_OnClick} $CBRadioOuter OnPickAU
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 576 152 8 8 "" $CBRadioDot
-  SetCtlColors $CBRadioDot ${C_GROOVE} ${C_GROOVE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 219 166 12 12 "" $CBRadioIn
+  SetCtlColors $CBRadioIn ${C_CARD} ${C_CARD}
+  ${NSD_OnClick} $CBRadioIn OnPickAU
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 221 168 6 6 "" $CBRadioDot
+  SetCtlColors $CBRadioDot ${C_CARD} ${C_CARD}
   ${NSD_OnClick} $CBRadioDot OnPickAU
-  !insertmacro MKTEXT 598 146 262 22 ${STY_LM} "为所有用户安装" $0 $FntCard ${C_TEXT} ${C_CARD}
-  ${NSD_OnClick} $0 OnPickAU
-  !insertmacro MKTEXT 572 174 292 18 ${STY_LM} "需要管理员权限（会弹出 UAC）" $0 $FntSmall ${C_WARN} ${C_CARD}
-  ${NSD_OnClick} $0 OnPickAU
-  !insertmacro MKTEXT 572 196 292 48 ${STY_L} "安装到 C:\Program Files\Common Files\VST3\Netmusic，对本机所有账户可见。" $0 $FntSmall ${C_SUB} ${C_CARD}
-  ${NSD_OnClick} $0 OnPickAU
+  !insertmacro MKTEXT 243 163 360 18 ${STY_LM} "为所有用户安装" $CBTitle $FntBold13 ${C_TEXT} ${C_CARD}
+  ${NSD_OnClick} $CBTitle OnPickAU
+  !insertmacro MKTEXT 243 182 500 16 ${STY_LM} "写入 C:\Program Files\Common Files\VST3\Netmusic，所有系统用户可用" $CBDesc $FntSmall11 ${C_SUB} ${C_CARD}
+  ${NSD_OnClick} $CBDesc OnPickAU
+  !insertmacro MKTEXT 640 163 143 16 ${STY_LCR} "需管理员授权" $CBTag $FntSmall11 ${C_SUB} ${C_CARD}
+  ${NSD_OnClick} $CBTag OnPickAU
+  ; --- option row A (bottom): Current User ---
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 221 594 61 "" $CAFrame
+  SetCtlColors $CAFrame ${C_LINE} ${C_LINE}
+  ${NSD_OnClick} $CAFrame OnPickCU
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 222 592 59 "" $CAIn
+  SetCtlColors $CAIn ${C_TEXT} ${C_CARD}
+  ${NSD_OnClick} $CAIn OnPickCU
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 218 236 14 14 "" $CARadioOuter
+  SetCtlColors $CARadioOuter ${C_STRONG} ${C_STRONG}
+  ${NSD_OnClick} $CARadioOuter OnPickCU
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 219 237 12 12 "" $CARadioIn
+  SetCtlColors $CARadioIn ${C_CARD} ${C_CARD}
+  ${NSD_OnClick} $CARadioIn OnPickCU
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 221 239 6 6 "" $CARadioDot
+  SetCtlColors $CARadioDot ${C_CARD} ${C_CARD}
+  ${NSD_OnClick} $CARadioDot OnPickCU
+  !insertmacro MKTEXT 243 234 360 18 ${STY_LM} "仅当前用户安装（推荐）" $CATitle $FntBold13 ${C_TEXT} ${C_CARD}
+  ${NSD_OnClick} $CATitle OnPickCU
+  !insertmacro MKTEXT 243 253 500 16 ${STY_LM} "写入 %LOCALAPPDATA%\Programs\Common\VST3\Netmusic，全程不弹 UAC" $CADesc $FntSmall11 ${C_SUB} ${C_CARD}
+  ${NSD_OnClick} $CADesc OnPickCU
+  !insertmacro MKTEXT 640 234 143 16 ${STY_LCR} "免管理员" $CATag $FntSmall11 ${C_SUB} ${C_CARD}
+  ${NSD_OnClick} $CATag OnPickCU
+  !insertmacro MKTEXT 203 292 594 18 ${STY_L} "下一步可查看自动检测到的 FL Studio 路径与搜索路径登记选项。" $0 $FntSmall ${C_SUB} ${C_BG}
+  Call ShowInfoBeforeIfResearch
   Call UpdateModeCards
-  ; --- info panel ---
-  !insertmacro MKTEXT 204 264 300 22 ${STY_LM} "安装前说明" $0 $FntCard ${C_TEXT} ${C_BG}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 288 676 182 "" $0
-  SetCtlColors $0 ${C_LINE} ${C_LINE}
-  !insertmacro DipCreateClass EDIT ${STY_INFO} ${EX_NONE} 205 292 674 174 "" $InfoEdit
-  SetCtlColors $InfoEdit ${C_SUB} ${C_GROOVE}
-  SendMessage $InfoEdit ${WM_SETFONT} $FntSmall 1
-  SendMessage $InfoEdit 0x00D3 3 0x80008
-  ${NSD_SetText} $InfoEdit "$InfoBeforeText"
-  SendMessage $InfoEdit ${EM_SETREADONLY} 1 0
-  !insertmacro MKTEXT 204 478 676 18 ${STY_LE} "要点：免管理员模式只写当前账户；运行时数据固定在 %LOCALAPPDATA%\NetmusicVST 且卸载保留；FL 搜索路径可自动登记并精确回滚。" $0 $FntSmall ${C_DIM} ${C_BG}
   ; --- footer ---
-  !insertmacro MKFOOTER "提示：安装不会修改你的网易云登录状态、配置与缓存。"
-  !insertmacro MKSECBTN 636 512 100 34 "取消" $P1CancelOut $P1CancelIn $FntBtn
-  ${NSD_OnClick} $P1CancelOut OnP1Cancel
-  ${NSD_OnClick} $P1CancelIn OnP1Cancel
-  !insertmacro MKPRIBTN 748 512 132 34 "下一步  →" $P1Next $FntBtn
+  !insertmacro MKFOOT "免管理员模式全程不弹 UAC；管理员模式仅提权一次" $FootNote
+  !insertmacro MKPRIBTN 693 455 104 33 "下一步" $P1Next $FntBtn12B
   ${NSD_OnClick} $P1Next OnP1Next
+  !insertmacro MKDRAG ""
   Call FixZOrder
   nsDialogs::Show
 FunctionEnd
 
 Function P1Leave
+FunctionEnd
+
+Function ShowInfoBeforeIfResearch
+  ; Public builds hide the info box; only non-commercial-research builds show it.
+  StrCpy $R0 $InfoBeforeText
+  StrCpy $R1 "仅限非商业研究"
+  Call StrContains
+  ${If} $R2 != 1
+    Return
+  ${EndIf}
+  !insertmacro MKTEXT 203 322 594 17 ${STY_LM} "安装前说明" $0 $FntBold12 ${C_TEXT} ${C_BG}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 341 594 99 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreateClass EDIT ${STY_INFO} ${EX_NONE} 204 342 592 97 "" $InfoEdit
+  SetCtlColors $InfoEdit ${C_SUB} ${C_GROOVE}
+  SendMessage $InfoEdit ${WM_SETFONT} $FntSmall11 1
+  SendMessage $InfoEdit 0x00D3 3 0x000A000A
+  ${NSD_SetText} $InfoEdit "$InfoBeforeText"
+  SendMessage $InfoEdit ${EM_SETREADONLY} 1 0
 FunctionEnd
 
 Function OnPickCU
@@ -2536,6 +2742,7 @@ Function P2Create
   StrCpy $HPage ""
   StrCpy $DirEdit ""
   StrCpy $P2Error ""
+  StrCpy $ModeTag ""
   nsDialogs::Create 1018
   Pop $HPage
   ${If} $HPage == error
@@ -2543,58 +2750,92 @@ Function P2Create
   ${EndIf}
   SetCtlColors $HPage ${C_TEXT} ${C_BG}
   !insertmacro FillClient $HPage
+  !insertmacro MKTOPBAR "" "安装程序"
   Call BuildRail
-  !insertmacro MKKICK "STEP 02 / 04"
-  !insertmacro MKTEXT 204 44 600 32 ${STY_L} "目录与扫描" $0 $FntTitle ${C_TEXT} ${C_BG}
-  !insertmacro MKTEXT 204 84 676 20 ${STY_LE} "确认安装目录，并选择是否让安装器自动登记 FL Studio 的 VST3 搜索路径。" $0 $FntBody ${C_SUB} ${C_BG}
-  StrCpy $ModeSummary "安装模式：仅当前用户（免管理员）"
-  ${If} $InstallModeSel == 1
-    StrCpy $ModeSummary "安装模式：为所有用户（需要管理员权限）"
-  ${EndIf}
-  !insertmacro MKTEXT 204 108 460 20 ${STY_LM} "$ModeSummary" $0 $FntBody ${C_ACCENT} ${C_BG}
-  !insertmacro MKTEXT 204 132 300 18 ${STY_LM} "安装目录" $0 $FntSmall ${C_SUB} ${C_BG}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 151 528 34 "" $0
+  Call SetModeTagText
+  !insertmacro MKKICK "02 // TARGET & SEARCH PATH"
+  !insertmacro MKMODETAG
+  !insertmacro MKTEXT 203 90 594 25 ${STY_L} "安装位置与宿主扫描" $0 $FntH18 ${C_TEXT} ${C_BG}
+  !insertmacro MKTEXT 203 118 594 18 ${STY_L} "安装目录直接包含 Netmusic.vst3 文件夹，不会额外多套一层目录。" $0 $FntSmall ${C_SUB} ${C_BG}
+  ; --- mode bar ---
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 150 594 40 "" $0
   SetCtlColors $0 ${C_LINE} ${C_LINE}
-  !insertmacro DipCreateClass EDIT ${STY_EDIT} ${EX_NONE} 205 152 526 32 "" $DirEdit
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 151 592 38 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_CARD}
+  StrCpy $ModeSummary "仅当前用户（免管理员）"
+  ${If} $InstallModeSel == 1
+    StrCpy $ModeSummary "为所有用户（需管理员）"
+  ${EndIf}
+  !insertmacro MKTEXT 216 161 60 18 ${STY_LM} "安装模式：" $0 $FntSmall ${C_SUB} ${C_CARD}
+  !insertmacro MKTEXT 276 161 320 18 ${STY_LM} "$ModeSummary" $0 $FntBold12 ${C_TEXT} ${C_CARD}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 742 159 42 22 "" $P2ModeBtnOut
+  SetCtlColors $P2ModeBtnOut ${C_STRONG} ${C_STRONG}
+  ${NSD_OnClick} $P2ModeBtnOut OnP2ChangeMode
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 743 160 40 20 "" $P2ModeBtnIn
+  SetCtlColors $P2ModeBtnIn ${C_TEXT} ${C_BG}
+  SendMessage $P2ModeBtnIn ${WM_SETFONT} $FntSmall11 1
+  ${NSD_SetText} $P2ModeBtnIn "更改"
+  ${NSD_OnClick} $P2ModeBtnIn OnP2ChangeMode
+  ; --- dir label row ---
+  !insertmacro MKTEXT 203 202 120 18 ${STY_LM} "安装目录" $0 $FntBold12 ${C_TEXT} ${C_BG}
+  !insertmacro MKTEXT 600 202 197 17 ${STY_LCR} "直接存放 Netmusic.vst3" $0 $FntSmall11 ${C_DIM} ${C_BG}
+  ; --- dir input row ---
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 226 520 34 "" $0
+  SetCtlColors $0 ${C_STRONG} ${C_STRONG}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 227 518 32 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_GROOVE}
+  !insertmacro DipCreateClass EDIT ${STY_EDITNB} ${EX_NONE} 213 231 502 24 "" $DirEdit
   SetCtlColors $DirEdit ${C_TEXT} ${C_GROOVE}
-  SendMessage $DirEdit ${WM_SETFONT} $FntBody 1
-  SendMessage $DirEdit 0x00D3 3 0x60006
+  SendMessage $DirEdit ${WM_SETFONT} $FntCns11 1
+  SendMessage $DirEdit 0x00D3 3 0x00000000
   Call ComputeAutoDir
   ${If} $DirUserEdited != 1
     StrCpy $DirChosen $DirAutoValue
   ${EndIf}
   ${NSD_SetText} $DirEdit "$DirChosen"
   ${NSD_OnNotify} $DirEdit OnP2Change
-  !insertmacro MKSECBTN 748 151 132 32 "浏览…" $P2BrowseOut $P2BrowseIn $FntBtn
+  !insertmacro MKSECBTN 731 226 66 34 "浏览…" $P2BrowseOut $P2BrowseIn $FntBtn12S
   ${NSD_OnClick} $P2BrowseOut OnP2Browse
   ${NSD_OnClick} $P2BrowseIn OnP2Browse
   ; --- FL card ---
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 196 676 150 "" $0
-  SetCtlColors $0 ${C_CARD} ${C_CARD}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 274 594 152 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 275 592 150 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_CARD}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 311 592 1 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 368 592 1 "" $0
+  SetCtlColors $0 ${C_LINE2} ${C_LINE2}
   ${If} $FlDetected == 1
-    !insertmacro DipCreate ${STY_L} ${EX_NONE} 220 214 10 10 "" $FlLed
+    !insertmacro DipCreate ${STY_L} ${EX_NONE} 216 290 6 6 "" $FlLed
     SetCtlColors $FlLed ${C_OK} ${C_OK}
     StrCpy $R0 "已检测到 FL Studio"
   ${Else}
-    !insertmacro DipCreate ${STY_L} ${EX_NONE} 220 214 10 10 "" $FlLed
+    !insertmacro DipCreate ${STY_L} ${EX_NONE} 216 290 6 6 "" $FlLed
     SetCtlColors $FlLed ${C_DIM} ${C_DIM}
     StrCpy $R0 "未检测到 FL Studio（仍可安装，稍后可在 FL 中手动添加搜索路径）"
   ${EndIf}
-  !insertmacro MKTEXT 238 208 620 18 ${STY_L} "$R0" $FlLedText $FntCard ${C_TEXT} ${C_CARD}
-  !insertmacro MKTEXT 220 230 640 16 ${STY_LE} "$FlPathDisplay" $FlPathText $FntSmall ${C_DIM} ${C_CARD}
-  !insertmacro MKCHECK 220 254 "自动登记 FL Studio VST3 搜索路径（plugclass=7，卸载精确回滚）" 620 $CkFlBox $CkFlIn $CkFlText $FntBody
+  !insertmacro MKTEXT 230 283 200 18 ${STY_LM} "$R0" $FlLedText $FntBold12 ${C_TEXT} ${C_CARD}
+!insertmacro MKTEXT 440 283 345 18 ${STY_LCR} "$FlPathDisplay" $FlPathText $FntCns11 ${C_SUB} ${C_CARD}
+  ; --- row 1: FL VST3 search path ---
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 312 592 56 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_CARD}
+  ${NSD_OnClick} $0 OnToggleFl
+  !insertmacro MKCHECK 216 324 "自动登记 FL VST3 搜索路径（推荐）" 530 $CkFlBox $CkFlIn $CkFlText $FntBold12
+  ${NSD_OnClick} $CkFlBox OnToggleFl
+  ${NSD_OnClick} $CkFlIn OnToggleFl
+  ${NSD_OnClick} $CkFlText OnToggleFl
+  !insertmacro MKTEXT 240 342 530 16 ${STY_LM} "写入 plugclass=7，免去手动改注册表；卸载时自动还原该槽位" $0 $FntSmall11 ${C_SUB} ${C_CARD}
+  ${NSD_OnClick} $0 OnToggleFl
   StrCpy $R0 $CkFlBox
   StrCpy $R1 $CkFlIn
   StrCpy $R2 $DoFlPath
   Call UpdateCheckBox
-  ${NSD_OnClick} $CkFlBox OnToggleFl
-  ${NSD_OnClick} $CkFlIn OnToggleFl
-  ${NSD_OnClick} $CkFlText OnToggleFl
-  !insertmacro MKCHECK 220 282 "自动覆盖升级旧版本（保留用户文件与配置）" 620 $CkMigBox $CkMigIn $CkMigText $FntBody
-  StrCpy $R0 $CkMigBox
-  StrCpy $R1 $CkMigIn
-  StrCpy $R2 $MigrateOldEnabled
-  Call UpdateCheckBox
+  ; --- row 2: migrate old version ---
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 369 592 56 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_CARD}
+  ${NSD_OnClick} $0 OnToggleMig
+  !insertmacro MKCHECK 216 381 "自动覆盖升级旧版本" 530 $CkMigBox $CkMigIn $CkMigText $FntBold12
   ${NSD_OnClick} $CkMigBox OnToggleMig
   ${NSD_OnClick} $CkMigIn OnToggleMig
   ${NSD_OnClick} $CkMigText OnToggleMig
@@ -2610,26 +2851,33 @@ Function P2Create
       StrCpy $MigrateSubText $MigrateSubText 93
       StrCpy $MigrateSubText "$MigrateSubText..."
     ${EndIf}
+  ${Else}
+    StrCpy $MigrateSubText "未检测到已安装旧版本，本次为全新安装"
   ${EndIf}
-  !insertmacro MKTEXT 220 308 640 16 ${STY_LE} "$MigrateSubText" $0 $FntSmall ${C_DIM} ${C_CARD}
-  StrCpy $R0 ""
-  ${If} $FlRunning == 1
-    StrCpy $R0 "检测到 FL Studio 正在运行：安装不会结束它，请安装完成后重启 FL 并重新扫描。"
-  ${EndIf}
-  !insertmacro MKTEXT 220 326 640 16 ${STY_L} "$R0" $FlRunWarn $FntSmall ${C_WARN} ${C_CARD}
+  !insertmacro MKTEXT 240 399 530 16 ${STY_LM} "$MigrateSubText" $0 $FntSmall11 ${C_SUB} ${C_CARD}
+  ${NSD_OnClick} $0 OnToggleMig
+  StrCpy $R0 $CkMigBox
+  StrCpy $R1 $CkMigIn
+  StrCpy $R2 $MigrateOldEnabled
+  Call UpdateCheckBox
   ${If} $DirInvalid == 1
   ${AndIf} $P2ErrorText == ""
     StrCpy $P2ErrorText "安装目录不能是盘符根目录，请输入子目录（例如 D:\VST3\Netmusic）。"
   ${EndIf}
-  !insertmacro MKTEXT 204 356 676 18 ${STY_LE} "$P2ErrorText" $P2Error $FntSmall ${C_ERR} ${C_BG}
-  !insertmacro MKTEXT 204 378 676 16 ${STY_L} "运行时数据（config.json、cache、logs、updates）固定写入 %LOCALAPPDATA%\NetmusicVST，卸载时保留。" $0 $FntSmall ${C_DIM} ${C_BG}
+  !insertmacro MKTEXT 203 261 594 12 ${STY_LME} "$P2ErrorText" $P2Error $FntErr10 ${C_ERR} ${C_BG}
   ; --- footer ---
-  !insertmacro MKFOOTER "安装目录即直接包含 Netmusic.vst3 文件夹的那个目录；/DIR 指定的目录原样使用。"
-  !insertmacro MKSECBTN 624 512 100 34 "上一步" $P2BackOut $P2BackIn $FntBtn
+  !insertmacro MKFOOT "安装目录即 Netmusic.vst3 的直接父目录" $FootNote
+  ${If} $FlRunning == 1
+    StrCpy $FlRunWarn $FootNote
+    SetCtlColors $FootNote ${C_WARN} ${C_RAIL}
+    ${NSD_SetText} $FootNote "检测到 FL Studio 正在运行：安装不会结束它，请安装完成后重启 FL 并重新扫描。"
+  ${EndIf}
+  !insertmacro MKSECBTN 619 455 66 33 "上一步" $P2BackOut $P2BackIn $FntBtn12S
   ${NSD_OnClick} $P2BackOut OnP2Back
   ${NSD_OnClick} $P2BackIn OnP2Back
-  !insertmacro MKPRIBTN 736 512 144 34 "立即安装  →" $P2Install $FntBtn
+  !insertmacro MKPRIBTN 693 455 104 33 "立即安装" $P2Install $FntBtn12B
   ${NSD_OnClick} $P2Install OnP2Install
+  !insertmacro MKDRAG ""
   Call FixZOrder
   nsDialogs::Show
 FunctionEnd
@@ -2640,6 +2888,12 @@ FunctionEnd
 Function OnP2Change
   Pop $0
   StrCpy $DirUserEdited 1
+FunctionEnd
+
+Function OnP2ChangeMode
+  Pop $0
+  ; wizard Back button id is 3 (NSIS internal child control id)
+  SendMessage $HWNDPARENT ${WM_COMMAND} 3 0
 FunctionEnd
 
 Function OnP2Browse
@@ -2742,6 +2996,15 @@ Function P3Create
   StrCpy $P3Stage ""
   StrCpy $P3Fill ""
   StrCpy $P3Err ""
+  StrCpy $P3Tag1 ""
+  StrCpy $P3Tag2 ""
+  StrCpy $P3Tag3 ""
+  StrCpy $P3Tag4 ""
+  StrCpy $P3Note1 ""
+  StrCpy $P3Note2 ""
+  StrCpy $P3Note3 ""
+  StrCpy $P3Note4 ""
+  StrCpy $ModeTag ""
   nsDialogs::Create 1018
   Pop $HPage
   ${If} $HPage == error
@@ -2749,29 +3012,48 @@ Function P3Create
   ${EndIf}
   SetCtlColors $HPage ${C_TEXT} ${C_BG}
   !insertmacro FillClient $HPage
+  !insertmacro MKTOPBAR "" "安装程序"
   Call BuildRail
-  !insertmacro MKKICK "STEP 03 / 04"
-  !insertmacro MKTEXT 204 44 480 32 ${STY_L} "正在写入" $0 $FntTitle ${C_TEXT} ${C_BG}
-  !insertmacro MKTEXT 204 100 560 22 ${STY_L} "准备安装…" $P3Stage $FntBody ${C_TEXT} ${C_BG}
-  !insertmacro MKTEXT 700 40 180 48 ${STY_LCR} "0%" $P3Pct $FntPct ${C_ACCENT} ${C_BG}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 136 672 6 "" $P3Track
-  SetCtlColors $P3Track ${C_GROOVE} ${C_GROOVE}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 136 4 6 "" $P3Fill
+  Call SetModeTagText
+  !insertmacro MKKICK "03 // WRITING FILES"
+  !insertmacro MKMODETAG
+  !insertmacro MKTEXT 203 90 594 25 ${STY_L} "正在写入插件" $0 $FntH18 ${C_TEXT} ${C_BG}
+  !insertmacro MKTEXT 203 118 594 18 ${STY_LM} "正在复制自包含插件文件，请稍候…" $P3Stage $FntSmall ${C_SUB} ${C_BG}
+  !insertmacro MKTEXT 203 166 46 22 ${STY_LM} "正在复制" $0 $FntSmall ${C_SUB} ${C_BG}
+  !insertmacro MKTEXT 255 166 340 22 ${STY_LM} "beat_this_small0.onnx" $0 $FntCns12 ${C_SUB} ${C_BG}
+!insertmacro MKTEXT 637 146 160 44 ${STY_LCR} "0%" $P3Pct $FntPct36 ${C_TEXT} ${C_BG}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 200 594 4 "" $P3Track
+  SetCtlColors $P3Track ${C_ACTIVE} ${C_ACTIVE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 200 4 4 "" $P3Fill
   SetCtlColors $P3Fill ${C_ACCENT} ${C_ACCENT}
-  !insertmacro MKTEXT 204 176 44 20 ${STY_L} "[--]" $P3Tag1 $FntSmall ${C_DIM} ${C_BG}
-  !insertmacro MKTEXT 252 174 624 22 ${STY_L} "清理旧版与历史残留" $P3Text1 $FntBody ${C_SUB} ${C_BG}
-  !insertmacro MKTEXT 204 212 44 20 ${STY_L} "[--]" $P3Tag2 $FntSmall ${C_DIM} ${C_BG}
-  !insertmacro MKTEXT 252 210 624 22 ${STY_L} "写入插件、运行库、模型与许可" $P3Text2 $FntBody ${C_SUB} ${C_BG}
-  !insertmacro MKTEXT 204 248 44 20 ${STY_L} "[--]" $P3Tag3 $FntSmall ${C_DIM} ${C_BG}
-  !insertmacro MKTEXT 252 246 624 22 ${STY_L} "写入卸载信息与元数据" $P3Text3 $FntBody ${C_SUB} ${C_BG}
-  !insertmacro MKTEXT 204 284 44 20 ${STY_L} "[--]" $P3Tag4 $FntSmall ${C_DIM} ${C_BG}
-  !insertmacro MKTEXT 252 282 624 22 ${STY_L} "登记 FL Studio VST3 搜索路径" $P3Text4 $FntBody ${C_SUB} ${C_BG}
-  !insertmacro MKTEXT 204 330 676 40 ${STY_L} "" $P3Err $FntSmall ${C_ERR} ${C_BG}
-  !insertmacro MKFOOTER "安装过程中请不要关闭窗口；写入完成后会自动进入安装完成页。"
-  !insertmacro MKPRIBTN 764 512 116 34 "请稍候…" $P3Close $FntBtn
-  System::Call 'user32::ShowWindow(p $P3Close, i 0)'
+  ; --- log card ---
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 218 594 127 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 219 592 125 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_CARD}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 249 592 1 "" $0
+  SetCtlColors $0 ${C_DIV2} ${C_DIV2}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 281 592 1 "" $0
+  SetCtlColors $0 ${C_DIV2} ${C_DIV2}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 312 592 1 "" $0
+  SetCtlColors $0 ${C_DIV2} ${C_DIV2}
+  !insertmacro MKTEXT 215 226 34 17 ${STY_LM} "[--]" $P3Tag1 $FntCns11 ${C_DIM} ${C_CARD}
+  !insertmacro MKTEXT 259 226 400 17 ${STY_LME} "卸载旧版本 ${T_APP_VERSION} 并清理旧卸载项" $P3Text1 $FntSmall11 ${C_SUB} ${C_CARD}
+  !insertmacro MKTEXT 620 226 165 17 ${STY_LCR} "Inno → NSIS" $P3Note1 $FntSmall11 ${C_DIM} ${C_CARD}
+  !insertmacro MKTEXT 215 257 34 17 ${STY_LM} "[--]" $P3Tag2 $FntCns11 ${C_DIM} ${C_CARD}
+  !insertmacro MKTEXT 259 257 400 17 ${STY_LME} "写入插件主体与 onnxruntime.dll" $P3Text2 $FntSmall11 ${C_SUB} ${C_CARD}
+  !insertmacro MKTEXT 620 257 165 17 ${STY_LCR} "bundle 自包含" $P3Note2 $FntSmall11 ${C_DIM} ${C_CARD}
+  !insertmacro MKTEXT 215 289 34 17 ${STY_LM} "[--]" $P3Tag3 $FntCns11 ${C_DIM} ${C_CARD}
+  !insertmacro MKTEXT 259 289 400 17 ${STY_LME} "复制本地分析模型与许可文件" $P3Text3 $FntSmall11 ${C_SUB} ${C_CARD}
+  !insertmacro MKTEXT 620 289 165 17 ${STY_LCR} "Contents\Resources" $P3Note3 $FntCns11 ${C_DIM} ${C_CARD}
+  !insertmacro MKTEXT 215 320 34 17 ${STY_LM} "[--]" $P3Tag4 $FntCns11 ${C_DIM} ${C_CARD}
+  !insertmacro MKTEXT 259 320 400 17 ${STY_LME} "登记 FL VST3 搜索路径（plugclass=7）" $P3Text4 $FntSmall11 ${C_SUB} ${C_CARD}
+  !insertmacro MKTEXT 620 320 165 17 ${STY_LCR} "HKCU · 可回滚" $P3Note4 $FntSmall11 ${C_DIM} ${C_CARD}
+  !insertmacro MKFOOT "安装期间请保持 FL Studio 关闭" $FootNote
+  !insertmacro MKDISBTN 693 455 104 33 "正在安装…" $P3Close $FntBtn12B
   StrCpy $StageText ""
   StrCpy $P3Started 0
+  !insertmacro MKDRAG ""
   ${NSD_CreateTimer} P3Tick 90
   Call FixZOrder
   nsDialogs::Show
@@ -2804,6 +3086,8 @@ Function P4Create
   StrCpy $RailActive 4
   StrCpy $HPage ""
   StrCpy $P4CkBox ""
+  StrCpy $P4Ready ""
+  StrCpy $ModeTag ""
   nsDialogs::Create 1018
   Pop $HPage
   ${If} $HPage == error
@@ -2811,66 +3095,77 @@ Function P4Create
   ${EndIf}
   SetCtlColors $HPage ${C_TEXT} ${C_BG}
   !insertmacro FillClient $HPage
+  !insertmacro MKTOPBAR "" "安装程序"
   Call BuildRail
+  Call SetModeTagText
+  !insertmacro MKKICK "04 // READY TO USE"
+  !insertmacro MKMODETAG
   ${If} $InstallFailed == 1
-    !insertmacro MKKICK "STEP 04 / 04"
-    !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 48 12 12 "" $P4Led
+    !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 93 6 6 "" $P4Led
     SetCtlColors $P4Led ${C_ERR} ${C_ERR}
-    !insertmacro MKTEXT 226 42 620 32 ${STY_L} "安装未完成" $P4Title $FntTitle ${C_TEXT} ${C_BG}
-    !insertmacro MKTEXT 204 92 676 44 ${STY_L} "$InstallErrText" $P4Sub $FntBody ${C_ERR} ${C_BG}
-    !insertmacro MKTEXT 204 148 676 60 ${STY_L} "未写入的载荷不会残留；若目录中存在旧版，请先处理占用文件或权限问题后重新运行安装程序。可在 %LOCALAPPDATA%\NetmusicVST 中查看运行日志。" $0 $FntSmall ${C_SUB} ${C_BG}
-    !insertmacro MKFOOTER "安装失败：请关闭占用文件的程序（例如 FL Studio）后重试。"
-    !insertmacro MKPRIBTN 764 512 116 34 "关闭" $P4Finish $FntBtn
+    !insertmacro MKTEXT 217 88 120 17 ${STY_LM} "ERROR" $P4Ready $FntCns11B ${C_ERR} ${C_BG}
+    !insertmacro MKTEXT 203 112 594 25 ${STY_L} "安装未完成" $P4Title $FntH18 ${C_TEXT} ${C_BG}
+    !insertmacro MKTEXT 203 140 594 40 ${STY_L} "$InstallErrText" $P4Sub $FntSmall ${C_ERR} ${C_BG}
+    !insertmacro MKTEXT 203 190 594 50 ${STY_L} "未写入的载荷不会残留；若目录中存在旧版，请先处理占用文件或权限问题后重新运行安装程序。可在 %LOCALAPPDATA%\NetmusicVST 中查看运行日志。" $0 $FntSmall11 ${C_SUB} ${C_BG}
+    !insertmacro MKFOOT "安装失败：请关闭占用文件的程序（例如 FL Studio）后重试。" $FootNote
+    !insertmacro MKPRIBTN 693 455 104 33 "关闭" $P4Finish $FntBtn12B
     ${NSD_OnClick} $P4Finish OnP4CloseError
-  Call FixZOrder
+    !insertmacro MKDRAG ""
+    Call FixZOrder
     nsDialogs::Show
     Return
   ${EndIf}
-  !insertmacro MKKICK "STEP 04 / 04"
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 48 12 12 "" $P4Led
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 93 6 6 "" $P4Led
   SetCtlColors $P4Led ${C_OK} ${C_OK}
-  !insertmacro MKTEXT 226 42 620 32 ${STY_L} "安装完成" $P4Title $FntTitle ${C_TEXT} ${C_BG}
-  !insertmacro MKTEXT 204 88 676 20 ${STY_LE} "Netmusic VST3 v${T_APP_VERSION} 已安装完成，重新扫描后即可在 FL Studio 中使用。" $P4Sub $FntBody ${C_SUB} ${C_BG}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 120 676 164 "" $0
-  SetCtlColors $0 ${C_CARD} ${C_CARD}
-  !insertmacro MKTEXT 220 136 120 18 ${STY_L} "安装目录" $0 $FntSmall ${C_DIM} ${C_CARD}
-  !insertmacro MKTEXT 344 134 520 22 ${STY_LE} "$INSTDIR" $P4ValDir $FntBody ${C_TEXT} ${C_CARD}
+  !insertmacro MKTEXT 217 88 120 17 ${STY_LM} "READY" $P4Ready $FntCns11B ${C_OK} ${C_BG}
+  !insertmacro MKTEXT 203 112 594 25 ${STY_L} "安装完成" $P4Title $FntH18 ${C_TEXT} ${C_BG}
+  !insertmacro MKTEXT 203 140 594 18 ${STY_L} "插件、模型与运行库已全部就位；打开 FL 后点击 Find more plugins 即可扫描到。" $P4Sub $FntSmall ${C_SUB} ${C_BG}
+  ; --- KV card ---
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 172 594 106 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 173 592 104 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_CARD}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 207 592 1 "" $0
+  SetCtlColors $0 ${C_LINE2} ${C_LINE2}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 242 592 1 "" $0
+  SetCtlColors $0 ${C_LINE2} ${C_LINE2}
+  !insertmacro MKTEXT 216 181 120 18 ${STY_LM} "安装目录" $0 $FntSmall ${C_SUB} ${C_CARD}
+  !insertmacro MKTEXT 300 182 484 18 ${STY_LCR} "$INSTDIR" $P4ValDir $FntCns11 ${C_TEXT} ${C_CARD}
+  !insertmacro MKTEXT 216 216 140 18 ${STY_LM} "FL 搜索路径" $0 $FntSmall ${C_SUB} ${C_CARD}
   StrCpy $R0 "未开启（/NOFLPATH=1 或已取消勾选）"
   ${If} $FlFinalMode != 0
     StrCpy $R0 "$FlResultText（槽位 $FlFinalSlot · plugclass=7）"
   ${EndIf}
-  !insertmacro MKTEXT 220 166 120 18 ${STY_L} "FL 搜索路径" $0 $FntSmall ${C_DIM} ${C_CARD}
-  !insertmacro MKTEXT 344 164 520 22 ${STY_LE} "$R0" $P4ValFl $FntBody ${C_TEXT} ${C_CARD}
-  !insertmacro MKTEXT 220 196 120 18 ${STY_L} "旧版本处理" $0 $FntSmall ${C_DIM} ${C_CARD}
-  !insertmacro MKTEXT 344 194 520 22 ${STY_LE} "$OldResultText" $P4ValOld $FntBody ${C_TEXT} ${C_CARD}
-  !insertmacro MKTEXT 220 226 120 18 ${STY_L} "运行时数据" $0 $FntSmall ${C_DIM} ${C_CARD}
-  !insertmacro MKTEXT 344 224 520 22 ${STY_LE} "%LOCALAPPDATA%\NetmusicVST（配置、缓存与日志，卸载时保留）" $P4ValData $FntBody ${C_TEXT} ${C_CARD}
-  !insertmacro MKTEXT 220 256 648 18 ${STY_LE} "卸载入口：Windows「设置 → 应用 → 安装的应用」中的 Netmusic VST3，或安装目录下的 Uninstall.exe。" $0 $FntSmall ${C_DIM} ${C_CARD}
-  ; optional "launch FL Studio" checkbox (only when FL is detected)
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 298 676 48 "" $0
-  SetCtlColors $0 ${C_CARD} ${C_CARD}
-  !insertmacro MKCHECK 220 313 "完成后启动 FL Studio" 400 $P4CkBox $P4CkIn $P4CkText $FntBody
+  !insertmacro MKTEXT 300 216 484 18 ${STY_LCR} "$R0" $P4ValFl $FntSmall ${C_TEXT} ${C_CARD}
+  !insertmacro MKTEXT 216 251 140 18 ${STY_LM} "旧版处理" $0 $FntSmall ${C_SUB} ${C_CARD}
+  !insertmacro MKTEXT 300 251 484 18 ${STY_LCR} "$OldResultText" $P4ValOld $FntSmall ${C_TEXT} ${C_CARD}
+  ; --- launch FL checkbox row ---
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 290 594 40 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 291 592 38 "" $P4CkRow
+  SetCtlColors $P4CkRow ${C_TEXT} ${C_CARD}
+  !insertmacro MKCHECK 216 303 "完成后启动 FL Studio" 530 $P4CkBox $P4CkIn $P4CkText $FntBold12
   StrCpy $LaunchFlAfter 0
   ${If} $FlDetected == 1
-    StrCpy $R0 $P4CkBox
-    StrCpy $R1 $P4CkIn
-    StrCpy $R2 0
-    Call UpdateCheckBox
+    StrCpy $LaunchFlAfter 1
+    ${NSD_OnClick} $P4CkRow OnToggleRunFl
     ${NSD_OnClick} $P4CkBox OnToggleRunFl
     ${NSD_OnClick} $P4CkIn OnToggleRunFl
     ${NSD_OnClick} $P4CkText OnToggleRunFl
+    StrCpy $R0 $P4CkBox
+    StrCpy $R1 $P4CkIn
+    StrCpy $R2 1
+    Call UpdateCheckBox
   ${Else}
     SetCtlColors $P4CkBox ${C_STRONG} ${C_STRONG}
     SetCtlColors $P4CkIn ${C_DIM} ${C_GROOVE}
     SetCtlColors $P4CkText ${C_DIM} ${C_CARD}
     ${NSD_SetText} $P4CkText "完成后启动 FL Studio（未检测到 FL Studio）"
   ${EndIf}
-  !insertmacro MKFOOTER "感谢使用 Netmusic VST3；如需卸载，可在「应用和功能」中运行卸载程序。"
-  !insertmacro MKSECBTN 612 512 136 34 "打开安装目录" $P4OpenOut $P4OpenIn $FntBtn
-  ${NSD_OnClick} $P4OpenOut OnP4OpenDir
-  ${NSD_OnClick} $P4OpenIn OnP4OpenDir
-  !insertmacro MKPRIBTN 760 512 120 34 "完成" $P4Finish $FntBtn
+  !insertmacro MKFOOT "登录配置与缓存独立保存在数据目录，不被卸载清除" $FootNote
+  !insertmacro MKPRIBTN 693 455 104 33 "完成" $P4Finish $FntBtn12B
   ${NSD_OnClick} $P4Finish OnP4Finish
+  !insertmacro MKDRAG ""
   Call FixZOrder
   nsDialogs::Show
 FunctionEnd
@@ -2880,6 +3175,9 @@ FunctionEnd
 
 Function OnToggleRunFl
   Pop $0
+  ${If} $FlDetected != 1
+    Return
+  ${EndIf}
   ${If} $LaunchFlAfter == 1
     StrCpy $LaunchFlAfter 0
   ${Else}
@@ -2915,6 +3213,29 @@ Function OnP4CloseError
   StrCpy $0 "event=close-error exitcode=5"
   Call LogLine
   SetErrorLevel 5
+  SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
+FunctionEnd
+
+Function OnTbClose
+  Pop $0
+  ; files are being written on page 03: closing is not allowed there
+  ${If} $CurPage == 3
+    Return
+  ${EndIf}
+  ${If} $CurPage == 4
+    ${If} $InstallFailed == 1
+      StrCpy $0 "event=close-error exitcode=5"
+      Call LogLine
+      SetErrorLevel 5
+      SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
+      Return
+    ${EndIf}
+    ; successful finish: closing via the top-bar X never launches FL Studio and exits 0
+    SetErrorLevel 0
+    SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
+    Return
+  ${EndIf}
+  SetErrorLevel 1223
   SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
 FunctionEnd
 
@@ -2963,6 +3284,7 @@ SectionEnd
 !insertmacro GEN_FIXZORDER "un."
 !insertmacro GEN_MKFONTS "un."
 !insertmacro GEN_BUILDRAIL "un."
+!insertmacro GEN_DRAG "un."
 !insertmacro GEN_GUIINIT "un."
 
 UninstPage custom un.U1Create un.U1Leave
@@ -3100,14 +3422,14 @@ Function un.UiSetUnProgress
     Return
   ${EndIf}
   ${If} $U2Fill != ""
-    IntOp $R2 672 * $Dpi
+    IntOp $R2 594 * $Dpi
     IntOp $R2 $R2 / 96
     IntOp $R3 $R2 * $0
     IntOp $R3 $R3 / 100
-    ${If} $R3 < 4
-      StrCpy $R3 4
+    ${If} $R3 < 1
+      StrCpy $R3 1
     ${EndIf}
-    IntOp $R4 6 * $Dpi
+    IntOp $R4 4 * $Dpi
     IntOp $R4 $R4 / 96
     System::Call 'user32::SetWindowPos(p $U2Fill, p 0, i 0, i 0, i $R3, i $R4, i 0x0016)'
   ${EndIf}
@@ -3221,6 +3543,7 @@ Function un.U1Create
   StrCpy $RailActive 1
   StrCpy $HPage ""
   StrCpy $U1Confirm ""
+  StrCpy $ModeTag ""
   nsDialogs::Create 1018
   Pop $HPage
   ${If} $HPage == error
@@ -3228,22 +3551,33 @@ Function un.U1Create
   ${EndIf}
   SetCtlColors $HPage ${C_TEXT} ${C_BG}
   !insertmacro FillClient $HPage
+  !insertmacro MKTOPBAR "un." "卸载程序"
   Call un.BuildRail
-  !insertmacro MKKICK "UNINSTALL / 01"
-  !insertmacro MKTEXT 204 44 600 32 ${STY_L} "卸载 Netmusic VST3" $U1Title $FntTitle ${C_TEXT} ${C_BG}
-  !insertmacro MKTEXT 204 86 676 36 ${STY_L} "将移除以下安装目录中的程序文件，并回滚本安装登记的 FL Studio 搜索路径；随后可从「应用和功能」列表中移除本程序。" $U1Sub $FntBody ${C_SUB} ${C_BG}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 130 676 46 "" $0
+  StrCpy $ModeTagText "MODE: CURRENT USER"
+  ${If} $UseHklm == 1
+    StrCpy $ModeTagText "MODE: ALL USERS"
+  ${EndIf}
+  !insertmacro MKKICK "UNINSTALL // CONFIRM"
+  !insertmacro MKMODETAG
+  !insertmacro MKTEXT 203 90 594 25 ${STY_L} "卸载 Netmusic VST3" $U1Title $FntH18 ${C_TEXT} ${C_BG}
+  !insertmacro MKTEXT 203 118 594 36 ${STY_L} "将移除以下安装目录中的程序文件，并回滚本安装登记的 FL Studio 搜索路径；随后可从「应用和功能」列表中移除本程序。" $U1Sub $FntSmall ${C_SUB} ${C_BG}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 172 594 106 "" $0
   SetCtlColors $0 ${C_LINE} ${C_LINE}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 205 131 674 44 "" $0
-  SetCtlColors $0 ${C_GROOVE} ${C_GROOVE}
-  !insertmacro MKTEXT 220 142 640 22 ${STY_LE} "$INSTDIR" $U1Dir $FntBody ${C_TEXT} ${C_GROOVE}
-  !insertmacro MKTEXT 204 192 676 64 ${STY_L} "您的设置、网易云登录状态（config.json）、缓存（cache）、日志（logs）与更新下载缓存（updates）都保存在 %LOCALAPPDATA%\NetmusicVST，卸载不会删除它们；安装目录中您自己添加的文件与子目录也会保留。" $U1Note $FntBody ${C_SUB} ${C_BG}
-  !insertmacro MKFOOTER "卸载只删除本安装写入的文件，不会删除用户数据目录。"
-  !insertmacro MKSECBTN 620 512 124 34 "取消" $U1CancelOut $U1CancelIn $FntBtn
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 173 592 104 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_CARD}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 207 592 1 "" $0
+  SetCtlColors $0 ${C_LINE2} ${C_LINE2}
+  !insertmacro MKTEXT 216 181 120 18 ${STY_LM} "安装目录" $0 $FntSmall ${C_SUB} ${C_CARD}
+!insertmacro MKTEXT 360 181 423 18 ${STY_LCR} "$INSTDIR" $U1Dir $FntCns11 ${C_TEXT} ${C_CARD}
+  !insertmacro MKTEXT 216 216 120 18 ${STY_LM} "数据保留" $0 $FntSmall ${C_SUB} ${C_CARD}
+  !insertmacro MKTEXT 216 241 564 30 ${STY_L} "您的设置、网易云登录状态（config.json）、缓存（cache）、日志（logs）与更新下载缓存（updates）都保存在 %LOCALAPPDATA%\NetmusicVST，卸载不会删除它们；安装目录中您自己添加的文件与子目录也会保留。" $U1Note $FntSmall11 ${C_SUB} ${C_CARD}
+  !insertmacro MKFOOT "卸载只删除本安装写入的文件，不会删除用户数据目录。" $FootNote
+  !insertmacro MKSECBTN 619 455 66 33 "取消" $U1CancelOut $U1CancelIn $FntBtn12S
   ${NSD_OnClick} $U1CancelOut un.OnU1Cancel
   ${NSD_OnClick} $U1CancelIn un.OnU1Cancel
-  !insertmacro MKPRIBTN 756 512 124 34 "确认卸载" $U1Confirm $FntBtn
+  !insertmacro MKPRIBTN 693 455 104 33 "确认卸载" $U1Confirm $FntBtn12B
   ${NSD_OnClick} $U1Confirm un.OnU1Confirm
+  !insertmacro MKDRAG "un."
   Call un.FixZOrder
   nsDialogs::Show
 FunctionEnd
@@ -3275,6 +3609,7 @@ Function un.U2Create
   StrCpy $U2Pct ""
   StrCpy $U2StageText ""
   StrCpy $U2Stage ""
+  StrCpy $ModeTag ""
   nsDialogs::Create 1018
   Pop $HPage
   ${If} $HPage == error
@@ -3282,18 +3617,31 @@ Function un.U2Create
   ${EndIf}
   SetCtlColors $HPage ${C_TEXT} ${C_BG}
   !insertmacro FillClient $HPage
+  !insertmacro MKTOPBAR "un." "卸载程序"
   Call un.BuildRail
-  !insertmacro MKKICK "UNINSTALL / 02"
-  !insertmacro MKTEXT 204 44 480 32 ${STY_L} "正在移除" $0 $FntTitle ${C_TEXT} ${C_BG}
-  !insertmacro MKTEXT 204 100 560 22 ${STY_L} "准备卸载…" $U2Stage $FntBody ${C_TEXT} ${C_BG}
-  !insertmacro MKTEXT 700 40 180 48 ${STY_LCR} "0%" $U2Pct $FntPct ${C_ACCENT} ${C_BG}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 136 672 6 "" $0
-  SetCtlColors $0 ${C_GROOVE} ${C_GROOVE}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 136 4 6 "" $U2Fill
+  StrCpy $ModeTagText "MODE: CURRENT USER"
+  ${If} $UseHklm == 1
+    StrCpy $ModeTagText "MODE: ALL USERS"
+  ${EndIf}
+  !insertmacro MKKICK "UNINSTALL // REMOVING"
+  !insertmacro MKMODETAG
+  !insertmacro MKTEXT 203 90 594 24 ${STY_L} "正在移除" $0 $FntH18 ${C_TEXT} ${C_BG}
+  !insertmacro MKTEXT 203 118 594 18 ${STY_L} "卸载期间请勿关闭窗口；完成后会自动进入卸载完成页。" $0 $FntSmall ${C_SUB} ${C_BG}
+  !insertmacro MKTEXT 203 166 430 22 ${STY_LM} "准备卸载…" $U2Stage $FntSmall ${C_SUB} ${C_BG}
+!insertmacro MKTEXT 600 145 197 44 ${STY_LCR} "0%" $U2Pct $FntPct36 ${C_TEXT} ${C_BG}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 200 594 4 "" $0
+  SetCtlColors $0 ${C_ACTIVE} ${C_ACTIVE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 200 4 4 "" $U2Fill
   SetCtlColors $U2Fill ${C_ACCENT} ${C_ACCENT}
-  !insertmacro MKTEXT 204 176 676 40 ${STY_L} "正在删除程序文件并回滚搜索路径，请不要关闭窗口；完成后会自动进入卸载完成页。" $0 $FntSmall ${C_SUB} ${C_BG}
-  !insertmacro MKFOOTER "卸载完成后即可安全删除安装目录中剩余的空白文件夹。"
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 218 594 76 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 219 592 74 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_CARD}
+  !insertmacro MKTEXT 216 233 564 48 ${STY_L} "正在删除程序文件并回滚搜索路径，请不要关闭窗口；完成后会自动进入卸载完成页。" $0 $FntSmall11 ${C_SUB} ${C_CARD}
+  !insertmacro MKFOOT "卸载完成后即可安全删除安装目录中剩余的空白文件夹。" $FootNote
+  !insertmacro MKDISBTN 693 455 104 33 "正在移除…" $0 $FntBtn12B
   StrCpy $P3Started 0
+  !insertmacro MKDRAG "un."
   ${NSD_CreateTimer} un.U2Tick 90
   Call un.FixZOrder
   nsDialogs::Show
@@ -3321,6 +3669,7 @@ Function un.U3Create
   StrCpy $RailActive 3
   StrCpy $HPage ""
   StrCpy $U3Finish ""
+  StrCpy $ModeTag ""
   nsDialogs::Create 1018
   Pop $HPage
   ${If} $HPage == error
@@ -3328,19 +3677,32 @@ Function un.U3Create
   ${EndIf}
   SetCtlColors $HPage ${C_TEXT} ${C_BG}
   !insertmacro FillClient $HPage
+  !insertmacro MKTOPBAR "un." "卸载程序"
   Call un.BuildRail
-  !insertmacro MKKICK "UNINSTALL / 03"
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 48 12 12 "" $0
+  StrCpy $ModeTagText "MODE: CURRENT USER"
+  ${If} $UseHklm == 1
+    StrCpy $ModeTagText "MODE: ALL USERS"
+  ${EndIf}
+  !insertmacro MKKICK "UNINSTALL // DONE"
+  !insertmacro MKMODETAG
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 93 6 6 "" $0
   SetCtlColors $0 ${C_OK} ${C_OK}
-  !insertmacro MKTEXT 226 42 620 32 ${STY_L} "卸载完成" $U3Title $FntTitle ${C_TEXT} ${C_BG}
-  !insertmacro MKTEXT 204 92 676 40 ${STY_L} "已移除 Netmusic VST3 的程序文件，并回滚本安装登记的 FL Studio 搜索路径；卸载项已从系统中移除。" $U3Sub $FntBody ${C_SUB} ${C_BG}
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 144 676 96 "" $0
-  SetCtlColors $0 ${C_CARD} ${C_CARD}
-  !insertmacro MKTEXT 220 160 640 20 ${STY_L} "已保留的数据" $0 $FntCard ${C_TEXT} ${C_CARD}
-  !insertmacro MKTEXT 220 186 640 40 ${STY_L} "%LOCALAPPDATA%\NetmusicVST 中的 config.json（含网易云登录状态）、cache、logs 与 updates 下载缓存，以及安装目录中您自己添加的文件。" $0 $FntSmall ${C_SUB} ${C_CARD}
-  !insertmacro MKFOOTER "如需彻底清理，可在确认不再需要后手动删除 %LOCALAPPDATA%\NetmusicVST。"
-  !insertmacro MKPRIBTN 764 512 116 34 "完成" $U3Finish $FntBtn
+  !insertmacro MKTEXT 217 88 120 17 ${STY_LM} "DONE" $0 $FntCns11B ${C_OK} ${C_BG}
+  !insertmacro MKTEXT 203 112 594 25 ${STY_L} "卸载完成" $U3Title $FntH18 ${C_TEXT} ${C_BG}
+  !insertmacro MKTEXT 203 140 594 18 ${STY_L} "已移除 Netmusic VST3 的程序文件，并回滚本安装登记的 FL Studio 搜索路径；卸载项已从系统中移除。" $U3Sub $FntSmall ${C_SUB} ${C_BG}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 172 594 106 "" $0
+  SetCtlColors $0 ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 173 592 104 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_CARD}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 207 592 1 "" $0
+  SetCtlColors $0 ${C_LINE2} ${C_LINE2}
+  !insertmacro MKTEXT 216 181 140 18 ${STY_LM} "已保留的数据" $0 $FntSmall ${C_SUB} ${C_CARD}
+!insertmacro MKTEXT 360 181 423 18 ${STY_LCR} "%LOCALAPPDATA%\NetmusicVST" $0 $FntCns11 ${C_TEXT} ${C_CARD}
+  !insertmacro MKTEXT 216 216 564 50 ${STY_L} "config.json（含网易云登录状态）、cache、logs 与 updates 下载缓存，以及安装目录中您自己添加的文件均保留。" $0 $FntSmall11 ${C_SUB} ${C_CARD}
+  !insertmacro MKFOOT "如需彻底清理，可在确认不再需要后手动删除 %LOCALAPPDATA%\NetmusicVST。" $FootNote
+  !insertmacro MKPRIBTN 693 455 104 33 "完成" $U3Finish $FntBtn12B
   ${NSD_OnClick} $U3Finish un.OnU3Finish
+  !insertmacro MKDRAG "un."
   Call un.FixZOrder
   nsDialogs::Show
 FunctionEnd
@@ -3351,6 +3713,21 @@ FunctionEnd
 Function un.OnU3Finish
   Pop $0
   SendMessage $HWNDPARENT ${WM_COMMAND} 1 0
+FunctionEnd
+
+Function un.OnTbClose
+  Pop $0
+  ${If} $CurPage == 2
+    Return
+  ${EndIf}
+  ${If} $CurPage == 1
+    StrCpy $0 "event=uninstall-cancelled"
+    Call un.LogLine
+    SetErrorLevel 1223
+    SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
+    Return
+  ${EndIf}
+  SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
