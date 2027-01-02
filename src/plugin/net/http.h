@@ -79,6 +79,7 @@ struct RedirectPolicy
     int maxRedirects = 0;              // 0 = do not follow; the 3xx response is returned as-is
     bool forbidHttpsDowngrade = false; // refuse https -> http redirects
     bool requireHttps = false;         // every URL of the chain (initial one included) must be https
+    bool loopbackHttpOnly = false;     // every http:// URL of the chain must target a loopback host
 };
 
 // Named policies: API requests carry the session cookie, so they must never downgrade to
@@ -148,6 +149,32 @@ DownloadResult Download (const std::wstring& url, const std::wstring& headers, c
                           const std::wstring& expectedMd5,
                           const std::function<void (uint64_t got, uint64_t total)>& progress,
                           const CancelToken* cancel, uint64_t expectedSize = 0);
+
+// Streams a GET response body in chunks instead of buffering it (used by the in-plugin updater).
+// Manual redirects follow |policy|; maxBytes caps the total body size (0 = unlimited) and fails
+// when exceeded. onChunk returns false to abort: treated as cancelled when the token is set,
+// otherwise as an aborted write. contentLength is the advertised Content-Length (0 when absent).
+struct StreamResult
+{
+    bool ok = false;
+    bool cancelled = false;
+    int status = 0;
+    uint64_t bytes = 0;
+    uint64_t contentLength = 0;
+    std::wstring finalUrl;
+    std::wstring error;
+    int winError = 0;
+};
+StreamResult GetStream (const std::wstring& url, const std::wstring& headers, size_t maxBytes,
+                        const RedirectPolicy& policy,
+                        const std::function<bool (const char* data, size_t len, uint64_t got, uint64_t total)>& onChunk,
+                        const CancelToken* cancel = nullptr, int receiveTimeoutMs = 0, int connectTimeoutMs = 0);
+
+// Same as GetWithPolicy but fails (instead of silently truncating) when the body exceeds maxBytes,
+// and accepts an explicit connect timeout (0 = default).
+Result GetWithPolicyLimit (const std::wstring& url, const std::wstring& headers, size_t maxBytes,
+                           const RedirectPolicy& policy, const CancelToken* cancel = nullptr,
+                           int receiveTimeoutMs = 0, int connectTimeoutMs = 0);
 
 // Lower-case hex MD5 of a file (empty on error).
 std::wstring Md5File (const std::wstring& path);

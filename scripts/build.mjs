@@ -100,7 +100,7 @@ const sdkSources = [
   'pluginterfaces/base/coreiids.cpp',
 ].map((p) => path.join(vst3Sdk, p));
 
-const netSources = ['json', 'text', 'weapi', 'http', 'runtime', 'netease', 'qrcode', 'fetch', 'audio',
+const netSources = ['json', 'text', 'weapi', 'http', 'runtime', 'netease', 'qrcode', 'update', 'fetch', 'audio',
   'analysis', 'onnxrt', 'beatmodel', 'keymodel'].map((n) =>
   path.join(repo, 'src', 'plugin', 'net', `${n}.cpp`),
 );
