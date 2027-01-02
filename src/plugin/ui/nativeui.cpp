@@ -95,6 +95,16 @@ constexpr UINT_PTR kTimerProgress = 2;
 constexpr UINT_PTR kTimerSync = 3;
 constexpr UINT_PTR kTimerDropAnim = 4;
 constexpr float kStripePeriodY = 28.f;
+// The 16 ms stripe timer advances the phase on every tick, but the main window is invalidated at
+// most once per this interval (~25 fps). Each invalidation costs a synchronous EndDraw/Present on
+// the host's UI thread (D2D1_PRESENT_OPTIONS_NONE), so repainting at 60 Hz just to scroll stripes
+// at 28 px/s (~1.1 DIP per step at 25 fps) starved the host's own frame loop (Issue #24).
+constexpr double kStripePaintIntervalSec = 0.04;
+// The cover is drawn into a ~112 DIP square (a few hundred px at 150% zoom). A 3000x3000
+// cover would otherwise keep 36 MB of decoded pixels alive and build a 36 MB GPU bitmap that is
+// minified 20+ times per frame with plain bilinear sampling, so covers whose longer side exceeds
+// this are downscaled on the worker thread right after decoding.
+constexpr UINT kCoverDecodeMaxSide = 512;
 const wchar_t* const kPropName = L"NetmusicNativeUi";
 const wchar_t* const kPropComboCtl = L"NetmusicNativeCombo";
 const wchar_t* const kLinkPlaceholder = L"粘贴网易云音乐分享链接或整段分享文案";
@@ -451,7 +461,9 @@ struct TextLayoutKey
 
 thread_local std::map<TextLayoutKey, IDWriteTextLayout*> gTextLayouts;
 
-void ClearTextLayoutCache ()
+// Full-cache release helper retained for reference; steady-state overflow goes through
+// EvictSomeTextLayouts so a full cache never triggers a whole-screen re-layout spike.
+[[maybe_unused]] void ClearTextLayoutCache ()
 {
     for (auto& kv : gTextLayouts)
         if (kv.second)
@@ -481,6 +493,23 @@ void ForgetTextLayouts (const std::vector<IDWriteTextFormat*>& fmts)
     }
 }
 
+// Frees a batch of cached layouts instead of emptying the whole cache. Clearing all 512 entries
+// forced the very next frame to re-run CreateTextLayout (shaping + line breaking) for every text
+// run on screen, a periodic hitch on the host UI thread; evicting a quarter keeps the rest warm.
+// Callers only use a returned layout for the duration of one Draw/Measure call, so evicting a
+// partial batch of map entries never frees a layout that is still being read.
+void EvictSomeTextLayouts (size_t count)
+{
+    while (count > 0 && ! gTextLayouts.empty ())
+    {
+        auto it = gTextLayouts.begin ();
+        if (it->second)
+            it->second->Release ();
+        gTextLayouts.erase (it);
+        --count;
+    }
+}
+
 // factory: the calling instance's own IDWriteFactory (never a thread-global, T05).
 IDWriteTextLayout* AcquireTextLayout (IDWriteFactory* factory, IDWriteTextFormat* fmt, const std::wstring& text,
                                       float maxWidth)
@@ -495,7 +524,7 @@ IDWriteTextLayout* AcquireTextLayout (IDWriteFactory* factory, IDWriteTextFormat
     if (it != gTextLayouts.end ())
         return it->second;
     if (gTextLayouts.size () >= 512)
-        ClearTextLayoutCache ();
+        EvictSomeTextLayouts (128);
     IDWriteTextLayout* layout = nullptr;
     if (FAILED (factory->CreateTextLayout (text.c_str (), static_cast<UINT32> (text.size ()), fmt,
                                            static_cast<float> (key.width64) / 64.f, kTextLayoutUnboundedHeight,
@@ -732,6 +761,7 @@ bool DecodeImageBytes (const std::string& bytes, std::vector<uint32_t>& pixels, 
     Com<IWICStream> stream;
     Com<IWICBitmapDecoder> decoder;
     Com<IWICBitmapFrameDecode> frame;
+    Com<IWICBitmapScaler> scaler;
     Com<IWICFormatConverter> converter;
     bool ok = false;
     do
@@ -750,9 +780,27 @@ bool DecodeImageBytes (const std::string& bytes, std::vector<uint32_t>& pixels, 
             break;
         if (FAILED (decoder->GetFrame (0, frame.Put ())) || ! frame)
             break;
+        UINT sw = 0, sh = 0;
+        if (FAILED (frame->GetSize (&sw, &sh)) || sw == 0 || sh == 0)
+            break;
+        IWICBitmapSource* source = frame.Get ();
+        const UINT maxSide = std::max (sw, sh);
+        // Only oversized covers are resampled here; anything up to kCoverDecodeMaxSide keeps its
+        // exact original pixels (T12 asserts exact 200x100 / 100x200 colour blocks).
+        if (maxSide > kCoverDecodeMaxSide)
+        {
+            const double ratio = static_cast<double> (kCoverDecodeMaxSide) / static_cast<double> (maxSide);
+            const UINT tw = static_cast<UINT> (std::max<long> (1, std::lround (sw * ratio)));
+            const UINT th = static_cast<UINT> (std::max<long> (1, std::lround (sh * ratio)));
+            if (FAILED (wic->CreateBitmapScaler (scaler.Put ())) || ! scaler)
+                break;
+            if (FAILED (scaler->Initialize (frame.Get (), tw, th, WICBitmapInterpolationModeFant)))
+                break;
+            source = scaler.Get ();
+        }
         if (FAILED (wic->CreateFormatConverter (converter.Put ())) || ! converter)
             break;
-        if (FAILED (converter->Initialize (frame.Get (), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr,
+        if (FAILED (converter->Initialize (source, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr,
                                            0.0, WICBitmapPaletteTypeCustom)))
             break;
         UINT w = 0, h = 0;
@@ -1557,8 +1605,9 @@ struct NativeUi::Impl
     double copiedUntilSec = 0.0;      // brief "COPIED" plaque tag after click-to-copy
     double stripePhase = 0.0;
     double lastStripeSec = 0.0;
+    double lastStripePaintSec = 0.0; // last main-window invalidation from the stripe timer (throttled)
     bool dropAnimActive = false;
-    uint64_t dropAnimTicks = 0; // test observability: frames actually advanced + invalidated
+    uint64_t dropAnimTicks = 0; // test observability: phase steps taken by the stripe timer (T10)
 
     bool settingsOpen = false;
     float drawerAnim = 0.f;
@@ -2221,6 +2270,7 @@ struct NativeUi::Impl
         {
             dropAnimActive = true;
             lastStripeSec = NowSeconds ();
+            lastStripePaintSec = 0.0; // first tick after (re)start paints immediately
             SetTimer (hwnd, kTimerDropAnim, 16, nullptr);
             Log (L"event=drop-anim active=1 page=0 hasTrack=1 drawer=0");
         }
@@ -2243,6 +2293,29 @@ struct NativeUi::Impl
             layoutDirty = false;
             ComputeLayout ();
         }
+    }
+
+    // Converts a DIP layout rect into a whole-pixel client rect (outward rounded, padded by
+    // `bleedPx` and clipped to the window) so timers can invalidate only the region that actually
+    // changes instead of dirtying the whole window every tick (Issue #24). Returns false when the
+    // rect is empty or falls outside the window.
+    bool DipRectToClientPixels (const D2D1_RECT_F& r, RECT& out, int bleedPx) const
+    {
+        if (! hwnd || r.right <= r.left || r.bottom <= r.top || scale <= 0.f || pxW <= 0 || pxH <= 0)
+            return false;
+        RECT rc {};
+        rc.left = static_cast<LONG> (std::floor (r.left * scale)) - bleedPx;
+        rc.top = static_cast<LONG> (std::floor (r.top * scale)) - bleedPx;
+        rc.right = static_cast<LONG> (std::ceil (r.right * scale)) + bleedPx;
+        rc.bottom = static_cast<LONG> (std::ceil (r.bottom * scale)) + bleedPx;
+        rc.left = std::max<LONG> (0, rc.left);
+        rc.top = std::max<LONG> (0, rc.top);
+        rc.right = std::min<LONG> (pxW, rc.right);
+        rc.bottom = std::min<LONG> (pxH, rc.bottom);
+        if (rc.right <= rc.left || rc.bottom <= rc.top)
+            return false;
+        out = rc;
+        return true;
     }
 
     void ComputeLayout ()
@@ -6159,7 +6232,17 @@ void NativeUi::Impl::OnTimer (UINT_PTR id)
         if (busy && indeterminate)
         {
             if (hwnd)
-                InvalidateRect (hwnd, nullptr, FALSE);
+            {
+                // The indeterminate sweep only moves the fill inside rProgressTrack (RenderStatus);
+                // everything else in the window is static, so invalidate just the track's pixel
+                // rect instead of the whole window every 33 ms (Issue #24).
+                EnsureLayout ();
+                RECT rc {};
+                if (DipRectToClientPixels (rProgressTrack, rc, 2))
+                    InvalidateRect (hwnd, &rc, FALSE);
+                else
+                    InvalidateRect (hwnd, nullptr, FALSE);
+            }
         }
         else if (hwnd)
         {
@@ -6178,8 +6261,21 @@ void NativeUi::Impl::OnTimer (UINT_PTR id)
         lastStripeSec = now;
         const double speed = dragging ? 72.0 : (hover == WDrop ? 48.0 : 28.0);
         stripePhase = std::fmod (stripePhase + dt * speed, static_cast<double> (kStripePeriodY));
-        ++dropAnimTicks; // test observability: full-window invalidating frames
-        if (hwnd)
+        ++dropAnimTicks; // test observability: phase steps (T10); independent of the paint throttle below
+        if (! hwnd)
+            return;
+        // Phase and tick counter advance on every 16 ms tick (so snapshots and T10 stay exact), but
+        // the main window is only invalidated at kStripePaintIntervalSec: each invalidation runs a
+        // full Render + synchronous Present on the host's UI thread. When it does repaint, only the
+        // drop zone's pixel rect is dirtied (the stripes are the sole thing that changes).
+        if (lastStripePaintSec > 0.0 && now - lastStripePaintSec < kStripePaintIntervalSec)
+            return;
+        lastStripePaintSec = now;
+        EnsureLayout ();
+        RECT rc {};
+        if (DipRectToClientPixels (rDropZone, rc, 2))
+            InvalidateRect (hwnd, &rc, FALSE);
+        else
             InvalidateRect (hwnd, nullptr, FALSE);
     }
     else if (id == kTimerSync)

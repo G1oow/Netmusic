@@ -220,8 +220,8 @@
 | 待机态（未解析） | 静态斜纹：底 `#0E0E10`、亮 `#131316`，虚线边框，文字 `拖拽区 // STANDBY` |
 | 激活态（解析成功） | 底 `#0D0D0F`、亮色 `WithAlpha(Pal::StripeLight, 0.08f)`；悬停/拖拽时 `0.14f` |
 | 滚动速度 | 默认 `28 px/s`；悬停 `48 px/s`；拖拽中 `72 px/s` |
-| 刷新节拍 | 16 ms 定时器；用 `QueryPerformanceCounter`（`NowSeconds`）算 `dt`，限制最大步长 `0.1s` |
-| 启停 | `SyncDropTimer()`：`hasTrack && !trFilePath.empty()` 时启动，清理缓存/销毁时停止 |
+| 刷新节拍 | 16 ms 定时器；用 `QueryPerformanceCounter`（`NowSeconds`）算 `dt`，限制最大步长 `0.1s`。相位与 `dropAnimTicks` 计数每次 tick 都推进（离屏快照与 T10 计数依赖它），但**主窗口置脏限频**到 `kStripePaintIntervalSec = 0.04s`（≤25 fps，28 px/s 下每步约 1.1 DIP），到间隔时只 `InvalidateRect` 拖拽区 `rDropZone` 的整像素矩形（外扩 2 px 余量并与客户区相交），不再整窗置脏（Issue #24：宿主 UI 线程上每次置脏都是一次同步 `EndDraw`/`Present`） |
+| 启停 | `SyncDropTimer()`：`hasTrack && !trFilePath.empty()` 时启动，清理缓存/销毁时停止；`page != 0` 或抽屉动画/打开时停表（节拍页与抽屉期间计数完全不动） |
 
 ### 6.2 设置抽屉过渡动画（`kTimerDrawer`）
 
@@ -238,7 +238,9 @@
 - 每帧通过 `ScopedSolidBrush` 复用 `ID2D1HwndRenderTarget` 绑定的唯一 `ID2D1SolidColorBrush`（只做 `SetColor`），禁止在绘制辅助函数内每帧创建/销毁画刷。
 - 使用 `D2D1_PRESENT_OPTIONS_NONE`（与显示器垂直同步同步呈现）：抽屉动画每 15 ms 出帧，若用 `IMMEDIATELY` 会与 60 Hz 刷新错拍而产生不规则闪烁/撕裂。
 - `ID2D1StrokeStyle* dashStyle`、所有 `IDWriteTextFormat`、封面位图均缓存复用；仅在 `D2DERR_RECREATE_TARGET` 时重建。
-- `DrawUiText` / `Measure` 共用线程级 `IDWriteTextLayout` 缓存（键 = `IDWriteTextFormat*` + 文本 + 矩形宽高按 `1/64 DIP` 量化，上限 512 条，随 `ClearFormats()` 清空）：动画期间整页每帧重绘只复用已有 layout，不逐帧重新排版（shaping + 断行）。
+- `DrawUiText` / `Measure` 共用线程级 `IDWriteTextLayout` 缓存（键 = `IDWriteTextFormat*` + 文本 + 矩形宽高按 `1/64 DIP` 量化，上限 512 条，随 `ClearFormats()` 清空）：动画期间整页每帧重绘只复用已有 layout，不逐帧重新排版（shaping + 断行）。缓存满 512 条时按 `EvictSomeTextLayouts(128)` **部分淘汰**其中一批（按 `std::map` 键序首部 128 条，逐条 `Release` 并 erase），不再一次全清导致下一帧整页重建 layout 的周期性尖峰。
+- 局部置脏：`Render(rt)` 仍始终完整绘制整帧（离屏快照 `WriteSnapshot`、`SampleMainCoverPixelsForTest`、`kMsgMainFrameTest` 与普通 `WM_PAINT` 路径完全一致），定时器只缩小 `InvalidateRect` 的区域——`kTimerDropAnim` 置脏拖拽区 `rDropZone` 的整像素矩形（限频见 §6.1），`kTimerProgress`（33 ms，`busy && indeterminate`）只置脏不确定进度滑块所在的 `rProgressTrack` 整像素矩形（外扩 2 px），不置脏整窗。
+- 封面解码：`DecodeImageBytes` 在后台线程解码，原始长边 `> 512` 时先用 `IWICBitmapScaler`（`WICBitmapInterpolationModeFant`）等比缩放到长边 `512`（3000×3000 → 512×512，像素缓冲 36 MB → ~1 MB），再转 BGRA 预乘 `CopyPixels`，`outW/outH` 与返回像素一致；长边 `≤ 512` 的小图严格保持原尺寸原像素不缩放。
 - 构建必须为 Release（`/O2 /DNDEBUG /DRELEASE=1`）；性能问题应先排查上述渲染/子窗口操作，而非归因于 Debug/Release。
 
 ---
@@ -303,7 +305,7 @@
 ## 8. 资源与验证规范
 
 - 字体族动态枚举（`fonts.cpp`，`EnumFontFamiliesExW`），切换后通过 `ApplyFonts()` 重建 `HFONT` 与 `IDWriteTextFormat` 缓存；`UiGraphics::ResolveFamily()` 将 GDI 单字重家族名解析为 DirectWrite 家族 + 字重（`event=font-family resolved=<家族> weight=<n> requested=<设定值>`）。
-- 封面：后台线程 WinHTTP 下载 + WIC 解码（BGRA 预乘），主线程建位图并居中方形裁切（`PushAxisAlignedClip`）；无封面时显示 `Pal::InputWell` 底 + 对角细线 + `COVER` 标注。
+- 封面：后台线程 WinHTTP 下载 + WIC 解码（BGRA 预乘；长边 `> 512` 的封面解码时等比缩放到长边 `512`，见 §6.3），主线程建位图并按位图实际尺寸居中方形裁切（`PushAxisAlignedClip`）；无封面时显示 `Pal::InputWell` 底 + 对角细线 + `COVER` 标注。
 - 封面渲染域与恢复：封面位图按渲染域隔离（主窗口渲染目标与离屏快照目标各自建立位图，重建目标时释放缓存），宽图水平居中裁切、竖图垂直居中裁切（不拉伸）；主窗口真实像素读回与离屏快照像素一致；`EndDraw` 非 `D2DERR_RECREATE_TARGET` 失败会记录日志并释放渲染目标与封面缓存，下一帧重建后恢复绘制，`D2DERR_RECREATE_TARGET` 路径同样重建恢复。
 - 快照与回归验证（`build/editortest.exe`）：
   - 设置 `NETMUSIC_BRIDGE_LOG` 记录 `native-create/layout/fonts/controls/native-ready/keyboard-hook/open-settings/saveSettings/clearCache/fetchResult/drag-*/copy-file/zoom/snapshot` 等事件；
