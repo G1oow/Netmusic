@@ -76,6 +76,20 @@ constexpr float kComboClosedHeightDip = 34.f;
 constexpr float kComboItemHeightDip = 26.f;
 constexpr float kComboDropExtraHeightDip = 280.f;
 constexpr int kComboMinVisibleItems = 9;
+// Closed ComboBox field geometry (DIP). The GDI owner-draw field (WM_DRAWITEM / WM_PAINT) and the
+// Direct2D preview painted while the native control is hidden must use the exact same insets so the
+// switch between preview and native never shifts the text or the single chevron.
+constexpr float kComboTextInsetDip = 10.f;
+constexpr float kComboArrowZoneDip = 26.f;
+constexpr float kComboArrowCenterDip = 15.f;
+constexpr float kComboArrowHalfDip = 4.f;
+constexpr float kComboChevronStrokeDip = 1.3f;
+// DirectWrite size of the D2D preview that stands in for a native EDIT/COMBOBOX control (URL box,
+// Cookie box, both combos). Empirically tuned against the native GDI rendering of `fontUi`
+// (MakeFont 13px cell): 13 DIP reproduces its line pitch (17px) and latin advance (7px), so the
+// preview and the native control overlap pixel-for-pixel instead of jumping at the handover.
+constexpr float kNativeStandInTextDip = 13.f;
+constexpr float kCookieTextInsetDip = 8.f;
 constexpr UINT_PTR kTimerDrawer = 1;
 constexpr UINT_PTR kTimerProgress = 2;
 constexpr UINT_PTR kTimerSync = 3;
@@ -2147,7 +2161,13 @@ struct NativeUi::Impl
         const int leftMargin = static_cast<int> (std::lround (8.f * scale));
         const int rightMargin = static_cast<int> (std::lround (6.f * scale));
         const int topPad = std::max (1, (h - lineH) / 2);
-        linkFmtRectPx = {leftMargin, topPad, std::max (leftMargin + 8, w - rightMargin), h};
+        const RECT next {leftMargin, topPad, std::max (leftMargin + 8, w - rightMargin), h};
+        // UpdateChildren calls this on every tick; re-sending EM_SETRECTNP plus an erasing
+        // invalidate repaints the whole URL EDIT even when its rectangle did not move at all.
+        if (next.left == linkFmtRectPx.left && next.top == linkFmtRectPx.top && next.right == linkFmtRectPx.right &&
+            next.bottom == linkFmtRectPx.bottom)
+            return;
+        linkFmtRectPx = next;
         SendMessageW (editLink, EM_SETRECTNP, 0, reinterpret_cast<LPARAM> (&linkFmtRectPx));
         InvalidateRect (editLink, nullptr, TRUE);
     }
@@ -2844,11 +2864,24 @@ struct NativeUi::Impl
             saveH = std::max (16.f, gfx.Measure (saveStatus, gfx.Format (11.f, 400, 1), bw).height);
         rSaveStatus = {bx, by, bx + bw, by + saveH};
         by += saveH + 18.f;
-        drawerScrollMax = std::max (0.f, by - H);
+        // Snap the scroll range and offset to whole device pixels: a fractional drawerScroll moves
+        // every D2D glyph run to a new sub-pixel phase on each wheel tick (DirectWrite re-rasterizes
+        // the drawer text) and puts the rounded native children out of step with the D2D preview.
+        const float snapScale = scale > 0.f ? scale : 1.f;
+        drawerScrollMax = std::round (std::max (0.f, by - H) * snapScale) / snapScale;
         if (drawerScroll > drawerScrollMax)
             drawerScroll = drawerScrollMax;
         if (drawerScroll < 0.f)
             drawerScroll = 0.f;
+        drawerScroll = std::round (drawerScroll * snapScale) / snapScale;
+    }
+
+    // Clamps a drawer scroll offset to the scroll range and snaps it to whole device pixels (kept in
+    // sync with the snapping ComputeLayout applies to drawerScrollMax).
+    float DrawerScrollSnapped (float value) const
+    {
+        const float s = scale > 0.f ? scale : 1.f;
+        return std::round (std::clamp (value, 0.f, drawerScrollMax) * s) / s;
     }
 
     void MoveDip (HWND ctl, const D2D1_RECT_F& r, int heightOverridePx = -1)
@@ -2864,6 +2897,20 @@ struct NativeUi::Impl
             w = 4;
         if (h < 4)
             h = 4;
+        // Only touch the native child when its pixel rectangle really changes: an identical
+        // SetWindowPos still sends WM_WINDOWPOSCHANGED and repaints the control, and UpdateChildren
+        // runs on every status/timer/scroll/layout tick.
+        if (hwnd)
+        {
+            RECT cur {};
+            if (GetWindowRect (ctl, &cur))
+            {
+                POINT origin {0, 0};
+                if (ClientToScreen (hwnd, &origin) && cur.left - origin.x == x && cur.top - origin.y == y &&
+                    cur.right - cur.left == w && cur.bottom - cur.top == h)
+                    return;
+            }
+        }
         SetWindowPos (ctl, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
@@ -2890,7 +2937,10 @@ struct NativeUi::Impl
         fontUi = MakeFont (family, 13.f, false);
         fontMono = MakeFont (L"Consolas", 11.f, false);
         if (editLink)
+        {
+            linkFmtRectPx = {0, 0, 0, 0}; // the measured line height changed: recompute the format rect
             SendMessageW (editLink, WM_SETFONT, reinterpret_cast<WPARAM> (fontUi), TRUE);
+        }
         if (editCookie)
             SendMessageW (editCookie, WM_SETFONT, reinterpret_cast<WPARAM> (fontUi), TRUE);
         if (comboQuality)
@@ -3190,9 +3240,12 @@ struct NativeUi::Impl
         editLink = CreateWindowExW (0, L"EDIT", L"",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10,
                                     10, hwnd, reinterpret_cast<HMENU> (static_cast<INT_PTR> (kIdLink)), inst, nullptr);
+        // No WS_VSCROLL: the native scrollbar is the light system themed bar sitting inside the dark
+        // drawer box, and the D2D preview that stands in while the box is hidden never had one.
+        // ES_AUTOVSCROLL still scrolls the caret into view from the keyboard; the wheel scrolls the
+        // drawer (the subclass forwards WM_MOUSEWHEEL) exactly as before.
         editCookie = CreateWindowExW (0, L"EDIT", L"",
-                                      WS_CHILD | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_LEFT |
-                                          WS_VSCROLL,
+                                      WS_CHILD | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_LEFT,
                                       0, 0, 10, 10, hwnd, reinterpret_cast<HMENU> (static_cast<INT_PTR> (kIdCookie)), inst,
                                       nullptr);
         comboQuality = CreateWindowExW (0, L"COMBOBOX", L"",
@@ -3407,6 +3460,7 @@ struct NativeUi::Impl
     void OnMouseWheel (int delta);
     void OnCommand (int id, int code, HWND ctl);
     LRESULT OnCtlColor (HDC hdc, HWND ctl, bool listBox);
+    void PaintComboField (HDC hdc, const RECT& rc, HWND ctl);
     bool OnDrawItem (const DRAWITEMSTRUCT* dis);
     bool OnMeasureItem (MEASUREITEMSTRUCT* mis);
     void OnTimer (UINT_PTR id);
@@ -5100,7 +5154,7 @@ void NativeUi::Impl::OnQrMessage (QrMsg* msg)
             target = drawerScrollMax;
         if (std::fabs (drawerScroll - target) > 1e-3f)
         {
-            drawerScroll = target;
+            drawerScroll = DrawerScrollSnapped (target);
             layoutDirty = true;
             EnsureLayout ();
         }
@@ -5123,7 +5177,7 @@ void NativeUi::Impl::FocusCookieFromGuide ()
         target = 0.f;
     if (target > drawerScrollMax)
         target = drawerScrollMax;
-    drawerScroll = target;
+    drawerScroll = DrawerScrollSnapped (target);
     layoutDirty = true;
     EnsureLayout ();
     UpdateChildren ();
@@ -5893,14 +5947,14 @@ void NativeUi::Impl::OnMouseWheel (int delta)
     EnsureLayout ();
     const float before = drawerScroll;
     const float steps = static_cast<float> (delta) / static_cast<float> (WHEEL_DELTA);
-    drawerScroll -= steps * 48.f;
-    if (drawerScroll < 0.f)
-        drawerScroll = 0.f;
-    if (drawerScroll > drawerScrollMax)
-        drawerScroll = drawerScrollMax;
-    if (drawerScroll != before)
-        Log (L"event=drawer-scroll y=" + std::to_wstring (static_cast<int> (std::lround (drawerScroll))) +
-             L" max=" + std::to_wstring (static_cast<int> (std::lround (drawerScrollMax))));
+    const float target = DrawerScrollSnapped (drawerScroll - steps * 48.f);
+    // Clamped at an end or snapped onto the same device pixel: no child moved and no pixel changed,
+    // so neither reposition nor repaint (keeps the drawer idle at zero paints).
+    if (target == before)
+        return;
+    drawerScroll = target;
+    Log (L"event=drawer-scroll y=" + std::to_wstring (static_cast<int> (std::lround (drawerScroll))) +
+         L" max=" + std::to_wstring (static_cast<int> (std::lround (drawerScrollMax))));
     UpdateChildren ();
     InvalidateRect (hwnd, nullptr, FALSE);
 }
@@ -5963,6 +6017,50 @@ LRESULT NativeUi::Impl::OnCtlColor (HDC hdc, HWND ctl, bool listBox)
     return reinterpret_cast<LRESULT> (brushElevated);
 }
 
+// Paints the closed ComboBox field: #18181B fill, Pal::Border frame (Pal::Accent while the control
+// owns focus), the selected text and exactly one chevron. Used by the owner-draw path
+// (WM_DRAWITEM with itemID == -1) and by the combo's own WM_PAINT / WM_PRINTCLIENT overpaint, so
+// Windows' light themed drop-down button on the right can never reach the screen.
+void NativeUi::Impl::PaintComboField (HDC hdc, const RECT& rc, HWND ctl)
+{
+    if (! hdc || rc.right <= rc.left || rc.bottom <= rc.top)
+        return;
+    FillRect (hdc, &rc, brushElevated ? brushElevated : static_cast<HBRUSH> (GetStockObject (BLACK_BRUSH)));
+    const bool focused = ctl && GetFocus () == ctl;
+    const std::wstring text = ComboCurrentText (ctl);
+    const int saved = SaveDC (hdc);
+    if (saved)
+    {
+        SetBkMode (hdc, TRANSPARENT);
+        SetTextColor (hdc, ToColorRef (Pal::TextPrimary));
+        HGDIOBJ oldFont = fontUi ? SelectObject (hdc, fontUi) : nullptr;
+        RECT tr = rc;
+        tr.left += static_cast<int> (std::lround (kComboTextInsetDip * scale));
+        tr.right -= static_cast<int> (std::lround (kComboArrowZoneDip * scale));
+        if (tr.right < tr.left + 8)
+            tr.right = tr.left + 8;
+        DrawTextW (hdc, text.c_str (), static_cast<int> (text.size ()), &tr,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (oldFont)
+            SelectObject (hdc, oldFont);
+        RestoreDC (hdc, saved);
+    }
+    HBRUSH borderBrush = CreateSolidBrush (ToColorRef (focused ? Pal::Accent : Pal::Border));
+    FrameRect (hdc, &rc, borderBrush);
+    DeleteObject (borderBrush);
+    const int cx = rc.right - static_cast<int> (std::lround (kComboArrowCenterDip * scale));
+    const int cy = (rc.top + rc.bottom) / 2;
+    const int s = static_cast<int> (std::lround (kComboArrowHalfDip * scale));
+    HPEN pen = CreatePen (PS_SOLID, static_cast<int> (std::max (1.f, kComboChevronStrokeDip * scale)),
+                          ToColorRef (focused ? Pal::Accent : Pal::TextSecondary));
+    HGDIOBJ oldPen = SelectObject (hdc, pen);
+    MoveToEx (hdc, cx - s, cy - s / 2, nullptr);
+    LineTo (hdc, cx, cy + s);
+    LineTo (hdc, cx + s, cy - s / 2);
+    SelectObject (hdc, oldPen);
+    DeleteObject (pen);
+}
+
 bool NativeUi::Impl::OnDrawItem (const DRAWITEMSTRUCT* dis)
 {
     if (! dis || ! dis->hwndItem)
@@ -5971,30 +6069,23 @@ bool NativeUi::Impl::OnDrawItem (const DRAWITEMSTRUCT* dis)
         return false;
     HDC hdc = dis->hDC;
     const bool isSelField = dis->itemID == static_cast<UINT> (-1);
+    if (isSelField)
+    {
+        PaintComboField (hdc, dis->rcItem, dis->hwndItem);
+        return true;
+    }
     const bool selected = (dis->itemState & ODS_SELECTED) != 0;
     std::wstring text;
     wchar_t buf[512] {};
-    if (isSelField)
-    {
-        const int cur = static_cast<int> (SendMessageW (dis->hwndItem, CB_GETCURSEL, 0, 0));
-        if (cur >= 0)
-        {
-            const int n = static_cast<int> (SendMessageW (dis->hwndItem, CB_GETLBTEXT, static_cast<WPARAM> (cur),
-                                                          reinterpret_cast<LPARAM> (buf)));
-            if (n > 0)
-                text.assign (buf, static_cast<size_t> (n));
-        }
-    }
-    else
     {
         const int n = static_cast<int> (SendMessageW (dis->hwndItem, CB_GETLBTEXT, dis->itemID,
                                                       reinterpret_cast<LPARAM> (buf)));
         if (n > 0)
             text.assign (buf, static_cast<size_t> (n));
     }
-    HBRUSH bg = (selected && ! isSelField) ? brushSel : brushElevated;
+    HBRUSH bg = selected ? brushSel : brushElevated;
     FillRect (hdc, &dis->rcItem, bg);
-    if (selected && ! isSelField)
+    if (selected)
     {
         RECT bar = dis->rcItem;
         bar.right = bar.left + static_cast<int> (std::max<long> (2L, std::lround (3.f * scale)));
@@ -6003,38 +6094,17 @@ bool NativeUi::Impl::OnDrawItem (const DRAWITEMSTRUCT* dis)
         DeleteObject (accBrush);
     }
     SetBkMode (hdc, TRANSPARENT);
-    if (isSelField)
-        SetTextColor (hdc, RGB (0xF3, 0xF3, 0xEF));
-    else
-        SetTextColor (hdc, selected ? RGB (0xF3, 0xF3, 0xEF) : RGB (0xA4, 0xA4, 0xA0));
+    SetTextColor (hdc, selected ? RGB (0xF3, 0xF3, 0xEF) : RGB (0xA4, 0xA4, 0xA0));
     HGDIOBJ oldFont = nullptr;
     if (fontUi)
         oldFont = SelectObject (hdc, fontUi);
     RECT r = dis->rcItem;
-    r.left += static_cast<int> (std::lround (10.f * scale));
-    r.right -= static_cast<int> (std::lround (26.f * scale));
+    r.left += static_cast<int> (std::lround (kComboTextInsetDip * scale));
+    r.right -= static_cast<int> (std::lround (kComboArrowZoneDip * scale));
     if (r.right < r.left + 8)
         r.right = r.left + 8;
     DrawTextW (hdc, text.c_str (), static_cast<int> (text.size ()), &r,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    if (isSelField)
-    {
-        const bool focused = GetFocus () == dis->hwndItem;
-        HBRUSH borderBrush = CreateSolidBrush (focused ? RGB (0xE6, 0x3B, 0x2E) : RGB (0x2A, 0x2A, 0x2E));
-        FrameRect (hdc, &dis->rcItem, borderBrush);
-        DeleteObject (borderBrush);
-        const int cx = dis->rcItem.right - static_cast<int> (std::lround (15.f * scale));
-        const int cy = (dis->rcItem.top + dis->rcItem.bottom) / 2;
-        const int s = static_cast<int> (std::lround (4.f * scale));
-        HPEN pen = CreatePen (PS_SOLID, static_cast<int> (std::max (1.f, 1.3f * scale)),
-                              focused ? RGB (0xE6, 0x3B, 0x2E) : RGB (0xA4, 0xA4, 0xA0));
-        HGDIOBJ oldPen = SelectObject (hdc, pen);
-        MoveToEx (hdc, cx - s, cy - s / 2, nullptr);
-        LineTo (hdc, cx, cy + s);
-        LineTo (hdc, cx + s, cy - s / 2);
-        SelectObject (hdc, oldPen);
-        DeleteObject (pen);
-    }
     if (oldFont)
         SelectObject (hdc, oldFont);
     return true;
@@ -6371,6 +6441,45 @@ LRESULT CALLBACK NativeUi::Impl::SubclassProc (HWND hwnd, UINT msg, WPARAM wp, L
     else if (isComboF)
         old = self->comboFontProc;
 
+    if ((isComboQ || isComboF) && msg == WM_ERASEBKGND)
+        return 1;
+    if ((isComboQ || isComboF) && (msg == WM_PAINT || msg == WM_PRINTCLIENT))
+    {
+        // The default ComboBox paint draws the themed (light) drop-down arrow button inside the
+        // client area on the right and leaves the owner-draw chevron next to it as a second arrow.
+        // Paint the whole closed field ourselves so the combo matches the drawer's dark #18181B
+        // field and the D2D preview that stands in for it while the native control is hidden.
+        RECT rc {};
+        GetClientRect (hwnd, &rc);
+        const bool expanded = isComboQ ? self->comboExpandedQuality : self->comboExpandedFont;
+        if (expanded)
+        {
+            COMBOBOXINFO info {};
+            info.cbSize = sizeof (info);
+            if (SendMessageW (hwnd, CB_GETCOMBOBOXINFO, 0, reinterpret_cast<LPARAM> (&info)) && info.hwndList)
+            {
+                RECT lr {};
+                if (GetWindowRect (info.hwndList, &lr))
+                {
+                    POINT pts[2] {POINT {lr.left, lr.top}, POINT {lr.right, lr.bottom}};
+                    MapWindowPoints (nullptr, hwnd, pts, 2);
+                    if (pts[0].y > rc.top && pts[0].y < rc.bottom)
+                        rc.bottom = pts[0].y; // the open drop-down list area stays untouched
+                }
+            }
+        }
+        if (msg == WM_PAINT)
+        {
+            PAINTSTRUCT ps {};
+            HDC dc = BeginPaint (hwnd, &ps);
+            if (dc)
+                self->PaintComboField (dc, rc, hwnd);
+            EndPaint (hwnd, &ps);
+            return 0;
+        }
+        self->PaintComboField (reinterpret_cast<HDC> (wp), rc, hwnd);
+        return 0;
+    }
     if ((isLink || isCookie || isComboQ || isComboF) && msg == WM_MOUSEWHEEL)
     {
         const bool expanded = isComboQ ? self->comboExpandedQuality
@@ -7026,7 +7135,7 @@ void NativeUi::Impl::RenderSearch (ID2D1RenderTarget* rt)
         // still covers whatever part of the box it overlaps.
         const std::wstring linkText = GetControlText (editLink);
         const D2D1_RECT_F tr {rLinkEdit.left + 8.f, rLinkEdit.top, rLinkEdit.right, rLinkEdit.bottom};
-        IDWriteTextFormat* fLink = gfx.Format (11.5f, 400, 2 | 8);
+        IDWriteTextFormat* fLink = gfx.Format (kNativeStandInTextDip, 400, 2 | 8);
         if (! linkText.empty ())
             DrawUiText (gfx, rt, linkText, tr, fLink, Pal::TextPrimary);
         else if (! linkFocused)
@@ -7450,7 +7559,15 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
     {
         const std::wstring preview = GetControlText (editCookie);
         if (! preview.empty ())
-            DrawUiText (gfx, rt, preview, shifted (rCookieEdit), gfx.Format (11.5f, 400, 1 | 2), Pal::TextSecondary);
+        {
+            // Same insets/font/colour as the native multiline EDIT (EM_SETMARGINS 8 DIP, fontUi,
+            // Pal::TextPrimary) so the box does not reflow when the native control appears.
+            const D2D1_RECT_F pr = shifted (rCookieEdit);
+            DrawUiText (gfx, rt, preview,
+                        D2D1_RECT_F {pr.left + kCookieTextInsetDip, pr.top, pr.right - kCookieTextInsetDip,
+                                     pr.bottom},
+                        gfx.Format (kNativeStandInTextDip, 400, 1 | 2), Pal::TextPrimary);
+        }
     }
     DrawUiText (gfx, rt, cookieHint, shifted (rCookieHint), fHint, Pal::TextTertiary);
     // QR login: compact button on the section-01 label row, QR image + status under the cookie hint.
@@ -7545,14 +7662,43 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
     {
         if (ctl && (GetWindowLongPtrW (ctl, GWL_STYLE) & WS_VISIBLE) != 0)
             return;
-        const D2D1_RECT_F cr = shifted (baseRect);
+        // Mirrors the native PaintComboField exactly (same fill, border, text inset/size/weight and
+        // a single chevron in the same arrow zone), so hiding/showing the native ComboBox while the
+        // drawer slides or scrolls never changes the field's look or re-rasterises its text.
+        D2D1_RECT_F cr = shifted (baseRect);
+        // The native ComboBox is taller than its 34 DIP layout rect (Windows adds its frame/edge
+        // around the selection-field item height, 6px at 96dpi). Cover the same physical box so the
+        // preview text and chevron centre line up with the native ones to the pixel.
+        if (ctl)
+        {
+            const int itemH = static_cast<int> (SendMessageW (ctl, CB_GETITEMHEIGHT, static_cast<WPARAM> (-1), 0));
+            RECT wr {};
+            if (itemH > 0 && GetWindowRect (ctl, &wr))
+            {
+                const float extraDip =
+                    static_cast<float> ((wr.bottom - wr.top) - itemH) / (scale > 0.f ? scale : 1.f);
+                if (extraDip > 0.f && extraDip < 24.f)
+                    cr.bottom += extraDip;
+            }
+        }
         FillRect (rt, cr, Hex (0x18181B));
         StrokeRect (rt, cr, Pal::Border, 1.f);
         const std::wstring txt = ComboCurrentText (ctl);
-        DrawUiText (gfx, rt, txt, D2D1_RECT_F {cr.left + 10.f, cr.top, cr.right - 26.f, cr.bottom},
-                    gfx.Format (12.f, 400, 2 | 8), Pal::TextPrimary);
-        DrawUiText (gfx, rt, L"▾", D2D1_RECT_F {cr.right - 24.f, cr.top, cr.right - 6.f, cr.bottom},
-                    gfx.Format (11.f, 400, 4 | 8), Pal::TextSecondary);
+        DrawUiText (gfx, rt, txt,
+                    D2D1_RECT_F {cr.left + kComboTextInsetDip, cr.top, cr.right - kComboArrowZoneDip, cr.bottom},
+                    gfx.Format (kNativeStandInTextDip, 400, 2 | 8), Pal::TextPrimary);
+        const float cy = (cr.top + cr.bottom) * 0.5f;
+        const float cx = cr.right - kComboArrowCenterDip;
+        const float s = kComboArrowHalfDip;
+        Com<ID2D1SolidColorBrush> chevronFallback;
+        if (ID2D1SolidColorBrush* chevron = AcquireBrush (rt, Pal::TextSecondary, chevronFallback))
+        {
+            const D2D1_POINT_2F a {cx - s, cy - s * 0.5f};
+            const D2D1_POINT_2F b {cx, cy + s};
+            const D2D1_POINT_2F c {cx + s, cy - s * 0.5f};
+            rt->DrawLine (a, b, chevron, kComboChevronStrokeDip);
+            rt->DrawLine (b, c, chevron, kComboChevronStrokeDip);
+        }
     };
 
     DrawUiText (gfx, rt, L"02  音质档位", shifted (rQualityLabel), fLabel, Pal::TextPrimary);
@@ -7617,8 +7763,15 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
         const float maxThumbY = H - 8.f - thumbH;
         const float minThumbY = 48.f + 8.f;
         const float thumbY = minThumbY + (maxThumbY - minThumbY) * (drawerScroll / drawerScrollMax);
-        FillRect (rt, D2D1_RECT_F {drawerX + drawerWidth - 6.f, thumbY, drawerX + drawerWidth - 3.f, thumbY + thumbH},
-                  Pal::BorderStrong);
+        // The 3px thumb is snapped to whole device pixels (both axes): a fractional edge gets
+        // re-antialiased on every scroll tick and the thumb appears to shimmer while scrolling.
+        const float s = scale > 0.f ? scale : 1.f;
+        auto snapPx = [s] (float v) { return std::round (v * s) / s; };
+        const float thumbLeft = snapPx (drawerX + drawerWidth - 6.f);
+        const float thumbRight = std::max (thumbLeft + 1.f / s, snapPx (drawerX + drawerWidth - 3.f));
+        const float thumbTop = snapPx (thumbY);
+        const float thumbBottom = std::max (thumbTop + 1.f / s, snapPx (thumbY + thumbH));
+        FillRect (rt, D2D1_RECT_F {thumbLeft, thumbTop, thumbRight, thumbBottom}, Pal::BorderStrong);
     }
 
     FillRect (rt, D2D1_RECT_F {drawerX, 0.f, drawerX + drawerWidth, 48.f}, Hex (0x101012));
