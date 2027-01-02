@@ -47,14 +47,17 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 {{FILES_SECTION}}
 
 [Code]
-{ The default directory is the VST3 directory that directly contains the Netmusic.vst3 folder:
-  the machine-wide Common Files\VST3 for an all-users (admin) install, or the per-user Common
-  folder (%LOCALAPPDATA%\Programs\Common\VST3) for a current-user install. Both pages stay
-  editable in the wizard, and /DIR= overrides them in silent installs. }
+{ The default directory is the directory that directly contains the Netmusic.vst3 folder: a
+  Netmusic subfolder of the standard VST3 directory, i.e. the machine-wide Common Files\VST3
+  for an all-users (admin) install, or the per-user Common folder
+  (%LOCALAPPDATA%\Programs\Common\VST3) for a current-user install. The last path segment is
+  therefore the product name (Netmusic). Both pages stay editable in the wizard, and /DIR=
+  overrides the install directory verbatim in silent installs (no extra Netmusic subfolder is
+  appended). UsePreviousAppDir keeps an already remembered directory on upgrades. }
 function GetDefaultDirName(Param: String): String;
 begin
   if IsAdminInstallMode then
-    Result := ExpandConstant('{commoncf}\VST3')
+    Result := ExpandConstant('{commoncf}\VST3\Netmusic')
   else
-    Result := ExpandConstant('{usercf}\VST3');
+    Result := ExpandConstant('{usercf}\VST3\Netmusic');
 end;

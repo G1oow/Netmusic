@@ -53,21 +53,21 @@ node scripts/check-release-workflow.mjs --self-test  # 校验器自检（真实�
    ```
 
 3. **图形安装**：双击运行 `setup.exe`（未签名，SmartScreen 提示未知发布者时请核对上一步 SHA256 并确认来自官方发布页）。向导为简体中文：
-   - 启动时先选安装模式：「为所有用户（管理员）」（默认）装到标准 VST3 目录 `C:\Program Files\Common Files\VST3`，会触发 UAC 提权；「仅当前用户（免管理员）」装到 `%LOCALAPPDATA%\Programs\Common\VST3`；
+   - 启动时先选安装模式：「为所有用户（管理员）」（默认）装到标准 VST3 目录下的 `Netmusic` 子目录 `C:\Program Files\Common Files\VST3\Netmusic`，会触发 UAC 提权；「仅当前用户（免管理员）」装到 `%LOCALAPPDATA%\Programs\Common\VST3\Netmusic`（默认目录末级即 `Netmusic`，只适用于全新安装或此前未记住安装目录的情况——升级已装过的版本时 Inno Setup 会沿用上次的安装目录 `UsePreviousAppDir=yes`）；
    - 随后是欢迎页、安装前信息页、选择目标位置页（可保持默认、点「浏览…」或直接输入自定义目录——**该目录即直接包含 `Netmusic.vst3` 文件夹的 VST3 目录**）、安装进度与完成页；
    - 安装内容自包含：`<安装目录>\Netmusic.vst3\Contents\x86_64-win\Netmusic.vst3` 与同目录 `onnxruntime.dll`，模型 `Contents\Resources\beat_this_small0.onnx`、`Contents\Resources\keynet.onnx`，许可在 `Contents\Resources\licenses\`；另有 `<安装目录>\INSTALL.md` 与 Inno 自带卸载程序 `<安装目录>\unins000.exe`（另有 `unins000.dat`/`unins000.msg`）。没有单独的模型目录选项，也没有并列的 `<安装目录>\model\`。
 4. **命令行静默安装 / 卸载**（可选，便于脚本化；都是 Inno 标准参数，退出码 0 为成功）：
 
    ```powershell
-   .\Netmusic-0.2.0-win-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS                    # 管理员标准目录 C:\Program Files\Common Files\VST3
-   .\Netmusic-0.2.0-win-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER                  # 当前用户默认目录 %LOCALAPPDATA%\Programs\Common\VST3
+   .\Netmusic-0.2.0-win-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS                    # 管理员默认目录 C:\Program Files\Common Files\VST3\Netmusic
+   .\Netmusic-0.2.0-win-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER                  # 当前用户默认目录 %LOCALAPPDATA%\Programs\Common\VST3\Netmusic
    .\Netmusic-0.2.0-win-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR="D:\VST3"   # 自定义目录
    # 静默卸载（也可在 Windows「设置 → 应用 → 安装的应用」/ 控制面板里卸载）
    "D:\VST3\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
    ```
 
    安装前请关闭正在加载本插件的 FL Studio（被占用的文件按 Inno 默认机制处理）；Inno 安装自带完整性/哈希校验，并可用标准参数 `/LOG=<文件>` 记录安装日志。`/DIR=<目录>` 指定的是**直接包含 `Netmusic.vst3` 文件夹的 VST3 目录**（例如 `/DIR="D:\VST3"` 装完是 `D:\VST3\Netmusic.vst3\...` 与 `D:\VST3\INSTALL.md`）。
-5. **在 FL Studio 里找到插件**：装到管理员默认目录 `C:\Program Files\Common Files\VST3` 时通常直接重新扫描即可；装到当前用户默认目录 `%LOCALAPPDATA%\Programs\Common\VST3` 或自定义目录时，若重扫后未出现插件，按下一节把**直接包含 `Netmusic.vst3` 文件夹的那个目录**加为 FL 自定义 VST3 搜索路径（并把该条目 `plugclass` 改 `7`、`selected=1`）。模型与运行库都在 bundle `Contents\...` 内、随 bundle 一起移动，**不要只把内层 `Contents\x86_64-win\Netmusic.vst3` 单文件拷走**（会丢失同目录的 `onnxruntime.dll` 与模型）。高级用户如需外置模型目录可用 `NETMUSIC_MODELS_DIR` 显式覆盖（设置后独占只查该目录）。
+5. **在 FL Studio 里找到插件**：装到默认管理员目录 `C:\Program Files\Common Files\VST3\Netmusic`（在 FL 默认扫描的标准 VST3 目录 `C:\Program Files\Common Files\VST3` 之下）时通常直接重新扫描即可；装到当前用户默认目录 `%LOCALAPPDATA%\Programs\Common\VST3\Netmusic` 或自定义目录时，若重扫后未出现插件，按下一节把**直接包含 `Netmusic.vst3` 文件夹的那个目录**加为 FL 自定义 VST3 搜索路径（并把该条目 `plugclass` 改 `7`、`selected=1`）。模型与运行库都在 bundle `Contents\...` 内、随 bundle 一起移动，**不要只把内层 `Contents\x86_64-win\Netmusic.vst3` 单文件拷走**（会丢失同目录的 `onnxruntime.dll` 与模型）。高级用户如需外置模型目录可用 `NETMUSIC_MODELS_DIR` 显式覆盖（设置后独占只查该目录）。
 6. **卸载**：在 Windows「设置 → 应用 → 安装的应用」/ 控制面板里找到 `Netmusic VST3 插件` 卸载，或直接运行 `<安装目录>\unins000.exe`（静默：加 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`）。卸载只删除安装写入的文件与由它创建且已清空的目录：你后来放进安装目录的其它文件与非空目录不会被删除；运行时数据目录 `%LOCALAPPDATA%\NetmusicVST`（含登录态与缓存）不由卸载程序删除，可自行决定是否清理。之前装过旧版自研安装器的用户（会留下并列的 `model\` 与 `.netmusic-install.json`），建议先用系统卸载或手动清理旧安装目录，避免新旧两份模型并存。
 7. 运行时数据（`config.json`、`cache\`、`logs\`）固定在 `%LOCALAPPDATA%\NetmusicVST`，**不会写进安装目录**；即使安装目录的上级碰巧有 `AGENTS.md` 也不会改写位置。`config.json` 内是**明文** `MUSIC_U` / `__csrf`，请不要分享数据目录或把配置文件发给他人。设置抽屉的「运行时目录」会显示当前实际路径与模式提示。
 8. 当前发布的安装器与插件二进制均**未做代码签名**，Windows SmartScreen 可能提示「未知发布者」（与用 Inno 还是自研安装器无关）；请以上述 SHA256 校验为准，并只从官方发布页下载。安装器内嵌时间戳等、**两次打包不是字节完全一致**，所以只以发布页附带的同名 `.sha256` 为准。
@@ -76,7 +76,7 @@ node scripts/check-release-workflow.mjs --self-test  # 校验器自检（真实�
 ## 在 FL Studio 里加载
 
 - **开发构建**：FL Plugin Manager 添加自定义 VST3 搜索路径 `<仓库路径>\dist`（一次性），然后重新扫描插件。
-- **安装版**：装到管理员默认的标准 VST3 目录 `C:\Program Files\Common Files\VST3` 时，该目录通常已在 FL 默认扫描范围内，直接重新扫描即可；装到当前用户默认目录 `%LOCALAPPDATA%\Programs\Common\VST3` 或你在界面/`/DIR` 指定的自定义目录时，若未自动扫到，再把**那个安装目录**（直接包含 `Netmusic.vst3` 文件夹的 VST3 目录）添加为 FL 自定义 VST3 搜索路径。
+- **安装版**：装到默认管理员目录 `C:\Program Files\Common Files\VST3\Netmusic`（位于 FL 默认扫描的标准 VST3 目录内）时，通常直接重新扫描即可；装到当前用户默认目录 `%LOCALAPPDATA%\Programs\Common\VST3\Netmusic` 或你在界面/`/DIR` 指定的自定义目录时，若未自动扫到，再把**那个安装目录**（直接包含 `Netmusic.vst3` 文件夹的目录）添加为 FL 自定义 VST3 搜索路径。
 
 > **自定义路径关键步骤**（开发 `dist`、免管理员目录与自定义安装目录都需要）：FL 界面里添加的搜索路径默认被当作 VST2（注册表 `plugclass=0`，只扫 `.dll`），必须把该条目的 `plugclass` 改为 `7`（与 `C:\Program Files\Common Files\VST3\` 那条一致）并设 `selected=1`，否则扫不到 `Netmusic.vst3`：
 >
@@ -101,7 +101,7 @@ dist\Netmusic.vst3\
     Resources\licenses\{*.txt, *.md}
 ```
 
-Inno Setup 安装版（`<安装目录>` 即直接包含 `Netmusic.vst3` 文件夹的 VST3 目录：管理员默认模式为 `C:\Program Files\Common Files\VST3`，当前用户免管理员模式为 `%LOCALAPPDATA%\Programs\Common\VST3`；插件按 `FindModel` 的 `<module>\..\Resources` 自动找到模型）：
+Inno Setup 安装版（`<安装目录>` 即直接包含 `Netmusic.vst3` 文件夹的那个目录：管理员默认模式为 `C:\Program Files\Common Files\VST3\Netmusic`，当前用户免管理员模式为 `%LOCALAPPDATA%\Programs\Common\VST3\Netmusic`，`/DIR=` 指定的目录原样使用、不再追加 `Netmusic` 子目录；插件按 `FindModel` 的 `<module>\..\Resources` 自动找到模型）：
 
 ```text
 <安装目录>\
@@ -159,7 +159,7 @@ node scripts/package-release.mjs                   # 真实打包（或加 --ski
 
 ## 运行时数据与登录态安全
 
-- 运行时数据目录按场景唯一确定（详见 ADR 0003 修订 / ADR 0011 / ADR 0013）：**开发构建**（模块位于 `<仓库>\dist\Netmusic.vst3\` 下且祖先目录含 `AGENTS.md`）用仓库根的 `.runtime/`（已 gitignore）；**安装/分发版**（Inno 安装器装到默认标准目录 `C:\Program Files\Common Files\VST3`、免管理员默认目录、任意自定义目录、手动复制到 `C:\Program Files\Common Files\VST3` 或 FL 自定义搜索路径，即使上级碰巧有 stray `AGENTS.md`）固定用 `%LOCALAPPDATA%\NetmusicVST`；环境变量 `NETMUSIC_DATA_DIR` 非空时优先覆盖。
+- 运行时数据目录按场景唯一确定（详见 ADR 0003 修订 / ADR 0011 / ADR 0013）：**开发构建**（模块位于 `<仓库>\dist\Netmusic.vst3\` 下且祖先目录含 `AGENTS.md`）用仓库根的 `.runtime/`（已 gitignore）；**安装/分发版**（Inno 安装器装到默认目录 `C:\Program Files\Common Files\VST3\Netmusic`、免管理员默认目录、任意自定义目录、手动复制到 `C:\Program Files\Common Files\VST3` 或 FL 自定义搜索路径，即使上级碰巧有 stray `AGENTS.md`）固定用 `%LOCALAPPDATA%\NetmusicVST`；环境变量 `NETMUSIC_DATA_DIR` 非空时优先覆盖。
 - 数据目录内容：`config.json`（**明文**保存登录态 `MUSIC_U` / `__csrf`，以及音质、字体、缩放字段）、`cache\<songId>\<歌手 - 标题> [<档位>].<ext>` 与同目录 `<音频文件名>.meta.txt`（`ext/quality/size/md5` 缓存元数据，缺失或不匹配即视为缓存未命中并重新下载）、分析旁挂缓存 `<音频文件名>.analysis.txt`（`version=4`、`source=model`、`models=<模型指纹>`，只在 BPM 与调性都来自模型时写入）、`logs\plugin.log`（编辑器诊断日志）。
 - 插件 bundle / 安装目录**永不写入**运行时文件：`editortest` 结束前扫描 `dist/Netmusic.vst3` 断言无配置/缓存/日志残留，`package-release.mjs` 自验也断言安装目录在 `probe` 与模型验证过程中不被写入额外文件。设置抽屉的「运行时目录」只读框显示当前路径，下方提示行按 `override` / `installed` / `repo` 给出中文说明，不可写时改用警示色（日志 `event=data-dir mode=... writable=0|1 warn=0|1 pathHex=... noteHex=...`，不记录明文路径）。仓库改名、移动会改变开发构建的数据位置，安装版不受影响。
 - 登录态在磁盘上以**明文**保存（本机任何进程/备份均可读）；日志不会记录 Cookie 值（`editortest` 对全日志做明文与 hex 双重扫描断言）。`config.json` 损坏时会被备份为 `config.json.corrupt-<timestamp>` 并在界面提示，不会静默丢登录态。

@@ -7,12 +7,14 @@
 - `{{SETUP_NAME}}`：唯一的发行文件（安装向导，内含插件、运行库、模型与许可；安装完成后可删除）。
 - `{{SETUP_NAME}}.sha256`：校验文件（格式 `<sha256>  <文件名>`）。
 
-安装向导把文件装进「**直接包含 `Netmusic.vst3` 文件夹的那个目录**」（下称 `<安装目录>`，即 Inno Setup 的 `{app}`）。图形界面启动时可选两种安装模式：
+安装向导把文件装进「**直接包含 `Netmusic.vst3` 文件夹的那个目录**」（下称 `<安装目录>`，即 Inno Setup 的 `{app}`）。图形界面启动时可选两种安装模式，默认目录是标准 VST3 目录下的 `Netmusic` 子目录（末级目录名即 `Netmusic`）：
 
 | 安装模式 | 默认安装目录 |
 |---|---|
-| 为所有用户安装（管理员，默认） | `C:\Program Files\Common Files\VST3` |
-| 仅当前用户安装（无需管理员权限） | `%LOCALAPPDATA%\Programs\Common\VST3` |
+| 为所有用户安装（管理员，默认） | `C:\Program Files\Common Files\VST3\Netmusic` |
+| 仅当前用户安装（无需管理员权限） | `%LOCALAPPDATA%\Programs\Common\VST3\Netmusic` |
+
+上述默认目录针对全新安装（或此前未记住安装目录的情况）：升级已装过本插件的用户时，Inno Setup 会沿用上次的安装目录（`UsePreviousAppDir=yes`），不会强制搬到新默认目录。
 
 随后的向导页可点「浏览…」或直接输入自定义目录。安装完成后的目录结构：
 
@@ -33,31 +35,31 @@
 ## 安装（Inno Setup 中文向导）
 ### 图形界面
 1. 双击 `{{SETUP_NAME}}`。
-2. 在「安装模式」对话框选择「**为所有用户安装（管理员）**」（默认目录 `C:\Program Files\Common Files\VST3`）或「**仅当前用户安装**」（默认目录 `%LOCALAPPDATA%\Programs\Common\VST3`，无需管理员权限）。
+2. 在「安装模式」对话框选择「**为所有用户安装（管理员）**」（默认目录 `C:\Program Files\Common Files\VST3\Netmusic`）或「**仅当前用户安装**」（默认目录 `%LOCALAPPDATA%\Programs\Common\VST3\Netmusic`，无需管理员权限）。
 3. 在「选择目标位置」页确认安装目录，或点「浏览…」/直接输入自定义目录（该目录将直接包含 `Netmusic.vst3` 文件夹）。
 4. 「安装前说明」页可查看安装布局、运行数据目录、未签名提示；点「安装」开始。
 5. 安装完成后按下方「FL Studio 加载设置」加载插件。
 
 ### 命令行静默安装
 ```powershell
-# 管理员标准目录（在管理员终端运行）：装到 C:\Program Files\Common Files\VST3
+# 管理员默认目录（在管理员终端运行）：装到 C:\Program Files\Common Files\VST3\Netmusic
 .\{{SETUP_NAME}} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS
 
-# 当前用户免管理员默认目录：装到 %LOCALAPPDATA%\Programs\Common\VST3
+# 当前用户免管理员默认目录：装到 %LOCALAPPDATA%\Programs\Common\VST3\Netmusic
 .\{{SETUP_NAME}} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER
 
 # 自定义目录（示例：当前用户安装到 D:\VST3）
 # 安装后为 D:\VST3\Netmusic.vst3\... 与 D:\VST3\INSTALL.md
 .\{{SETUP_NAME}} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR="D:\VST3"
 ```
-- `/DIR=` 指定的是**直接包含 `Netmusic.vst3` 文件夹的那个目录**（Inno 的 `{app}`，不要把 `\Netmusic.vst3` 写进 `/DIR=`）。
+- `/DIR=` 指定的是**直接包含 `Netmusic.vst3` 文件夹的那个目录**（Inno 的 `{app}`，不要把 `\Netmusic.vst3` 写进 `/DIR=`）；`/DIR=` 给出的目录原样作为安装目录使用，不会再追加 `Netmusic` 子目录。
 - 建议安装前先关闭 FL Studio：安装器会尝试自动关闭占用文件的程序（`CloseApplications=yes`），安装完成后**不会**自动重启宿主（`RestartApplications=no`）。
 - 安装包完整性由 Inno Setup 自身校验：安装程序被修改或损坏时会报错退出，不会写入半截文件。
 - 运行数据始终写入 `%LOCALAPPDATA%\NetmusicVST`，安装目录保持纯净，不会产生 `config.json`、`cache\` 或 `logs\`。
 
 ## FL Studio 加载设置
-1. **装在默认管理员目录 `C:\Program Files\Common Files\VST3`**：这是 FL Studio 默认扫描的标准 VST3 路径，只需 `Options → Manage plugins → Plugin Manager` 点「Find more plugins」（重新扫描），即可在列表中找到 `Netmusic`（Audio Module Class / Fx）。
-2. **装在免管理员目录 `%LOCALAPPDATA%\Programs\Common\VST3` 或自定义目录（例如 `D:\VST3`）**：在 Plugin Manager 用 `Add path` 添加**直接包含 `Netmusic.vst3` 文件夹的那个目录**（不要加内层 `Contents\...`）。
+1. **装在默认管理员目录 `C:\Program Files\Common Files\VST3\Netmusic`**：它在 FL Studio 默认扫描的标准 VST3 目录 `C:\Program Files\Common Files\VST3` 之下，通常只需 `Options → Manage plugins → Plugin Manager` 点「Find more plugins」（重新扫描），即可在列表中找到 `Netmusic`（Audio Module Class / Fx）；若重扫后仍未出现，按第 2 步把 `C:\Program Files\Common Files\VST3\Netmusic` 加为自定义搜索路径。
+2. **装在默认免管理员目录 `%LOCALAPPDATA%\Programs\Common\VST3\Netmusic` 或自定义目录（例如 `D:\VST3`）**：在 Plugin Manager 用 `Add path` 添加**直接包含 `Netmusic.vst3` 文件夹的那个目录**（不要加内层 `Contents\...`）。
 3. 新添加的搜索路径在 FL 里默认被当作 VST2（注册表 `plugclass=0`，只扫描 `.dll`）；若该自定义路径扫描不到 VST3，请把注册表 `HKCU\SOFTWARE\Image-Line\Shared\Plugin search paths\List\<n>\plugclass` 改为 `7` 并设 `selected=1`，然后再点「Find more plugins」重新扫描。
 4. 重新扫描后在插件列表中找到 `Netmusic`（Audio Module Class / Fx）加载。
 5. **不要只把 `Contents\x86_64-win\Netmusic.vst3` 单文件拷走**：整个 `Netmusic.vst3` bundle 是自包含的（插件 + `onnxruntime.dll` + 模型 + 许可），只拷单文件会同时缺运行库与模型，插件会退化成内置 DSP 估计。

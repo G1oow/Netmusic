@@ -56,6 +56,14 @@ const HKCU_UNINSTALL_KEY = `${HKCU_UNINSTALL_ROOT}\\${INNO_UNINSTALL_KEY}`;
 const INNO_UNINSTALLER_FILES = ['unins000.exe', 'unins000.dat', 'unins000.msg'];
 const MODEL_BUNDLE_TARGET_PREFIX = 'Contents/Resources/';
 
+// Default install directory (Inno `{app}`) of a fresh install: a `Netmusic` subfolder of the
+// standard VST3 directory, so the last path segment is the product name (issue #22) while the
+// parent stays in FL Studio's default VST3 scan directory. An explicit `/DIR=<dir>` is used
+// verbatim as `{app}` instead — no extra `Netmusic` segment is appended.
+const DEFAULT_INSTALL_DIR_LEAF = PROJECT_NAME;
+const DEFAULT_INSTALL_DIR_ADMIN = `C:\\Program Files\\Common Files\\VST3\\${DEFAULT_INSTALL_DIR_LEAF}`;
+const DEFAULT_INSTALL_DIR_USER = `%LOCALAPPDATA%\\Programs\\Common\\VST3\\${DEFAULT_INSTALL_DIR_LEAF}`;
+
 //--- manifest ------------------------------------------------------------------------------------
 export function loadManifest(repoRoot, manifestFile) {
   if (!manifestFile) {
@@ -225,7 +233,8 @@ export function forbiddenPathReason(entryPath) {
 
 //--- install layout --------------------------------------------------------------------------------
 // Maps a package plan onto the installed layout under <InstallDir> (the Inno `{app}` directory,
-// i.e. the VST3 directory that directly contains the Netmusic.vst3 folder):
+// i.e. the directory that directly contains the Netmusic.vst3 folder — by default the Netmusic
+// subfolder of the standard VST3 directory, or whatever an explicit /DIR= names):
 //   Netmusic.vst3\Contents\x86_64-win\Netmusic.vst3   (plugin)
 //   Netmusic.vst3\<bundleTarget>                      (runtime assets, e.g. onnxruntime.dll in bin dir)
 //   Netmusic.vst3\Contents\Resources\<name>           (model assets, inside the self-contained bundle)
@@ -428,15 +437,16 @@ export function renderInfoBefore(plan, setupName) {
   lines.push('');
   lines.push(`- 安装程序：${setupName}（Inno Setup 中文安装向导）。`);
   lines.push('- 安装模式：图形界面启动时可选择「为所有用户安装（管理员）」或「仅当前用户安装（无需管理员）」，');
-  lines.push('  默认目录分别是标准 VST3 目录 C:\\Program Files\\Common Files\\VST3 与 %LOCALAPPDATA%\\Programs\\Common\\VST3；');
-  lines.push('  安装目录即「直接包含 Netmusic.vst3 文件夹的那个目录」，向导中可浏览或输入自定义目录。');
+  lines.push(`  默认目录分别是标准 VST3 目录下的 ${DEFAULT_INSTALL_DIR_ADMIN} 与 ${DEFAULT_INSTALL_DIR_USER}；`);
+  lines.push('  安装目录即「直接包含 Netmusic.vst3 文件夹的那个目录」，向导中可浏览或输入自定义目录；');
+  lines.push('  /DIR=<目录> 指定的目录原样作为安装目录使用，不再追加 Netmusic 子目录。');
   lines.push('- 安装内容：整个 Netmusic.vst3 插件 bundle 与 INSTALL.md。');
   lines.push('  插件二进制与 onnxruntime.dll 位于 Netmusic.vst3\\Contents\\x86_64-win\\；');
   lines.push('  本地分析模型（.onnx）与第三方许可位于 Netmusic.vst3\\Contents\\Resources\\（含 licenses\\）。');
   lines.push('  不再有外置的 model 目录，bundle 自包含，请不要只拷走 Netmusic.vst3 单文件。');
   lines.push('- 运行时数据（config.json、cache、logs）固定写入 %LOCALAPPDATA%\\NetmusicVST，安装目录保持纯净。');
   lines.push('- 建议先关闭 FL Studio 再安装；安装完成后卸载项会出现在 Windows「设置 → 应用 → 安装的应用」。');
-  lines.push('- 若安装到 C:\\Program Files\\Common Files\\VST3，FL Studio 重新扫描即可找到插件；');
+  lines.push(`- 若安装到默认管理员目录 ${DEFAULT_INSTALL_DIR_ADMIN}（位于 FL Studio 默认扫描的标准 VST3 目录内），重新扫描通常即可找到插件；`);
   lines.push('  安装到其它目录时需在 FL Plugin Manager 添加该目录作为 VST3 搜索路径（详见安装后的 INSTALL.md）。');
   lines.push('- 本安装程序与插件 Netmusic.vst3 均未做代码签名，Windows SmartScreen 可能提示「未知发布者」；');
   lines.push('  请核对同目录 .sha256 校验值并仅从官方发布页下载。');
@@ -990,7 +1000,8 @@ function verifyPackage({ plan, setupPath, shaPath, setupName, repoRoot, probeExe
       'Contents\\Resources',
       'unins000.exe',
       '应用和功能',
-      'C:\\Program Files\\Common Files\\VST3',
+      DEFAULT_INSTALL_DIR_ADMIN,
+      DEFAULT_INSTALL_DIR_USER,
     ]) {
       if (!installText.includes(required)) {
         throw new PackageError(`INSTALL.md 缺少必需说明：${required}`);
@@ -1792,10 +1803,19 @@ function runSelfTest() {
       'install notes document the Inno silent switches, plugclass, cookie handling and SmartScreen',
     );
     ok(
-      installResearch.includes('C:\\Program Files\\Common Files\\VST3') &&
-        installResearch.includes('%LOCALAPPDATA%\\Programs\\Common\\VST3') &&
+      installResearch.includes(`| 为所有用户安装（管理员，默认） | \`${DEFAULT_INSTALL_DIR_ADMIN}\` |`) &&
+        installResearch.includes(`| 仅当前用户安装（无需管理员权限） | \`${DEFAULT_INSTALL_DIR_USER}\` |`) &&
         installResearch.includes('Inno Setup'),
-      'install notes document both default VST3 directories and the Inno Setup wizard',
+      'install notes table pins both default install directories (<standard VST3 dir>\\Netmusic) and the Inno Setup wizard',
+    );
+    ok(
+      DEFAULT_INSTALL_DIR_LEAF === 'Netmusic' &&
+        [DEFAULT_INSTALL_DIR_ADMIN, DEFAULT_INSTALL_DIR_USER].every((p) => p.split('\\').pop() === 'Netmusic') &&
+        installResearch.includes(`\`${DEFAULT_INSTALL_DIR_ADMIN}\``) &&
+        installResearch.includes(`\`${DEFAULT_INSTALL_DIR_USER}\``) &&
+        !installResearch.includes('| `C:\\Program Files\\Common Files\\VST3` |') &&
+        !installResearch.includes('| `%LOCALAPPDATA%\\Programs\\Common\\VST3` |'),
+      'both default install directories end with the Netmusic leaf segment (the bare standard VST3 dir is no longer a default install dir)',
     );
     ok(
       installResearch.includes('Contents\\Resources') &&
@@ -1830,9 +1850,10 @@ function runSelfTest() {
     );
     ok(
       notesResearch.includes('Inno Setup') &&
-        notesResearch.includes('C:\\Program Files\\Common Files\\VST3') &&
+        notesResearch.includes(DEFAULT_INSTALL_DIR_ADMIN) &&
+        notesResearch.includes(DEFAULT_INSTALL_DIR_USER) &&
         notesResearch.includes('unins000.exe'),
-      'release notes describe the Inno Setup installer, the standard VST3 dir and uninstaller',
+      'release notes describe the Inno Setup installer, both default install dirs (leaf = Netmusic) and uninstaller',
     );
     const notesPublic = renderReleaseNotes(publicPlan, publicSetupName);
     ok(
@@ -1855,6 +1876,12 @@ function runSelfTest() {
         infoResearch.includes('SmartScreen') &&
         infoResearch.includes('FL Studio'),
       'installer info-before text documents the bundle layout, data dir, SmartScreen and FL Studio',
+    );
+    ok(
+      infoResearch.includes(DEFAULT_INSTALL_DIR_ADMIN) &&
+        infoResearch.includes(DEFAULT_INSTALL_DIR_USER) &&
+        infoResearch.includes('FL Studio'),
+      'installer info-before text names both default install directories (leaf segment = Netmusic)',
     );
     const infoPublic = renderInfoBefore(publicPlan, publicSetupName);
     ok(
@@ -1928,8 +1955,29 @@ function runSelfTest() {
       'Inno script installs models into {app}\\Netmusic.vst3\\Contents\\Resources and INSTALL.md into {app}',
     );
     ok(
-      /\[Code\][\s\S]*GetDefaultDirName[\s\S]*IsAdminInstallMode[\s\S]*\{commoncf\}[\s\S]*else[\s\S]*\{usercf\}/.test(iss),
-      'Inno [Code] GetDefaultDirName returns {commoncf}\\VST3 for admin and {usercf}\\VST3 otherwise',
+      iss.includes("Result := ExpandConstant('{commoncf}\\VST3\\Netmusic')") &&
+        iss.includes("Result := ExpandConstant('{usercf}\\VST3\\Netmusic')"),
+      'Inno [Code] GetDefaultDirName returns {commoncf}\\VST3\\Netmusic for admin and {usercf}\\VST3\\Netmusic otherwise',
+    );
+    ok(
+      /\[Code\][\s\S]*GetDefaultDirName[\s\S]*IsAdminInstallMode[\s\S]*ExpandConstant\('\{commoncf\}\\VST3\\Netmusic'\)[\s\S]*else[\s\S]*ExpandConstant\('\{usercf\}\\VST3\\Netmusic'\);/.test(
+        iss,
+      ),
+      'Inno [Code] keeps the admin/else branches with the exact VST3\\Netmusic defaults',
+    );
+    const defaultDirConsts = [...iss.matchAll(/ExpandConstant\('(\{[a-z]+\}[^']*)'\)/g)].map((m) => m[1]);
+    ok(
+      defaultDirConsts.length === 2 &&
+        defaultDirConsts.every((p) => p.split('\\').pop() === 'Netmusic') &&
+        defaultDirConsts.includes('{commoncf}\\VST3\\Netmusic') &&
+        defaultDirConsts.includes('{usercf}\\VST3\\Netmusic'),
+      'every default install directory ends with the Netmusic leaf segment',
+    );
+    const destDirs = [...iss.matchAll(/DestDir: "([^"]*)"/g)].map((m) => m[1]);
+    ok(
+      destDirs.length === researchLayout.entries.length &&
+        destDirs.every((d) => d === '{app}' || d.startsWith('{app}\\Netmusic.vst3\\')),
+      'every DestDir is {app} or under {app}\\Netmusic.vst3, so an explicit /DIR= is used verbatim (no extra Netmusic subdirectory)',
     );
     ok(!/\{\{[A-Za-z0-9_]+\}\}/.test(iss), 'rendered Inno script has no leftover placeholders');
 

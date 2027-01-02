@@ -11,7 +11,7 @@ ADR 0012 落地了自研原生 `setup.exe`：单文件 C++ 安装/卸载器内�
 用户验收后明确指出：安装器的窗口界面、交互流程与卸载方式都不像常见安装器。希望改为**通用安装器体验**：
 
 1. 常规的安装向导（欢迎页、安装前说明、选择目标位置、安装进度、完成），简体中文；
-2. 支持**标准 VST3 目录**（默认 `C:\Program Files\Common Files\VST3`，装完 FL Studio 默认扫描即可发现）同时保留自定义目录与**免管理员安装**；
+2. 支持**标准 VST3 目录**（默认 `C:\Program Files\Common Files\VST3`，装完 FL Studio 默认扫描即可发现；默认目录末级后由 Issue #22 改为 `Netmusic`，见第 8 节修订）同时保留自定义目录与**免管理员安装**；
 3. 在 Windows「设置 → 应用 → 安装的应用」/ 控制面板里有卸载项，而不是只能手动运行安装目录里的卸载程序；
 4. 插件 bundle 自包含（模型与运行库、许可都在 `Netmusic.vst3` 内），不再外置 `model\` 迫使额外配置搜索路径。
 
@@ -42,11 +42,11 @@ ADR 0012 当初否决 Inno Setup / NSIS / WiX 的理由是「它们不在 `.tool
 ### 2. 安装模式、默认目录与自定义目录
 
 - `scripts/installer/netmusic.iss` 是唯一安装器模板（被 `package-release.mjs` 读入、替换 `{{...}}` 占位符后写到系统临时目录编译，用完即删）。关键指令：固定 `AppId=Netmusic.VST3.G1oow`、`PrivilegesRequired=admin` + `PrivilegesRequiredOverridesAllowed=dialog commandline`、`UsePreviousPrivileges=no`、`UsePreviousAppDir=yes`、`DefaultDirName={code:GetDefaultDirName}`、`ArchitecturesAllowed/InstallIn64BitMode=x64compatible`、`DisableProgramGroupPage=yes`、`DisableStartupPrompt=yes`、`CloseApplications=yes`、`RestartApplications=no`、`Compression=lzma2` + `SolidCompression=yes`、`WizardStyle=modern`、`InfoBeforeFile`（中文安装前说明），只启用 `ChineseSimplified.isl` 一种语言（没有语言选择弹窗），无 `[Icons]` 开始菜单快捷方式。
-- `[Code] GetDefaultDirName`：管理员（所有用户）模式默认 `ExpandConstant('{commoncf}\VST3')`，即 `C:\Program Files\Common Files\VST3`；当前用户免管理员模式默认 `ExpandConstant('{usercf}\VST3')`，即 `%LOCALAPPDATA%\Programs\Common\VST3`。`/DIR=<目录>` 覆盖的是 `{app}`——**直接包含 `Netmusic.vst3` 文件夹的 VST3 目录**（例如 `/DIR="D:\VST3"` 装完为 `D:\VST3\Netmusic.vst3\...` 与 `D:\VST3\INSTALL.md`）。
+- `[Code] GetDefaultDirName`：管理员（所有用户）模式默认 `ExpandConstant('{commoncf}\VST3\Netmusic')`，即 `C:\Program Files\Common Files\VST3\Netmusic`；当前用户免管理员模式默认 `ExpandConstant('{usercf}\VST3\Netmusic')`，即 `%LOCALAPPDATA%\Programs\Common\VST3\Netmusic`（默认目录末级为 `Netmusic`，见第 8 节修订）。`/DIR=<目录>` 覆盖的是 `{app}`——**直接包含 `Netmusic.vst3` 文件夹的目录**（例如 `/DIR="D:\VST3"` 装完为 `D:\VST3\Netmusic.vst3\...` 与 `D:\VST3\INSTALL.md`；`/DIR=` 给出的目录原样使用，不追加 `Netmusic` 子目录）。
 - 图形界面：启动时（GUI、非 `/ALLUSERS`、非 `/CURRENTUSER` 且未被记忆覆盖时）显示安装模式对话框让用户选「为所有用户（管理员）」或「仅当前用户（免管理员）」，默认管理员模式；随后是简体中文标准 Inno 向导页（欢迎 / 安装前信息 / 选择目标位置（可浏览或输入自定义目录）/ 安装进度 / 完成）。
-- 默认管理员目录本身就在 FL 的默认扫描路径里，重扫即可；免管理员的 `%LOCALAPPDATA%\Programs\Common\VST3` 或自定义目录不在默认扫描内时，用户需在 FL Plugin Manager 添加「直接包含 `Netmusic.vst3` 文件夹的目录」为搜索路径（并照旧把该条目的 `plugclass` 改为 `7`、`selected=1` 后重扫）。**安装器仍不自动改写 FL 注册表搜索路径**（理由同 ADR 0012，且现在大多数用户用默认目录则完全不必改）。
+- 默认管理员目录 `C:\Program Files\Common Files\VST3\Netmusic` 位于 FL 默认扫描的标准 VST3 目录 `C:\Program Files\Common Files\VST3` 之下，重扫即可（若该 FL 未递归扫描子目录，则把 `C:\Program Files\Common Files\VST3\Netmusic` 加为自定义搜索路径）；免管理员的 `%LOCALAPPDATA%\Programs\Common\VST3\Netmusic` 或自定义目录不在默认扫描内时，用户需在 FL Plugin Manager 添加「直接包含 `Netmusic.vst3` 文件夹的目录」为搜索路径（并照旧把该条目的 `plugclass` 改为 `7`、`selected=1` 后重扫）。**安装器仍不自动改写 FL 注册表搜索路径**（理由同 ADR 0012，且现在大多数用户用默认目录则完全不必改）。
 - 静默命令（Inno 标准参数，退出码 `0` 为成功，不再输出自研的 `install=ok` 键值行）：
-  - 管理员标准目录：`.\<setup>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS`
+  - 管理员默认目录：`.\<setup>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS`（装到 `C:\Program Files\Common Files\VST3\Netmusic`）
   - 当前用户免管理员默认目录：`.\<setup>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER`
   - 自定义目录：`.\<setup>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR="D:\VST3"`
   - 静默卸载：`"<InstallDir>\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`（或 `/SILENT`）
@@ -57,7 +57,7 @@ ADR 0012 当初否决 Inno Setup / NSIS / WiX 的理由是「它们不在 `.tool
 安装后的目录布局：
 
 ```text
-<InstallDir>（即 VST3 目录，如 C:\Program Files\Common Files\VST3）\
+<InstallDir>（即直接包含 Netmusic.vst3 文件夹的目录，默认如 C:\Program Files\Common Files\VST3\Netmusic）\
   Netmusic.vst3\
     Contents\
       x86_64-win\Netmusic.vst3
@@ -88,13 +88,13 @@ ADR 0012 当初否决 Inno Setup / NSIS / WiX 的理由是「它们不在 `.tool
 - Inno 自动注册卸载项 `Uninstall\Netmusic.VST3.G1oow_is1`（管理员安装写 HKLM，当前用户安装写 HKCU），在 Windows「设置 → 应用 → 安装的应用」与控制面板可见并可卸载；也可直接运行 `<InstallDir>\unins000.exe`。
 - 卸载只删安装写入的文件及由它创建且已清空的目录，**保留**用户放进安装目录的额外文件与非空目录；**不删** `%LOCALAPPDATA%\NetmusicVST`（含明文 Cookie 与缓存）。
 - Inno 安装自带完整性/哈希校验；文件被 FL 占用时按 Inno 默认机制处理（`CloseApplications=yes`，文档建议安装前关闭 FL Studio）。
-- 运行时数据目录硬规则不变：安装版（无论装到 `C:\Program Files\Common Files\VST3`、自定义目录还是免管理员目录）固定 `%LOCALAPPDATA%\NetmusicVST`（或 `NETMUSIC_DATA_DIR` 覆盖）；仅仓库 `dist\Netmusic.vst3` 开发构建用仓库 `.runtime/`；安装目录永不写 `config.json`/`cache`/`logs`。
+- 运行时数据目录硬规则不变：安装版（无论装到默认目录 `C:\Program Files\Common Files\VST3\Netmusic`、自定义目录还是免管理员目录）固定 `%LOCALAPPDATA%\NetmusicVST`（或 `NETMUSIC_DATA_DIR` 覆盖）；仅仓库 `dist\Netmusic.vst3` 开发构建用仓库 `.runtime/`；安装目录永不写 `config.json`/`cache`/`logs`。
 - 许可门禁不变：`public` 拒绝任何非 `allowed` 资产；`non-commercial-research` 要求含受限资产，并在文件名、`INSTALL.md`、Release Notes、安装前 `InfoBeforeFile` 中带非商业提示并点名受限资产；`selectLicensesForAssets` 规则不变。
 - 仍未做代码签名（SmartScreen 提示与 Inno/自研无关，需购买证书签名才消除），继续在文档与 Release Notes 披露并核对 `.sha256`；项目自身无 LICENSE 如实披露。
 
 ### 6. 自验策略（`verifyPackage` 在每次真实打包时执行）
 
-`node scripts/package-release.mjs --self-test` 是**纯离线自测**（当前 75 条断言，不联网、不调 ISCC、不做真实安装），覆盖许可门禁、布局映射、黑名单加固、模板与 Inno 脚本生成、CLI 参数解析等。端到端安装自验在每次正常执行 `package-release.mjs` 打包时自动跑 `verifyPackage`：
+`node scripts/package-release.mjs --self-test` 是**纯离线自测**（当前 80 条断言，不联网、不调 ISCC、不做真实安装），覆盖许可门禁、布局映射、黑名单加固、模板与 Inno 脚本生成（含默认安装目录末级为 `Netmusic` 与 `/DIR=` 不追加子目录）、CLI 参数解析等。端到端安装自验在每次正常执行 `package-release.mjs` 打包时自动跑 `verifyPackage`：
 
 1. 核对 `.sha256` 与产物 PE 头；备份（若有）HKCU `Netmusic.VST3.G1oow_is1` 卸载注册键；
 2. `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CURRENTUSER /DIR=<中文+空格临时目录> /LOG=<日志>` 真实静默安装并断言退出码 0；
@@ -114,18 +114,26 @@ ADR 0012 当初否决 Inno Setup / NSIS / WiX 的理由是「它们不在 `.tool
 - 本地 `dev` 分支已完成上述实现与本地全链路验证：一次完整 `package-release.mjs` 退出码 0，`0.2.0` 安装器约 14.97 MB（14,967,460 字节），压缩率优于旧 XPRESS_HUFF 容器。
 - **尚未 `git push`**：GitHub Actions 远端 Inno 打包链路还未在远端实跑；`v0.2.0` 远端流水线（run `53194520172`）跑的是 ADR 0012 的旧自研安装器，该历史事实保留不变。workflow 结构未改（bootstrap、打包参数、`*-setup.exe` 与 `.sha256` 检查完全兼容），本地按用户要求不跑 `editortest.exe`，CI `build.mjs --test` 仍包含它。
 
+### 8. 修订（Issue #22）：默认安装目录末级改为 `Netmusic`
+
+- 问题：默认安装目录末级是 `VST3`（`C:\Program Files\Common Files\VST3` / `%LOCALAPPDATA%\Programs\Common\VST3`），安装目录本身不带产品名，与其它厂商的 VST3 混在同一个目录里，卸载/清理时难以辨认归属。
+- 决策：`scripts/installer/netmusic.iss` 的 `GetDefaultDirName` 改为 `ExpandConstant('{commoncf}\VST3\Netmusic')` 与 `ExpandConstant('{usercf}\VST3\Netmusic')`，即默认安装目录为 `C:\Program Files\Common Files\VST3\Netmusic` 与 `%LOCALAPPDATA%\Programs\Common\VST3\Netmusic`。末级目录名即产品名 `Netmusic`，父目录仍是 FL Studio 默认扫描的标准 VST3 目录；bundle 仍是 `<InstallDir>\Netmusic.vst3\Contents\...`，安装布局、`planInstallLayout`、`FindModel` 的 `<module>\..\Resources` 全部不变。
+- `/DIR=<目录>` 语义不变：显式传入时 `{app}` 就是该目录（直接放 `Netmusic.vst3`），**不再追加 `Netmusic` 子目录**；`DestDir` 仍是 `{app}` 或 `{app}\Netmusic.vst3\...`。
+- `UsePreviousAppDir=yes` 不变：默认目录只对全新安装（或此前未记住安装目录）生效，升级已安装过的版本时 Inno Setup 沿用上次记住的安装目录，不强制搬迁老用户的安装。
+- 自测收紧：`package-release.mjs --self-test` 从「包含 `C:\Program Files\Common Files\VST3` 子串」改为断言完整新默认路径（`…\VST3\Netmusic` 与 `%LOCALAPPDATA%\Programs\Common\VST3\Netmusic`）、`GetDefaultDirName` 的两个 `ExpandConstant` 字面量精确匹配、默认目录末级恰为 `Netmusic`、所有 `DestDir` 仍为 `{app}` 或 `{app}\Netmusic.vst3\...`（`/DIR=` 不追加子目录）；`verifyPackage` 对 `INSTALL.md` 的必需文案同步改为新默认路径。
+
 ## 被否决的替代方案
 
 - **NSIS 3**：官方提供 zip 便携包，解出到 `.toolchain` 最方便，在音频插件圈也常见；但默认向导 UI 较旧、要做出体面的中文现代界面需要额外脚本与插件定制，许可（zlib/libpng）与脚本可维护性都不如 Inno 的现成 `WizardStyle=modern`。作为次选未采用。
 - **WiX / MSI**：标准事务回滚与企业部署（GPO）能力强，但面向单个 VST3 插件偏重；WiX v4/v5 还需要 .NET SDK 进 `.toolchain`，构建链膨胀；模型放在 bundle 内用 MSI 表达同样不自然，且卸载语义对「用户往安装目录放文件」的宽容度不如 Inno。未采用。
 - **沿用 ADR 0012 的自研安装器**：被用户明确否决——界面与卸载方式不像常见安装器，且需要长期维护 3600+ 行 C++ 表单/容器/事务/清单卸载协议以及两套打包自验实现。
 - **MSIX / Velopack 等现代打包器**：MSIX 的版本化安装目录（`WindowsApps\<name>_<version>`）会破坏 DAW 对 VST3 路径稳定的假设，且模型查找依赖的 `..\Resources` 相对路径失效；Velopack 等自动更新框架面向独立应用，会改写安装目录与启动入口，不适合被宿主直接加载的 VST3 插件。均未采用。
-- **让安装器自动改写 FL Studio 注册表搜索路径**：沿用 ADR 0012 的否决理由（不代改宿主私有配置）；新方案下默认管理员目录本就是 FL 标准扫描路径，需要手工添加的只剩自定义目录与免管理员目录。
+- **让安装器自动改写 FL Studio 注册表搜索路径**：沿用 ADR 0012 的否决理由（不代改宿主私有配置）；新方案下默认管理员目录位于 FL 标准扫描路径（`C:\Program Files\Common Files\VST3`）之下，需要手工添加的只剩自定义目录与免管理员目录。
 
 ## 后果
 
-- 用户得到标准安装体验：简体中文向导、可在「安装的应用」卸载、默认装到 FL 默认扫描的标准 VST3 目录；安装目录可以是默认标准目录、免管理员用户目录或任意自定义目录。
-- 管理员模式默认目录会触发 UAC 提权；不想提权的用户可在模式对话框（或 `/CURRENTUSER`）选「仅当前用户」，落到 `%LOCALAPPDATA%\Programs\Common\VST3`。
+- 用户得到标准安装体验：简体中文向导、可在「安装的应用」卸载、默认装到 FL 默认扫描的标准 VST3 目录下的 `Netmusic` 子目录；安装目录可以是该默认目录、免管理员用户目录或任意自定义目录。
+- 管理员模式默认目录（`C:\Program Files\Common Files\VST3\Netmusic`）会触发 UAC 提权；不想提权的用户可在模式对话框（或 `/CURRENTUSER`）选「仅当前用户」，落到 `%LOCALAPPDATA%\Programs\Common\VST3\Netmusic`。
 - 安装器产物**不再字节确定性**（Inno 内嵌时间戳等）；每次打包输出同名 `.sha256` 供核对，不再宣称「两次打包 sha256 一致」。
 - Inno Setup 编译器作为受 URL + sha256 pin 保护的 **repo-local 构建工具**引入（`.toolchain/inno`），不随发行包分发，ISL 语言文件同样仅构建期使用；bootstrap 首次安装 Inno 时会在系统里短暂运行一次其自带安装程序（`/CURRENTUSER` 解到暂存目录）并精确清理它留下的 HKCU 卸载键与卸载残留文件。
 - 旧的并列 `model\` 安装若用户未卸载，仍可能被 `FindModel` 的兼容回退找到；建议通过系统「应用和功能」卸载旧版或手动清理旧安装目录，避免两份模型并存。
@@ -135,8 +143,9 @@ ADR 0012 当初否决 Inno Setup / NSIS / WiX 的理由是「它们不在 `.tool
 ## 验证记录
 
 - `node scripts/bootstrap-toolchain.mjs --self-test`：222 条断言通过（0 网络请求）；真实 bootstrap 已验证 Inno 便携解包、注册表精确清理与 `.netmusic-inno-pins.json` 落位。
-- `node scripts/package-release.mjs --self-test`：75 条断言通过（纯离线）。
+- `node scripts/package-release.mjs --self-test`：80 条断言通过（纯离线）。
 - `node scripts/package-release.mjs`：完整打包 + `verifyPackage` 端到端自验通过（退出码 0，`0.2.0` 安装器约 14.97 MB，`.sha256` 与实测一致），覆盖上文第 6 节的 10 项检查（含中文+空格目录静默安装、卸载注册项、模型精确解析到 `Contents\Resources`、真实模型推理、覆盖安装、篡改拒绝与卸载保留用户文件）；旧参数 `--stub-exe` 与非商业门禁（无受限资产时 `--mode non-commercial-research`）均实测非零拒绝且不产生多余产物。
 - `node scripts/build.mjs --self-test`（87 断言）与 `node scripts/build.mjs` 增量构建：均通过；构建出的 `build\probe.exe`（输出 `[probe] SUCCESS`）与 `build\nettest.exe selftest`（输出 `selftest=ok`）在隔离 `NETMUSIC_DATA_DIR` 下退出码均为 0（仅编译、未运行 `editortest`）。
 - `node scripts/check-release-workflow.mjs`（197 检查）与 `--self-test`（261 断言）：均通过（workflow 文件本身未改）。
 - 本地按用户要求**不运行 `editortest.exe`**；CI `build.mjs --test` 仍保留 `editortest` 门禁。远端 GitHub Actions 的 Inno 打包链路尚未实跑（见第 7 节）。
+- 第 8 节（Issue #22 默认目录末级 `Netmusic`）落地后复跑：`node scripts/package-release.mjs --self-test`（80 断言，退出码 0）、`node scripts/build.mjs --self-test`（87 断言，退出码 0）、`node scripts/check-release-workflow.mjs`（197 检查，退出码 0）、`node scripts/build.mjs`（退出码 0，`probe` 输出 `[probe] SUCCESS`、`nettest selftest` 输出 `selftest=ok`）、`node scripts/package-release.mjs --skip-build`（ISCC 编译 + `verifyPackage` 真实临时目录安装自验，退出码 0）；默认目录行为只做静态/精确断言验证，未在无 `/DIR=` 情况下真实运行安装器，也未运行 `editortest.exe`。
