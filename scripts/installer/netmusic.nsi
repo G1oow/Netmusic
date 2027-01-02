@@ -2384,7 +2384,7 @@ Function WaitTick
   ${If} $R0 > 1800000
     ${NSD_KillTimer} WaitTick
     SetErrorLevel 124
-    Quit
+    SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
   ${EndIf}
   ${If} $WaitFill != ""
     IntOp $R1 $R0 / 12
@@ -2407,7 +2407,7 @@ FunctionEnd
 Function OnWaitCancel
   Pop $0
   SetErrorLevel 1223
-  Quit
+  SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
@@ -2521,7 +2521,7 @@ FunctionEnd
 Function OnP1Cancel
   Pop $0
   SetErrorLevel 1223
-  Quit
+  SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
@@ -2915,7 +2915,7 @@ Function OnP4CloseError
   StrCpy $0 "event=close-error exitcode=5"
   Call LogLine
   SetErrorLevel 5
-  Quit
+  SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
@@ -3261,7 +3261,7 @@ Function un.OnU1Cancel
   StrCpy $0 "event=uninstall-cancelled"
   Call un.LogLine
   SetErrorLevel 1223
-  Quit
+  SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
