@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Deterministic brand-asset generator for the Netmusic NSIS installer.
 // Pure Node built-ins, zero external dependencies. Re-running produces byte-identical files:
-//   assets/rail-vinyl.bmp  144x144 24-bit BI_RGB bottom-up vinyl disc (2x of the 72x72 Preview A SVG, shown at 72x72 DIP)
-//   assets/netmusic.ico    multi-size (16..256) 32-bit BGRA DIB icon (installer/uninstaller)
+//   assets/rail-vinyl.bmp     144x144 24-bit BI_RGB bottom-up vinyl disc (2x of the 72x72 Preview A SVG, shown at 72x72 DIP)
+//   assets/rail-vinyl-fN.bmp  the same disc turned by N*22.5 degrees (16 frames, f0 === rail-vinyl.bmp);
+//                             the installer swaps them with STM_SETIMAGE, no runtime GDI drawing
+//   assets/netmusic.ico       multi-size (16..256) 32-bit BGRA DIB icon (installer/uninstaller)
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -193,24 +195,37 @@ function sdArcButt(x, y, cx, cy, r, a0, a1, ex0, ey0, ex1, ey1) {
   return Math.min(Math.hypot(x - ex0, y - ey0), Math.hypot(x - ex1, y - ey1));
 }
 
-function buildRailBmp() {
+function buildRailBmp(angleRad = 0) {
   const W = 144, H = 144, S = 4;
   const k = (W / 72) * S; // device px per SVG unit (8 at 144px, S=4)
   const cv = new Canvas(W, H, S);
   cv.paint((x, y, idx, c) => c.blend(idx, C.rail, 1)); // opaque rail background #121214
+  // Rotation about the disc centre (36,36 SVG units): every supersampled sample is
+  // mapped back into unrotated disc space before the signed-distance shapes are
+  // evaluated, so each frame stays analytically antialiased and angle 0 reproduces
+  // the unrotated artwork bit for bit.
+  const cx = 36 * k, cy = 36 * k;
+  const cos = Math.cos(angleRad), sin = Math.sin(angleRad);
+  const U = (x, y) => {
+    const dx = x - cx, dy = y - cy;
+    return [36 + (dx * cos + dy * sin) / k, 36 + (-dx * sin + dy * cos) / k];
+  };
   // <circle cx="36" cy="36" r="33" fill="#141416" stroke="#4A4A52" stroke-width="1"/>
   cv.paint((x, y, idx, c) => {
-    c.blend(idx, C.card, Canvas.cov(sdCircle(x / k, y / k, 36, 36, 33) * k));
+    const [u, v] = U(x, y);
+    c.blend(idx, C.card, Canvas.cov(sdCircle(u, v, 36, 36, 33) * k));
   });
   cv.paint((x, y, idx, c) => {
-    const d = Math.abs(sdCircle(x / k, y / k, 36, 36, 33)) * k - 0.5 * k;
+    const [u, v] = U(x, y);
+    const d = Math.abs(sdCircle(u, v, 36, 36, 33)) * k - 0.5 * k;
     c.blend(idx, C.strong, Canvas.cov(d));
   });
   // grooves r=28 / 24 / 20 stroke #242428 stroke-width 1
   cv.paint((x, y, idx, c) => {
+    const [u, v] = U(x, y);
     let best = 0;
     for (const r of [28, 24, 20]) {
-      const d = Math.abs(sdCircle(x / k, y / k, 36, 36, r)) * k - 0.5 * k;
+      const d = Math.abs(sdCircle(u, v, 36, 36, r)) * k - 0.5 * k;
       const cov = Canvas.cov(d);
       if (cov > best) best = cov;
     }
@@ -220,21 +235,25 @@ function buildRailBmp() {
   // exact SVG endpoint->center conversion (r=24, large-arc=0, sweep=1)
   const acx = 36.554834, acy = 36.554834, a0 = -2.686636, a1 = -2.025956;
   cv.paint((x, y, idx, c) => {
-    const d = sdArcButt(x / k, y / k, acx, acy, 24, a0, a1, 15, 26, 26, 15) * k - 1.0 * k;
+    const [u, v] = U(x, y);
+    const d = sdArcButt(u, v, acx, acy, 24, a0, a1, 15, 26, 26, 15) * k - 1.0 * k;
     c.blend(idx, C.arc, Canvas.cov(d));
   });
   // <circle cx="36" cy="36" r="13" fill="#F3F3EF"/>
   cv.paint((x, y, idx, c) => {
-    c.blend(idx, C.text, Canvas.cov(sdCircle(x / k, y / k, 36, 36, 13) * k));
+    const [u, v] = U(x, y);
+    c.blend(idx, C.text, Canvas.cov(sdCircle(u, v, 36, 36, 13) * k));
   });
   // <circle cx="36" cy="36" r="10.5" fill="none" stroke="#E63B2E" stroke-width="1.5"/>
   cv.paint((x, y, idx, c) => {
-    const d = Math.abs(sdCircle(x / k, y / k, 36, 36, 10.5)) * k - 0.75 * k;
+    const [u, v] = U(x, y);
+    const d = Math.abs(sdCircle(u, v, 36, 36, 10.5)) * k - 0.75 * k;
     c.blend(idx, C.accent, Canvas.cov(d));
   });
   // <circle cx="36" cy="36" r="2.5" fill="#0C0C0D"/>
   cv.paint((x, y, idx, c) => {
-    c.blend(idx, C.bg, Canvas.cov(sdCircle(x / k, y / k, 36, 36, 2.5) * k));
+    const [u, v] = U(x, y);
+    c.blend(idx, C.bg, Canvas.cov(sdCircle(u, v, 36, 36, 2.5) * k));
   });
   const rgba = cv.resolve();
 
@@ -267,6 +286,49 @@ function buildRailBmp() {
   file.writeUInt32LE(0, 50);
   pixels.copy(file, 54);
   return file;
+}
+
+const RAIL_FRAME_COUNT = 16;
+
+// 16 frames, 22.5 degrees apart, so one lap through the table is a full turn.
+function buildRailFrames() {
+  const frames = [];
+  for (let i = 0; i < RAIL_FRAME_COUNT; i++) {
+    frames.push(buildRailBmp((i * 2 * Math.PI) / RAIL_FRAME_COUNT));
+  }
+  return frames;
+}
+
+// count 24-bit pixels that differ by more than a rounding step (per channel)
+function diffPixels(a, b) {
+  let n = 0;
+  for (let o = 54; o + 2 < a.length; o += 3) {
+    if (Math.abs(a[o] - b[o]) > 8 || Math.abs(a[o + 1] - b[o + 1]) > 8 || Math.abs(a[o + 2] - b[o + 2]) > 8) n++;
+  }
+  return n;
+}
+
+function verifyRailFrames(frames, base) {
+  assert(frames.length === RAIL_FRAME_COUNT, 'rail frame count ' + frames.length);
+  assert(frames[0].equals(base), 'rail frame 0 identical to rail-vinyl.bmp');
+  const hashes = frames.map(sha256);
+  assert(new Set(hashes).size === RAIL_FRAME_COUNT, 'rail frame hashes are unique');
+  let minAdj = Infinity;
+  const adj = [];
+  for (let i = 0; i < frames.length; i++) {
+    verifyBmp(frames[i]);
+    const d = diffPixels(frames[i], frames[(i + 1) % frames.length]);
+    adj.push(d);
+    if (d < minAdj) minAdj = d;
+  }
+  // the highlight arc is the only asymmetric detail; every 22.5 degree step has to
+  // move a clearly measurable number of pixels or the turn would be invisible.
+  assert(minAdj >= 60, 'adjacent rail frames differ by ' + minAdj + ' px (min 60)');
+  // half a turn must carry the arc to the opposite side of the disc, so the two
+  // frames must differ at least as much as a single 22.5 degree step does
+  const opposite = diffPixels(frames[0], frames[RAIL_FRAME_COUNT / 2]);
+  assert(opposite >= minAdj, 'opposite rail frames differ by ' + opposite + ' px (min adjacent ' + minAdj + ')');
+  return { minAdj, adj, opposite, hashes };
 }
 
 // ---------- netmusic.ico : multi-size 32-bit BGRA DIB frames ----------
@@ -425,8 +487,10 @@ function sha256(buf) { return crypto.createHash('sha256').update(buf).digest('he
 function main() {
   fs.mkdirSync(ASSETS, { recursive: true });
   const bmp = buildRailBmp();
+  const frames = buildRailFrames();
   const ico = buildIco();
   const bmpInfo = verifyBmp(bmp);
+  const frameInfo = verifyRailFrames(frames, bmp);
   const icoInfo = verifyIco(ico);
   const bmpPath = path.join(ASSETS, 'rail-vinyl.bmp');
   const icoPath = path.join(ASSETS, 'netmusic.ico');
@@ -435,7 +499,13 @@ function main() {
   // read back from disk to prove the written bytes match what was verified
   assert(sha256(fs.readFileSync(bmpPath)) === sha256(bmp), 'rail-vinyl.bmp disk hash');
   assert(sha256(fs.readFileSync(icoPath)) === sha256(ico), 'netmusic.ico disk hash');
+  for (let i = 0; i < frames.length; i++) {
+    const framePath = path.join(ASSETS, `rail-vinyl-f${i}.bmp`);
+    fs.writeFileSync(framePath, frames[i]);
+    assert(sha256(fs.readFileSync(framePath)) === sha256(frames[i]), `rail-vinyl-f${i}.bmp disk hash`);
+  }
   console.log(`rail-vinyl.bmp  ${bmpInfo.bytes} bytes  sha256=${sha256(bmp)}  bg=${bmpInfo.bg} accent=${bmpInfo.accent}`);
+  console.log(`rail frames     ${frames.length} x ${frames[0].length} bytes  22.5deg  f0==rail-vinyl.bmp  minAdjacentDiff=${frameInfo.minAdj}px  adj=[${frameInfo.adj.join(',')}]`);
   console.log(`netmusic.ico    ${icoInfo.bytes} bytes  sha256=${sha256(ico)}  sizes=${icoInfo.sizes.join(',')}`);
 }
 

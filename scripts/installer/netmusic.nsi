@@ -82,10 +82,12 @@ VIAddVersionKey "LegalCopyright" "Copyright (C) Netmusic contributors"
 !define C_LINE2    0x00242428
 
 ; Static control styles: WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS|SS_NOTIFY|SS_NOPREFIX plus extras
+; (SS_CENTERIMAGE 0x200 = vertical centering for single-line statics, SS_PATHELLIPSIS 0x8000)
 !define STY_L      0x54000180
 !define STY_LC     0x54000381
 !define STY_LE     0x54004180
 !define STY_LCR    0x54000382
+!define STY_LCRP   0x54008382
 !define STY_LM     0x54000380
 !define STY_LME    0x54004380
 !define STY_BMP    0x5400010E
@@ -94,7 +96,6 @@ VIAddVersionKey "LegalCopyright" "Copyright (C) Netmusic contributors"
 !define STY_MLEDIT 0x541110C4
 !define STY_INFO   0x54200844
 !define EX_NONE    0
-
 !define /ifndef EM_SETREADONLY 0x00CF
 
 ; ---------------------------------------------------------------------------
@@ -223,7 +224,6 @@ Var StageText
 Var CurPage
 Var RailActive
 Var RailUninst
-Var BmpHandle
 Var HPage
 Var InfoEdit
 Var DirEdit
@@ -413,6 +413,18 @@ Var P3Note4
 Var P4Ready
 Var P4CkRow
 Var CBTitle
+Var RailBase
+Var DispPct
+Var TransLock
+Var TransStep
+Var VinCtl
+Var VinFrames
+Var VinIdx
+Var VinBuf
+Var VinW
+Var TransOff
+Var PriBtns
+Var HoverBtn
 Var CBDesc
 
 
@@ -451,10 +463,64 @@ Var CBDesc
   SendMessage ${out} ${WM_SETFONT} ${font} 1
 !macroend
 
+; --- baseline-anchored single-line label -------------------------------------
+; nsDialogs centres single-line statics inside their client rect, so two labels
+; with different font cell heights only line up when their rects are derived
+; from the same baseline. FNTMETRICS reads tmHeight/tmAscent from the real font
+; handle (device px, any DPI); MKTEXTB places the label so that its text
+; baseline lands exactly on ${by} DIP with a font-independent padding 2*K
+; (K = 6 DIP) so the vertical-centring offset is identical for both fonts.
+; Only $R5..$R9 are touched (callers may pass $R0..$R4 in ${text}).
+!macro FNTMETRICS font
+  ; out: $R8 = tmHeight, $R9 = tmAscent (device px)
+  System::Call 'gdi32::CreateCompatibleDC(p 0) p .R5'
+  System::Call 'gdi32::SelectObject(p $R5, p ${font}) p .R6'
+  System::Alloc 64
+  Pop $R7
+  System::Call 'gdi32::GetTextMetricsW(p $R5, p $R7) i .R8'
+  System::Call '*$R7(i .R8, i .R9)'
+  System::Call 'gdi32::SelectObject(p $R5, p $R6) p .R6'
+  System::Call 'gdi32::DeleteDC(p $R5) p .R5'
+  System::Free $R7
+!macroend
+
+!macro MKTEXTB x by w style text out font fg bg
+  !insertmacro FNTMETRICS ${font}
+  IntOp $R5 6 * $Dpi
+  IntOp $R5 $R5 / 96
+  IntOp $R6 ${by} * $Dpi
+  IntOp $R6 $R6 / 96
+  IntOp $R6 $R6 - $R5
+  IntOp $R6 $R6 - $R9
+  IntOp $R8 $R8 + $R5
+  IntOp $R8 $R8 + $R5
+  IntOp $R7 ${x} * $Dpi
+  IntOp $R7 $R7 / 96
+  IntOp $R5 ${w} * $Dpi
+  IntOp $R5 $R5 / 96
+  nsDialogs::CreateControl STATIC ${style} ${EX_NONE} $R7 $R6 $R5 $R8 "${text}"
+  Pop ${out}
+  SetCtlColors ${out} ${fg} ${bg}
+  SendMessage ${out} ${WM_SETFONT} ${font} 1
+!macroend
+
+; primary button: accent fill, white label; registers its HWND in $PriBtns so the
+; 30 ms top-bar poll can give it a hover colour without any extra timer
 !macro MKPRIBTN x y w h text out font
   !insertmacro DipCreate ${STY_LC} ${EX_NONE} ${x} ${y} ${w} ${h} "${text}" ${out}
   SetCtlColors ${out} ${C_WHITE} ${C_ACCENT}
   SendMessage ${out} ${WM_SETFONT} ${font} 1
+  ${If} $PriBtns == ""
+    StrCpy $PriBtns "${out}"
+  ${Else}
+    StrCpy $PriBtns "$PriBtns ${out}"
+  ${EndIf}
+!macroend
+
+; drop the page's primary-button list + hover state (called on create and on leave)
+!macro CLRPRIBTN
+  StrCpy $PriBtns ""
+  StrCpy $HoverBtn ""
 !macroend
 
 !macro MKDISBTN x y w h text out font
@@ -585,15 +651,18 @@ Var CBDesc
   SetCtlColors $0 ${C_LINE} ${C_LINE}
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 15 12 3 14 "" $0
   SetCtlColors $0 ${C_ACCENT} ${C_ACCENT}
-  !insertmacro MKTEXT 27 10 80 18 ${STY_LM} "NETMUSIC" $0 $FntBold12 ${C_TEXT} ${C_RAIL}
+  ; all four bar labels are anchored on one shared baseline (by = 23 DIP) instead of
+  ; each centring its own font box, so 12px/700, 12px/400, 11px and the 14px Consolas
+  ; close glyph sit on the same line at 100% / 125% / 150% DPI
+  !insertmacro MKTEXTB 27 23 80 ${STY_LM} "NETMUSIC" $0 $FntBold12 ${C_TEXT} ${C_RAIL}
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 110 13 1 12 "" $0
   SetCtlColors $0 ${C_LINE} ${C_LINE}
-  !insertmacro MKTEXT 120 10 70 18 ${STY_LM} "${sub}" $0 $FntSmall ${C_SUB} ${C_RAIL}
-  !insertmacro MKTEXT 705 11 75 17 ${STY_LM} "VST3 // ${T_APP_VERSION}" $0 $FntSmall11 ${C_DIM} ${C_RAIL}
+  !insertmacro MKTEXTB 120 23 70 ${STY_LM} "${sub}" $0 $FntSmall ${C_SUB} ${C_RAIL}
+  !insertmacro MKTEXTB 705 23 75 ${STY_LM} "VST3 // ${T_APP_VERSION}" $0 $FntSmall11 ${C_DIM} ${C_RAIL}
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 776 1 43 38 "" $0
   SetCtlColors $0 ${C_TEXT} ${C_RAIL}
   ${NSD_OnClick} $0 ${P}OnTbClose
-  !insertmacro MKTEXT 790 10 18 18 ${STY_LC} "×" $TopX $FntCns14 ${C_DIM} ${C_RAIL}
+  !insertmacro MKTEXTB 790 23 18 ${STY_LC} "×" $TopX $FntCns14 ${C_DIM} ${C_RAIL}
   ${NSD_OnClick} $TopX ${P}OnTbClose
 !macroend
 
@@ -601,20 +670,26 @@ Var CBDesc
   ${NSD_CreateTimer} ${P}TopDragTick 30
 !macroend
 
+; rail step row: 35 DIP tall at ${y}; the shared text baseline sits 22 DIP below
+; the row top (measured: Consolas 11px digits and YaHei UI 12px both rest on the
+; same baseline there). Both labels are baseline-anchored via MKTEXTB so the
+; digits and the CJK label stay aligned at 100% / 125% / 150% DPI.
 !macro RAILSTEP idx y num txt
   ; rail steps are display-only (no page jump from the rail)
+  StrCpy $RailBase ${y}
+  IntOp $RailBase $RailBase + 22
   ${If} $RailActive == ${idx}
     !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 ${y} 179 35 "" $0
     SetCtlColors $0 ${C_TEXT} ${C_ACTIVE}
     !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 ${y} 2 35 "" $0
     SetCtlColors $0 ${C_ACCENT} ${C_ACCENT}
-    !insertmacro MKTEXT 19 ${y} 16 35 ${STY_LM} "${num}" $0 $FntCns11 ${C_ACCENT} ${C_ACTIVE}
-    !insertmacro MKTEXT 41 ${y} 130 35 ${STY_LM} "${txt}" $0 $FntSmall ${C_TEXT} ${C_ACTIVE}
+    !insertmacro MKTEXTB 19 $RailBase 16 ${STY_LM} "${num}" $0 $FntCns11 ${C_ACCENT} ${C_ACTIVE}
+    !insertmacro MKTEXTB 41 $RailBase 130 ${STY_LM} "${txt}" $0 $FntSmall ${C_TEXT} ${C_ACTIVE}
   ${Else}
     !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 ${y} 179 35 "" $0
     SetCtlColors $0 ${C_TEXT} ${C_RAIL}
-    !insertmacro MKTEXT 19 ${y} 16 35 ${STY_LM} "${num}" $0 $FntCns11 ${C_DIM} ${C_RAIL}
-    !insertmacro MKTEXT 41 ${y} 130 35 ${STY_LM} "${txt}" $0 $FntSmall ${C_SUB} ${C_RAIL}
+    !insertmacro MKTEXTB 19 $RailBase 16 ${STY_LM} "${num}" $0 $FntCns11 ${C_DIM} ${C_RAIL}
+    !insertmacro MKTEXTB 41 $RailBase 130 ${STY_LM} "${txt}" $0 $FntSmall ${C_SUB} ${C_RAIL}
   ${EndIf}
 !macroend
 
@@ -626,8 +701,19 @@ Function ${P}BuildRail
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 180 39 1 405 "" $0
   SetCtlColors $0 ${C_LINE} ${C_LINE}
   ; vinyl 72x72 at (17,57) + caption
+  ; The 16 frame bitmaps are created once in VinylInit and freed in VinylFree, so
+  ; rebuilding the rail on every page creates no GDI bitmap at all (the previous
+  ; NSD_SetStretchedBitmap call leaked one scaled HBITMAP per page switch): just
+  ; show frame 0, which is rail-vinyl.bmp scaled to the control size for this DPI.
   !insertmacro DipCreate ${STY_BMP} ${EX_NONE} 17 57 72 72 "" $0
-  ${NSD_SetStretchedBitmap} $0 "$PLUGINSDIR\rail-vinyl.bmp" $BmpHandle
+  StrCpy $VinCtl $0
+  ${If} $VinBuf != 0
+  ${AndIf} $VinFrames > 0
+    System::Call '*$VinBuf(p .R1)'
+    ${If} $R1 != 0
+      SendMessage $VinCtl ${STM_SETIMAGE} 0 $R1
+    ${EndIf}
+  ${EndIf}
   !insertmacro MKTEXT 17 137 147 16 ${STY_LM} "NETMUSIC.VST3" $0 $FntCns11 ${C_SUB} ${C_RAIL}
   ; rail foot: top divider y=362, three lines y=377/396/416
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 1 362 179 1 "" $0
@@ -645,6 +731,226 @@ Function ${P}BuildRail
     !insertmacro RAILSTEP 3 240 "03" "正在写入"
     !insertmacro RAILSTEP 4 275 "04" "安装完成"
   ${EndIf}
+FunctionEnd
+!macroend
+
+; ---------------------------------------------------------------------------
+; Motion: vinyl rotation frames + short page-entry slide.
+; The 16 vinyl frames are pre-rendered at build time (assets/rail-vinyl-f0..15.bmp,
+; 22.5 degree steps, f0 === rail-vinyl.bmp), unpacked next to rail-vinyl.bmp in
+; $PLUGINSDIR and loaded once at the exact control size for the current DPI, so a
+; step is a plain STM_SETIMAGE swap: no runtime GDI drawing, nothing written to
+; disk, nothing added to the install tree. Every bitmap created here is released
+; in VinylFree (called from .onGUIEnd / un.onGUIEnd); the slide timer is page
+; local and is killed when it finishes or when the page is left.
+; ---------------------------------------------------------------------------
+!macro GEN_ANIM P
+Function ${P}VinylInit
+  StrCpy $VinFrames 0
+  StrCpy $VinIdx 0
+  StrCpy $VinCtl ""
+  StrCpy $VinBuf 0
+  ${IfNot} ${FileExists} "$PLUGINSDIR\rail-vinyl.bmp"
+    Return
+  ${EndIf}
+  IntOp $VinW 72 * $Dpi
+  IntOp $VinW $VinW / 96
+  ${If} $VinW < 16
+    StrCpy $VinW 72
+  ${EndIf}
+  System::Alloc 64
+  Pop $VinBuf
+  StrCpy $R0 0
+  ${Do}
+    StrCpy $R1 "$PLUGINSDIR\rail-vinyl-f$R0.bmp"
+    ${IfNot} ${FileExists} "$R1"
+      ${ExitDo}
+    ${EndIf}
+    System::Call 'user32::LoadImageW(p 0, w "$R1", i 0, i $VinW, i $VinW, i 0x10) p .R2'
+    ${If} $R2 == 0
+      ${ExitDo}
+    ${EndIf}
+    IntOp $R3 $R0 * 4
+    IntOp $R3 $R3 + $VinBuf
+    System::Call '*$R3(p $R2)'
+    IntOp $VinFrames $VinFrames + 1
+    IntOp $R0 $R0 + 1
+    ${If} $R0 >= 16
+      ${ExitDo}
+    ${EndIf}
+  ${Loop}
+  ; LogLine takes its text in $0 and uses $2..$5, so keep the caller's registers
+  ; (UiSetProgress holds the target percentage in $0) intact across the log call
+  Push $0
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  StrCpy $0 "event=vinyl-init frames=$VinFrames size=$VinW"
+  Call ${P}LogLine
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $0
+FunctionEnd
+
+Function ${P}VinylStep
+  ; The frame is derived from the percentage currently on screen (one full turn over
+  ; 0..100%), never from a call counter, so the angle is deterministic and monotonic
+  ; and can never drift back to the start just because a stage took more substeps.
+  ${If} $VinCtl == ""
+    Return
+  ${EndIf}
+  ; the page that owned the vinyl may already be gone (its handle could be recycled)
+  System::Call 'user32::IsWindow(p $VinCtl) i .R0'
+  ${If} $R0 == 0
+    StrCpy $VinCtl ""
+    Return
+  ${EndIf}
+  ${If} $VinFrames < 2
+    Return
+  ${EndIf}
+  IntOp $R0 $DispPct * $VinFrames
+  IntOp $R0 $R0 / 100
+  IntOp $R0 $R0 % $VinFrames
+  ${If} $R0 == $VinIdx
+    Return
+  ${EndIf}
+  StrCpy $VinIdx $R0
+  IntOp $R1 $VinIdx * 4
+  IntOp $R1 $R1 + $VinBuf
+  System::Call '*$R1(p .R2)'
+  SendMessage $VinCtl ${STM_SETIMAGE} 0 $R2
+  System::Call 'user32::UpdateWindow(p $VinCtl) i .R0'
+  Push $0
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  StrCpy $0 "event=vinyl-frame pct=$DispPct frame=$VinIdx"
+  Call ${P}LogLine
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $0
+FunctionEnd
+
+Function ${P}VinylFree
+  ${If} $VinCtl != ""
+    System::Call 'user32::IsWindow(p $VinCtl) i .R0'
+    ${If} $R0 != 0
+      SendMessage $VinCtl ${STM_SETIMAGE} 0 0
+    ${EndIf}
+    StrCpy $VinCtl ""
+  ${EndIf}
+  ${If} $VinBuf != 0
+    StrCpy $R0 0
+    ${Do}
+      IntOp $R1 $R0 * 4
+      IntOp $R1 $R1 + $VinBuf
+      System::Call '*$R1(p .R2)'
+      ${If} $R2 != 0
+        System::Call 'gdi32::DeleteObject(p $R2)'
+      ${EndIf}
+      IntOp $R0 $R0 + 1
+      ${If} $R0 >= 16
+        ${ExitDo}
+      ${EndIf}
+    ${Loop}
+    System::Free $VinBuf
+    StrCpy $VinBuf 0
+  ${EndIf}
+  StrCpy $VinFrames 0
+  StrCpy $VinFrames 0
+FunctionEnd
+
+; --- page entry slide: shift main content children (60 <= y < 440 DIP, x >= 200 DIP) by $R0 px ---
+; The top bar, the rail and the footer (buttons + note) stay put.
+Function ${P}TransShift
+  ${If} $HPage == ""
+    Return
+  ${EndIf}
+  IntOp $R7 200 * $Dpi
+  IntOp $R7 $R7 / 96
+  IntOp $R8 60 * $Dpi
+  IntOp $R8 $R8 / 96
+  IntOp $R6 440 * $Dpi
+  IntOp $R6 $R6 / 96
+  System::Call 'user32::GetWindow(p $HPage, i 5) p .R1'
+  ${Do}
+    ${If} $R1 == 0
+      ${ExitDo}
+    ${EndIf}
+    System::Call '*(i 0, i 0) p .R2'
+    System::Call 'user32::MapWindowPoints(p $R1, p $HPage, p $R2, i 1) i .R3'
+    System::Call '*$R2(i .R4, i .R5)'
+    System::Free $R2
+    ${If} $R4 >= $R7
+    ${AndIf} $R5 >= $R8
+    ${AndIf} $R5 < $R6
+      IntOp $R9 $R4 + $R0
+      System::Call 'user32::SetWindowPos(p $R1, p 0, i $R9, i $R5, i 0, i 0, i 0x0015) i .R3'
+    ${EndIf}
+    System::Call 'user32::GetWindow(p $R1, i 2) p .R1'
+  ${Loop}
+FunctionEnd
+
+Function ${P}TransStart
+  StrCpy $TransLock 0
+  StrCpy $TransStep 0
+  StrCpy $TransOff 0
+  ${If} $HPage == ""
+    Return
+  ${EndIf}
+  IntOp $TransOff 14 * $Dpi
+  IntOp $TransOff $TransOff / 96
+  StrCpy $R0 $TransOff
+  Call ${P}TransShift
+  StrCpy $TransLock 1
+  ${NSD_CreateTimer} ${P}TransTick 38
+FunctionEnd
+
+Function ${P}TransTick
+  ; absolute slide offsets in DIP: 14 -> 9 -> 5 -> 2 -> 0; each step is scaled once and
+  ; applied as (next - current) so the sum telescopes back to exactly 0 at any DPI
+  StrCpy $R1 14
+  StrCpy $R2 9
+  ${If} $TransStep == 1
+    StrCpy $R1 9
+    StrCpy $R2 5
+  ${ElseIf} $TransStep == 2
+    StrCpy $R1 5
+    StrCpy $R2 2
+  ${ElseIf} $TransStep >= 3
+    StrCpy $R1 2
+    StrCpy $R2 0
+  ${EndIf}
+  IntOp $R1 $R1 * $Dpi
+  IntOp $R1 $R1 / 96
+  IntOp $R2 $R2 * $Dpi
+  IntOp $R2 $R2 / 96
+  IntOp $R0 $R2 - $TransOff
+  StrCpy $TransOff $R2
+  Call ${P}TransShift
+  IntOp $TransStep $TransStep + 1
+  ${If} $TransStep >= 4
+    ${NSD_KillTimer} ${P}TransTick
+    StrCpy $TransLock 0
+  ${EndIf}
+FunctionEnd
+
+Function ${P}TransStop
+  ${NSD_KillTimer} ${P}TransTick
+  ; restore any remaining offset so a page left mid-slide never keeps a shifted layout
+  ${If} $TransOff != 0
+    IntOp $R0 $TransOff * -1
+    Call ${P}TransShift
+    StrCpy $TransOff 0
+  ${EndIf}
+  StrCpy $TransLock 0
+  StrCpy $TransStep 0
 FunctionEnd
 !macroend
 
@@ -678,7 +984,81 @@ FunctionEnd
 !macroend
 
 !macro GEN_DRAG P
+; Primary-button hover, driven by the existing 30 ms top-bar poll: no extra timer
+; and no repaint at all while the hovered button does not change. Only HWNDs that
+; the current page registered through MKPRIBTN are ever recoloured, so a recycled
+; handle can never turn an unrelated label vermilion.
+Function ${P}HoverTick
+  ${If} $PriBtns == ""
+    StrCpy $HoverBtn ""
+    Return
+  ${EndIf}
+  StrCpy $R4 ""
+  System::Call 'user32::GetForegroundWindow() p .R0'
+  ${If} $R0 == $HWNDPARENT
+    System::Call '*(i 0, i 0) p .R1'
+    System::Call 'user32::GetCursorPos(p $R1) i .R2'
+    System::Call '*$R1(i .R2, i .R3)'
+    System::Free $R1
+    StrCpy $R5 $PriBtns
+    ${Do}
+      ${If} $R5 == ""
+        ${ExitDo}
+      ${EndIf}
+      StrCpy $R6 ""
+      ${Do}
+        StrCpy $R7 $R5 1
+        ${If} $R7 == ""
+        ${OrIf} $R7 == " "
+          ${ExitDo}
+        ${EndIf}
+        StrCpy $R6 $R6$R7
+        StrCpy $R5 $R5 "" 1
+      ${Loop}
+      ${If} $R6 != ""
+        System::Call 'user32::IsWindow(p $R6) i .R0'
+        ${If} $R0 != 0
+          System::Call '*(i 0, i 0, i 0, i 0) p .R1'
+          System::Call 'user32::GetWindowRect(p $R6, p $R1) i .R0'
+          System::Call '*$R1(i .R8, i .R9, i .R0, i .R7)'
+          System::Free $R1
+          ${If} $R2 >= $R8
+          ${AndIf} $R2 < $R0
+          ${AndIf} $R3 >= $R9
+          ${AndIf} $R3 < $R7
+            StrCpy $R4 $R6
+            ${ExitDo}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      StrCpy $R7 $R5 1
+      ${If} $R7 == " "
+        StrCpy $R5 $R5 "" 1
+      ${EndIf}
+    ${Loop}
+  ${EndIf}
+  ${If} $R4 == $HoverBtn
+    Return
+  ${EndIf}
+  ${If} $HoverBtn != ""
+    System::Call 'user32::IsWindow(p $HoverBtn) i .R0'
+    ${If} $R0 != 0
+      SetCtlColors $HoverBtn ${C_WHITE} ${C_ACCENT}
+      System::Call 'user32::InvalidateRect(p $HoverBtn, p 0, i 1) i .R0'
+      System::Call 'user32::UpdateWindow(p $HoverBtn) i .R0'
+    ${EndIf}
+  ${EndIf}
+  ${If} $R4 != ""
+    SetCtlColors $R4 ${C_WHITE} ${C_ACCENT2}
+    System::Call 'user32::InvalidateRect(p $R4, p 0, i 1) i .R0'
+    System::Call 'user32::UpdateWindow(p $R4) i .R0'
+  ${EndIf}
+  StrCpy $HoverBtn $R4
+FunctionEnd
+
 Function ${P}TopDragTick
+  ; hover first: the drag branch below returns early for every idle tick
+  Call ${P}HoverTick
   ; frameless window drag without WndProc subclassing: poll VK_LBUTTON + cursor + window rect
   System::Call 'user32::GetAsyncKeyState(i 1) i .r0'
   IntOp $0 $0 & 0x8000
@@ -710,10 +1090,12 @@ Function ${P}TopDragTick
   IntOp $R1 $3 - $5
   IntOp $R2 820 * $Dpi
   IntOp $R2 $R2 / 96
+  IntOp $R3 39 * $Dpi
+  IntOp $R3 $R3 / 96
   ${If} $R0 < 0
   ${OrIf} $R0 >= $R2
   ${OrIf} $R1 < 0
-  ${OrIf} $R1 >= 39
+  ${OrIf} $R1 >= $R3
     Return
   ${EndIf}
   IntOp $R3 776 * $Dpi
@@ -794,6 +1176,7 @@ Function ${P}InitGuiCommon
   System::Call 'dwmapi::DwmSetWindowAttribute(p $HWNDPARENT, i 36, *i 0x00EFEFEF, i 4) i .r0'
   Call ${P}FixOuterWindow
   Call ${P}MakeFonts
+  Call ${P}VinylInit
 FunctionEnd
 !macroend
 
@@ -1249,6 +1632,7 @@ FunctionEnd
 !insertmacro GEN_MKFONTS ""
 !insertmacro GEN_BUILDRAIL ""
 !insertmacro GEN_DRAG ""
+!insertmacro GEN_ANIM ""
 !insertmacro GEN_GUIINIT ""
 
 ; ---------------------------------------------------------------------------
@@ -1268,6 +1652,22 @@ Function .onInit
   InitPluginsDir
   SetOutPath $PLUGINSDIR
   File "${T_ASSETS_DIR}\rail-vinyl.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f0.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f1.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f2.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f3.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f4.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f5.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f6.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f7.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f8.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f9.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f10.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f11.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f12.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f13.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f14.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f15.bmp"
   SetOutPath $TEMP
   StrCpy $DoFlPath 1
   ${If} $NoFlArg == 1
@@ -1361,6 +1761,11 @@ FunctionEnd
 
 Function .onGUIInit
   Call InitGuiCommon
+FunctionEnd
+
+Function .onGUIEnd
+  ; release the pre-rendered vinyl frames and the source bitmap
+  Call VinylFree
 FunctionEnd
 
 Function DirDefaultForMode
@@ -2245,6 +2650,36 @@ Function UiSetProgress
   ${If} $HPage == ""
     Return
   ${EndIf}
+  ; --- animated sub-steps (GUI only): the displayed percentage walks from the
+  ; last painted value up to $0 in three steps that never exceed $0 and never go
+  ; backwards, repainting only the pct label, the 4px fill bar and the 72x72
+  ; vinyl tile (no page-wide repaint, no WM_PRINT). ---
+  ${IfNot} ${Silent}
+  ${AndIf} $P3Pct != ""
+    ${If} $DispPct > $0
+      StrCpy $DispPct $0
+    ${EndIf}
+    ${If} $DispPct < $0
+      StrCpy $R5 1
+      ${Do}
+        IntOp $R6 $0 - $DispPct
+        IntOp $R6 $R6 * $R5
+        IntOp $R6 $R6 / 3
+        IntOp $R6 $R6 + $DispPct
+        StrCpy $R0 $R6
+        Call P3PaintPct
+        Call VinylStep
+        Sleep 10
+        IntOp $R5 $R5 + 1
+        ${If} $R5 > 3
+          ${ExitDo}
+        ${EndIf}
+      ${Loop}
+    ${Else}
+      Call VinylStep
+    ${EndIf}
+  ${EndIf}
+  StrCpy $DispPct $0
   ${If} $P3Stage != ""
     ${NSD_SetText} $P3Stage $1
   ${EndIf}
@@ -2264,7 +2699,42 @@ Function UiSetProgress
     IntOp $R4 $R4 / 96
     System::Call 'user32::SetWindowPos(p $P3Fill, p 0, i 0, i 0, i $R3, i $R4, i 0x0016)'
   ${EndIf}
-  System::Call 'user32::RedrawWindow(p $HPage, p 0, p 0, i 0x0185)'
+  ; only the three widgets that actually changed are repainted (no page-wide erase)
+  ${If} $P3Stage != ""
+    System::Call 'user32::InvalidateRect(p $P3Stage, p 0, i 1) i .r2'
+    System::Call 'user32::UpdateWindow(p $P3Stage) i .r2'
+  ${EndIf}
+  ${If} $P3Pct != ""
+    System::Call 'user32::InvalidateRect(p $P3Pct, p 0, i 1) i .r2'
+    System::Call 'user32::UpdateWindow(p $P3Pct) i .r2'
+  ${EndIf}
+  ${If} $P3Fill != ""
+    System::Call 'user32::InvalidateRect(p $P3Fill, p 0, i 1) i .r2'
+    System::Call 'user32::UpdateWindow(p $P3Fill) i .r2'
+  ${EndIf}
+FunctionEnd
+
+Function P3PaintPct
+  ; $R0 = pct 0..100 -> repaint only the percentage label and the 4px fill bar
+  StrCpy $DispPct $R0
+  ${If} $P3Pct != ""
+    StrCpy $R1 "$R0%"
+    ${NSD_SetText} $P3Pct $R1
+    System::Call 'user32::UpdateWindow(p $P3Pct) i .r2'
+  ${EndIf}
+  ${If} $P3Fill != ""
+    IntOp $R2 594 * $Dpi
+    IntOp $R2 $R2 / 96
+    IntOp $R3 $R2 * $R0
+    IntOp $R3 $R3 / 100
+    ${If} $R3 < 1
+      StrCpy $R3 1
+    ${EndIf}
+    IntOp $R4 4 * $Dpi
+    IntOp $R4 $R4 / 96
+    System::Call 'user32::SetWindowPos(p $P3Fill, p 0, i 0, i 0, i $R3, i $R4, i 0x0016)'
+    System::Call 'user32::UpdateWindow(p $P3Fill) i .r2'
+  ${EndIf}
 FunctionEnd
 
 Function UiSetTag
@@ -2300,6 +2770,8 @@ Function UiSetTag
     System::Call 'user32::InvalidateRect(p $R1, p 0, i 1)'
     System::Call 'user32::UpdateWindow(p $R1)'
   ${EndIf}
+  ; advance the vinyl one frame per tag change (GUI only; silent has no controls)
+  Call VinylStep
 FunctionEnd
 
 Function UpdateCheckBox
@@ -2388,7 +2860,11 @@ Function DoInstall
   StrCpy $InstallErrText ""
   StrCpy $FinalExitCode 0
   StrCpy $FlResultText ""
-  StrCpy $OldResultText "未发现已安装旧版，全新安装"
+  ; NSIS truncates its own /LOG file when the install sections start, so report the
+  ; loaded vinyl frame count here (once per install) instead of only at GUI init
+  StrCpy $0 "event=vinyl-ready frames=$VinFrames size=$VinW ctl=$VinCtl"
+  Call LogLine
+  StrCpy $0 2
   StrCpy $0 2
   StrCpy $1 "准备安装…"
   Call UiSetProgress
@@ -2492,6 +2968,8 @@ Function DoInstall
   ${If} $ElevatedChild == 1
     Call WriteExitCodeFile
   ${EndIf}
+  StrCpy $0 "event=vinyl-frames total=$VinFrames last=$VinIdx"
+  Call LogLine
   StrCpy $0 "event=install ok dir=$INSTDIR mode=$InstallMode flmode=$FlFinalMode"
   Call LogLine
 FunctionEnd
@@ -2506,6 +2984,7 @@ Page custom P3Create P3Leave
 Page custom P4Create P4Leave
 
 Function WaitCreate
+  !insertmacro CLRPRIBTN
   ${If} $AutoUpdateFlow != 1
     Abort
   ${EndIf}
@@ -2585,6 +3064,7 @@ FunctionEnd
 
 Function WaitLeave
   ${NSD_KillTimer} WaitTick
+  !insertmacro CLRPRIBTN
 FunctionEnd
 
 Function OnWaitCancel
@@ -2604,6 +3084,7 @@ FunctionEnd
 ; 01 安装方式
 ; ---------------------------------------------------------------------------
 Function P1Create
+  !insertmacro CLRPRIBTN
   ${If} $AutoUpdateFlow == 1
     Abort
   ${EndIf}
@@ -2644,11 +3125,11 @@ Function P1Create
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 221 168 6 6 "" $CBRadioDot
   SetCtlColors $CBRadioDot ${C_CARD} ${C_CARD}
   ${NSD_OnClick} $CBRadioDot OnPickAU
-  !insertmacro MKTEXT 243 163 360 18 ${STY_LM} "为所有用户安装" $CBTitle $FntBold13 ${C_TEXT} ${C_CARD}
+  !insertmacro MKTEXT 243 161 360 18 ${STY_LM} "为所有用户安装" $CBTitle $FntBold13 ${C_TEXT} ${C_CARD}
   ${NSD_OnClick} $CBTitle OnPickAU
   !insertmacro MKTEXT 243 182 500 16 ${STY_LM} "写入 C:\Program Files\Common Files\VST3\Netmusic，所有系统用户可用" $CBDesc $FntSmall11 ${C_SUB} ${C_CARD}
   ${NSD_OnClick} $CBDesc OnPickAU
-  !insertmacro MKTEXT 640 163 143 16 ${STY_LCR} "需管理员授权" $CBTag $FntSmall11 ${C_SUB} ${C_CARD}
+  !insertmacro MKTEXT 640 164 143 16 ${STY_LCR} "需管理员授权" $CBTag $FntSmall11 ${C_SUB} ${C_CARD}
   ${NSD_OnClick} $CBTag OnPickAU
   ; --- option row A (bottom): Current User ---
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 221 594 61 "" $CAFrame
@@ -2666,11 +3147,11 @@ Function P1Create
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 221 239 6 6 "" $CARadioDot
   SetCtlColors $CARadioDot ${C_CARD} ${C_CARD}
   ${NSD_OnClick} $CARadioDot OnPickCU
-  !insertmacro MKTEXT 243 234 360 18 ${STY_LM} "仅当前用户安装（推荐）" $CATitle $FntBold13 ${C_TEXT} ${C_CARD}
+  !insertmacro MKTEXT 243 232 360 18 ${STY_LM} "仅当前用户安装（推荐）" $CATitle $FntBold13 ${C_TEXT} ${C_CARD}
   ${NSD_OnClick} $CATitle OnPickCU
   !insertmacro MKTEXT 243 253 500 16 ${STY_LM} "写入 %LOCALAPPDATA%\Programs\Common\VST3\Netmusic，全程不弹 UAC" $CADesc $FntSmall11 ${C_SUB} ${C_CARD}
   ${NSD_OnClick} $CADesc OnPickCU
-  !insertmacro MKTEXT 640 234 143 16 ${STY_LCR} "免管理员" $CATag $FntSmall11 ${C_SUB} ${C_CARD}
+  !insertmacro MKTEXT 640 235 143 16 ${STY_LCR} "免管理员" $CATag $FntSmall11 ${C_SUB} ${C_CARD}
   ${NSD_OnClick} $CATag OnPickCU
   !insertmacro MKTEXT 203 292 594 18 ${STY_L} "下一步可查看自动检测到的 FL Studio 路径与搜索路径登记选项。" $0 $FntSmall ${C_SUB} ${C_BG}
   Call ShowInfoBeforeIfResearch
@@ -2681,10 +3162,14 @@ Function P1Create
   ${NSD_OnClick} $P1Next OnP1Next
   !insertmacro MKDRAG ""
   Call FixZOrder
+  Call TransStart
   nsDialogs::Show
 FunctionEnd
 
 Function P1Leave
+  StrCpy $VinCtl ""
+  Call TransStop
+  !insertmacro CLRPRIBTN
 FunctionEnd
 
 Function ShowInfoBeforeIfResearch
@@ -2720,6 +3205,10 @@ FunctionEnd
 
 Function OnP1Next
   Pop $0
+  ; ignore clicks while the page-entry slide is still running (prevents double-jump)
+  ${If} $TransLock == 1
+    Return
+  ${EndIf}
   StrCpy $InstallMode $InstallModeSel
   SendMessage $HWNDPARENT ${WM_COMMAND} 1 0
 FunctionEnd
@@ -2734,6 +3223,7 @@ FunctionEnd
 ; 02 目录与扫描
 ; ---------------------------------------------------------------------------
 Function P2Create
+  !insertmacro CLRPRIBTN
   ${If} $AutoUpdateFlow == 1
     Abort
   ${EndIf}
@@ -2771,10 +3261,11 @@ Function P2Create
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 742 159 42 22 "" $P2ModeBtnOut
   SetCtlColors $P2ModeBtnOut ${C_STRONG} ${C_STRONG}
   ${NSD_OnClick} $P2ModeBtnOut OnP2ChangeMode
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 743 160 40 20 "" $P2ModeBtnIn
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 743 160 40 20 "更改" $P2ModeBtnIn
   SetCtlColors $P2ModeBtnIn ${C_TEXT} ${C_BG}
   SendMessage $P2ModeBtnIn ${WM_SETFONT} $FntSmall11 1
-  ${NSD_SetText} $P2ModeBtnIn "更改"
+  ; text is supplied at creation time (single-line statics created empty and filled
+  ; later sit 1px higher than labels created with their text)
   ${NSD_OnClick} $P2ModeBtnIn OnP2ChangeMode
   ; --- dir label row ---
   !insertmacro MKTEXT 203 202 120 18 ${STY_LM} "安装目录" $0 $FntBold12 ${C_TEXT} ${C_BG}
@@ -2816,7 +3307,7 @@ Function P2Create
     StrCpy $R0 "未检测到 FL Studio（仍可安装，稍后可在 FL 中手动添加搜索路径）"
   ${EndIf}
   !insertmacro MKTEXT 230 283 200 18 ${STY_LM} "$R0" $FlLedText $FntBold12 ${C_TEXT} ${C_CARD}
-!insertmacro MKTEXT 440 283 345 18 ${STY_LCR} "$FlPathDisplay" $FlPathText $FntCns11 ${C_SUB} ${C_CARD}
+!insertmacro MKTEXT 440 283 345 18 ${STY_LCRP} "$FlPathDisplay" $FlPathText $FntCns11 ${C_SUB} ${C_CARD}
   ; --- row 1: FL VST3 search path ---
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 312 592 56 "" $0
   SetCtlColors $0 ${C_TEXT} ${C_CARD}
@@ -2879,10 +3370,14 @@ Function P2Create
   ${NSD_OnClick} $P2Install OnP2Install
   !insertmacro MKDRAG ""
   Call FixZOrder
+  Call TransStart
   nsDialogs::Show
 FunctionEnd
 
 Function P2Leave
+  StrCpy $VinCtl ""
+  Call TransStop
+  !insertmacro CLRPRIBTN
 FunctionEnd
 
 Function OnP2Change
@@ -2892,12 +3387,20 @@ FunctionEnd
 
 Function OnP2ChangeMode
   Pop $0
+  ; ignore clicks while the page-entry slide is still running (prevents double-jump)
+  ${If} $TransLock == 1
+    Return
+  ${EndIf}
   ; wizard Back button id is 3 (NSIS internal child control id)
   SendMessage $HWNDPARENT ${WM_COMMAND} 3 0
 FunctionEnd
 
 Function OnP2Browse
   Pop $0
+  ; ignore clicks while the page-entry slide is still running (prevents double-jump)
+  ${If} $TransLock == 1
+    Return
+  ${EndIf}
   ${NSD_GetText} $DirEdit $0
   nsDialogs::SelectFolderDialog "选择 Netmusic 安装目录" "$0"
   Pop $0
@@ -2937,12 +3440,20 @@ FunctionEnd
 
 Function OnP2Back
   Pop $0
+  ; ignore clicks while the page-entry slide is still running (prevents double-jump)
+  ${If} $TransLock == 1
+    Return
+  ${EndIf}
   ; wizard Back button id is 3 (NSIS internal child control id)
   SendMessage $HWNDPARENT ${WM_COMMAND} 3 0
 FunctionEnd
 
 Function OnP2Install
   Pop $0
+  ; ignore clicks while the page-entry slide is still running (prevents double-jump)
+  ${If} $TransLock == 1
+    Return
+  ${EndIf}
   ${NSD_GetText} $DirEdit $R0
   Call TrimSpaces
   StrCpy $R0 $R2
@@ -2989,6 +3500,10 @@ FunctionEnd
 ; 03 正在写入
 ; ---------------------------------------------------------------------------
 Function P3Create
+  !insertmacro CLRPRIBTN
+  StrCpy $DispPct 0
+  StrCpy $TransLock 0
+  StrCpy $TransStep 0
   StrCpy $CurPage 3
   StrCpy $RailActive 3
   StrCpy $HPage ""
@@ -3075,13 +3590,16 @@ Function P3Tick
 FunctionEnd
 
 Function P3Leave
+  StrCpy $VinCtl ""
   ${NSD_KillTimer} P3Tick
+  !insertmacro CLRPRIBTN
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
 ; 04 安装完成
 ; ---------------------------------------------------------------------------
 Function P4Create
+  !insertmacro CLRPRIBTN
   StrCpy $CurPage 4
   StrCpy $RailActive 4
   StrCpy $HPage ""
@@ -3112,6 +3630,7 @@ Function P4Create
     ${NSD_OnClick} $P4Finish OnP4CloseError
     !insertmacro MKDRAG ""
     Call FixZOrder
+  Call TransStart
     nsDialogs::Show
     Return
   ${EndIf}
@@ -3130,7 +3649,7 @@ Function P4Create
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 242 592 1 "" $0
   SetCtlColors $0 ${C_LINE2} ${C_LINE2}
   !insertmacro MKTEXT 216 181 120 18 ${STY_LM} "安装目录" $0 $FntSmall ${C_SUB} ${C_CARD}
-  !insertmacro MKTEXT 300 182 484 18 ${STY_LCR} "$INSTDIR" $P4ValDir $FntCns11 ${C_TEXT} ${C_CARD}
+  !insertmacro MKTEXT 300 182 484 18 ${STY_LCRP} "$INSTDIR" $P4ValDir $FntCns11 ${C_TEXT} ${C_CARD}
   !insertmacro MKTEXT 216 216 140 18 ${STY_LM} "FL 搜索路径" $0 $FntSmall ${C_SUB} ${C_CARD}
   StrCpy $R0 "未开启（/NOFLPATH=1 或已取消勾选）"
   ${If} $FlFinalMode != 0
@@ -3167,10 +3686,14 @@ Function P4Create
   ${NSD_OnClick} $P4Finish OnP4Finish
   !insertmacro MKDRAG ""
   Call FixZOrder
+  Call TransStart
   nsDialogs::Show
 FunctionEnd
 
 Function P4Leave
+  StrCpy $VinCtl ""
+  Call TransStop
+  !insertmacro CLRPRIBTN
 FunctionEnd
 
 Function OnToggleRunFl
@@ -3196,6 +3719,10 @@ FunctionEnd
 
 Function OnP4Finish
   Pop $0
+  ; ignore clicks while the page-entry slide is still running (prevents double-jump)
+  ${If} $TransLock == 1
+    Return
+  ${EndIf}
   ${If} $LaunchFlAfter == 1
   ${AndIf} $FlDetected == 1
   ${AndIf} $FlExe != ""
@@ -3210,6 +3737,10 @@ FunctionEnd
 
 Function OnP4CloseError
   Pop $0
+  ; ignore clicks while the page-entry slide is still running (prevents double-jump)
+  ${If} $TransLock == 1
+    Return
+  ${EndIf}
   StrCpy $0 "event=close-error exitcode=5"
   Call LogLine
   SetErrorLevel 5
@@ -3285,6 +3816,7 @@ SectionEnd
 !insertmacro GEN_MKFONTS "un."
 !insertmacro GEN_BUILDRAIL "un."
 !insertmacro GEN_DRAG "un."
+!insertmacro GEN_ANIM "un."
 !insertmacro GEN_GUIINIT "un."
 
 UninstPage custom un.U1Create un.U1Leave
@@ -3367,6 +3899,22 @@ Function un.onInit
   InitPluginsDir
   SetOutPath $PLUGINSDIR
   File "${T_ASSETS_DIR}\rail-vinyl.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f0.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f1.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f2.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f3.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f4.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f5.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f6.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f7.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f8.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f9.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f10.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f11.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f12.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f13.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f14.bmp"
+  File "${T_ASSETS_DIR}\rail-vinyl-f15.bmp"
   SetOutPath $TEMP
   ; FL rollback metadata recorded by the installer under this uninstall key.
   StrCpy $R0 ""
@@ -3412,6 +3960,10 @@ Function un.onGUIInit
   Call un.InitGuiCommon
 FunctionEnd
 
+Function un.onGUIEnd
+  Call un.VinylFree
+FunctionEnd
+
 ; ---------------------------------------------------------------------------
 ; Uninstaller work: FL rollback -> payload delete -> empty dirs -> uninstall key
 ; ---------------------------------------------------------------------------
@@ -3421,6 +3973,32 @@ Function un.UiSetUnProgress
   ${If} $HPage == ""
     Return
   ${EndIf}
+  ${IfNot} ${Silent}
+  ${AndIf} $U2Pct != ""
+    ${If} $DispPct > $0
+      StrCpy $DispPct $0
+    ${EndIf}
+    ${If} $DispPct < $0
+      StrCpy $R5 1
+      ${Do}
+        IntOp $R6 $0 - $DispPct
+        IntOp $R6 $R6 * $R5
+        IntOp $R6 $R6 / 3
+        IntOp $R6 $R6 + $DispPct
+        StrCpy $R0 $R6
+        Call un.U2PaintPct
+        Call un.VinylStep
+        Sleep 10
+        IntOp $R5 $R5 + 1
+        ${If} $R5 > 3
+          ${ExitDo}
+        ${EndIf}
+      ${Loop}
+    ${Else}
+      Call un.VinylStep
+    ${EndIf}
+  ${EndIf}
+  StrCpy $DispPct $0
   ${If} $U2Fill != ""
     IntOp $R2 594 * $Dpi
     IntOp $R2 $R2 / 96
@@ -3440,7 +4018,42 @@ Function un.UiSetUnProgress
   ${If} $U2Stage != ""
     ${NSD_SetText} $U2Stage $1
   ${EndIf}
-  System::Call 'user32::RedrawWindow(p $HPage, p 0, p 0, i 0x0185)'
+  ; only the three widgets that actually changed are repainted (no page-wide erase)
+  ${If} $U2Stage != ""
+    System::Call 'user32::InvalidateRect(p $U2Stage, p 0, i 1) i .r2'
+    System::Call 'user32::UpdateWindow(p $U2Stage) i .r2'
+  ${EndIf}
+  ${If} $U2Pct != ""
+    System::Call 'user32::InvalidateRect(p $U2Pct, p 0, i 1) i .r2'
+    System::Call 'user32::UpdateWindow(p $U2Pct) i .r2'
+  ${EndIf}
+  ${If} $U2Fill != ""
+    System::Call 'user32::InvalidateRect(p $U2Fill, p 0, i 1) i .r2'
+    System::Call 'user32::UpdateWindow(p $U2Fill) i .r2'
+  ${EndIf}
+FunctionEnd
+
+Function un.U2PaintPct
+  ; $R0 = pct 0..100 -> repaint only the percentage label and the 4px fill bar
+  StrCpy $DispPct $R0
+  ${If} $U2Pct != ""
+    StrCpy $R1 "$R0%"
+    ${NSD_SetText} $U2Pct $R1
+    System::Call 'user32::UpdateWindow(p $U2Pct) i .r2'
+  ${EndIf}
+  ${If} $U2Fill != ""
+    IntOp $R2 594 * $Dpi
+    IntOp $R2 $R2 / 96
+    IntOp $R3 $R2 * $R0
+    IntOp $R3 $R3 / 100
+    ${If} $R3 < 1
+      StrCpy $R3 1
+    ${EndIf}
+    IntOp $R4 4 * $Dpi
+    IntOp $R4 $R4 / 96
+    System::Call 'user32::SetWindowPos(p $U2Fill, p 0, i 0, i 0, i $R3, i $R4, i 0x0016)'
+    System::Call 'user32::UpdateWindow(p $U2Fill) i .r2'
+  ${EndIf}
 FunctionEnd
 
 Function un.DoFlRollback
@@ -3539,6 +4152,7 @@ FunctionEnd
 ; Uninstaller page 01: confirm
 ; ---------------------------------------------------------------------------
 Function un.U1Create
+  !insertmacro CLRPRIBTN
   StrCpy $CurPage 1
   StrCpy $RailActive 1
   StrCpy $HPage ""
@@ -3568,7 +4182,7 @@ Function un.U1Create
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 207 592 1 "" $0
   SetCtlColors $0 ${C_LINE2} ${C_LINE2}
   !insertmacro MKTEXT 216 181 120 18 ${STY_LM} "安装目录" $0 $FntSmall ${C_SUB} ${C_CARD}
-!insertmacro MKTEXT 360 181 423 18 ${STY_LCR} "$INSTDIR" $U1Dir $FntCns11 ${C_TEXT} ${C_CARD}
+!insertmacro MKTEXT 360 181 423 18 ${STY_LCRP} "$INSTDIR" $U1Dir $FntCns11 ${C_TEXT} ${C_CARD}
   !insertmacro MKTEXT 216 216 120 18 ${STY_LM} "数据保留" $0 $FntSmall ${C_SUB} ${C_CARD}
   !insertmacro MKTEXT 216 241 564 30 ${STY_L} "您的设置、网易云登录状态（config.json）、缓存（cache）、日志（logs）与更新下载缓存（updates）都保存在 %LOCALAPPDATA%\NetmusicVST，卸载不会删除它们；安装目录中您自己添加的文件与子目录也会保留。" $U1Note $FntSmall11 ${C_SUB} ${C_CARD}
   !insertmacro MKFOOT "卸载只删除本安装写入的文件，不会删除用户数据目录。" $FootNote
@@ -3579,14 +4193,22 @@ Function un.U1Create
   ${NSD_OnClick} $U1Confirm un.OnU1Confirm
   !insertmacro MKDRAG "un."
   Call un.FixZOrder
+  Call un.TransStart
   nsDialogs::Show
 FunctionEnd
 
 Function un.U1Leave
+  StrCpy $VinCtl ""
+  Call un.TransStop
+  !insertmacro CLRPRIBTN
 FunctionEnd
 
 Function un.OnU1Confirm
   Pop $0
+  ; ignore clicks while the page-entry slide is still running (prevents double-jump)
+  ${If} $TransLock == 1
+    Return
+  ${EndIf}
   SendMessage $HWNDPARENT ${WM_COMMAND} 1 0
 FunctionEnd
 
@@ -3602,6 +4224,8 @@ FunctionEnd
 ; Uninstaller page 02: progress
 ; ---------------------------------------------------------------------------
 Function un.U2Create
+  !insertmacro CLRPRIBTN
+  StrCpy $DispPct 0
   StrCpy $CurPage 2
   StrCpy $RailActive 2
   StrCpy $HPage ""
@@ -3658,13 +4282,16 @@ Function un.U2Tick
 FunctionEnd
 
 Function un.U2Leave
+  StrCpy $VinCtl ""
   ${NSD_KillTimer} un.U2Tick
+  !insertmacro CLRPRIBTN
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
 ; Uninstaller page 03: done
 ; ---------------------------------------------------------------------------
 Function un.U3Create
+  !insertmacro CLRPRIBTN
   StrCpy $CurPage 3
   StrCpy $RailActive 3
   StrCpy $HPage ""
@@ -3697,21 +4324,29 @@ Function un.U3Create
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 207 592 1 "" $0
   SetCtlColors $0 ${C_LINE2} ${C_LINE2}
   !insertmacro MKTEXT 216 181 140 18 ${STY_LM} "已保留的数据" $0 $FntSmall ${C_SUB} ${C_CARD}
-!insertmacro MKTEXT 360 181 423 18 ${STY_LCR} "%LOCALAPPDATA%\NetmusicVST" $0 $FntCns11 ${C_TEXT} ${C_CARD}
+!insertmacro MKTEXT 360 181 423 18 ${STY_LCRP} "%LOCALAPPDATA%\NetmusicVST" $0 $FntCns11 ${C_TEXT} ${C_CARD}
   !insertmacro MKTEXT 216 216 564 50 ${STY_L} "config.json（含网易云登录状态）、cache、logs 与 updates 下载缓存，以及安装目录中您自己添加的文件均保留。" $0 $FntSmall11 ${C_SUB} ${C_CARD}
   !insertmacro MKFOOT "如需彻底清理，可在确认不再需要后手动删除 %LOCALAPPDATA%\NetmusicVST。" $FootNote
   !insertmacro MKPRIBTN 693 455 104 33 "完成" $U3Finish $FntBtn12B
   ${NSD_OnClick} $U3Finish un.OnU3Finish
   !insertmacro MKDRAG "un."
   Call un.FixZOrder
+  Call un.TransStart
   nsDialogs::Show
 FunctionEnd
 
 Function un.U3Leave
+  StrCpy $VinCtl ""
+  Call un.TransStop
+  !insertmacro CLRPRIBTN
 FunctionEnd
 
 Function un.OnU3Finish
   Pop $0
+  ; ignore clicks while the page-entry slide is still running (prevents double-jump)
+  ${If} $TransLock == 1
+    Return
+  ${EndIf}
   SendMessage $HWNDPARENT ${WM_COMMAND} 1 0
 FunctionEnd
 

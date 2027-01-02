@@ -458,7 +458,7 @@ export function renderInfoBefore(plan, setupName) {
   lines.push('- 目录与静默：安装目录直接包含 Netmusic.vst3；/DIR="..." 原样使用；静默建议带 /S（兼容 /VERYSILENT）。');
   lines.push('- 内容：模型与许可位于 Netmusic.vst3\\Contents\\Resources\\（含 licenses\\），bundle 自包含无并列 model\\ 目录。');
   lines.push('- FL Studio 搜索路径：默认自动登记（plugclass=7、卸载精确还原），/NOFLPATH=1 或取消勾选关闭；不强杀 FL Studio。');
-  lines.push('- 升级与更新：自动覆盖迁移旧版；抽屉「05 版本与更新」校验 SHA-256 后拉起安装器等 FL 退出。');
+  lines.push('- 升级与更新：自动覆盖迁移旧版；抽屉「04 版本与更新」校验 SHA-256 后拉起安装器等 FL 退出。');
   lines.push('- 数据与卸载：数据写入 %LOCALAPPDATA%\\NetmusicVST；卸载保留用户额外文件与数据目录。');
   lines.push('- 未签名：SmartScreen 可能提示未知发布者；请核对同名 .sha256（安装器内置 NSIS CRC 自检）。');
   if (plan.mode === 'non-commercial-research') {
@@ -752,6 +752,14 @@ function requireNsisCompiler(repoRoot) {
     ['安装器图标 assets/netmusic.ico', path.join(assetsDir, 'netmusic.ico'), '请先运行 node scripts/installer/generate-assets.mjs 生成品牌资产'],
     ['安装器侧栏位图 assets/rail-vinyl.bmp', path.join(assetsDir, 'rail-vinyl.bmp'), '请先运行 node scripts/installer/generate-assets.mjs 生成品牌资产'],
   ];
+  // 16 pre-rendered vinyl rotation frames (22.5 degree steps) unpacked next to rail-vinyl.bmp
+  for (let i = 0; i < 16; i++) {
+    required.push([
+      `安装器侧栏旋转帧 assets/rail-vinyl-f${i}.bmp`,
+      path.join(assetsDir, `rail-vinyl-f${i}.bmp`),
+      '请先运行 node scripts/installer/generate-assets.mjs 生成品牌资产',
+    ]);
+  }
   const missing = [];
   for (const [label, file, hint] of required) {
     let okFile = false;
@@ -2467,7 +2475,7 @@ function runSelfTest() {
       installResearch.includes('NSIS') &&
         installResearch.includes('CRCCheck on') &&
         installResearch.includes('updates\\') &&
-        installResearch.includes('05  版本与更新') &&
+        installResearch.includes('04  版本与更新') &&
         installResearch.includes('WAIT_PID') &&
         installResearch.includes('/NOFLPATH=1') &&
         installResearch.includes('custom=0') &&
@@ -2990,6 +2998,52 @@ function runSelfTest() {
       '--release-notes emits setup.exe notes with restriction banner, bundle model path and no zip residue',
     );
 
+    // --- pre-rendered vinyl rotation frames (assets/rail-vinyl-f0..15.bmp) ---
+    const bmpBase = fs.readFileSync(path.join(NSIS_ASSETS_DIR, 'rail-vinyl.bmp'));
+    const frameBufs = [];
+    for (let i = 0; i < 16; i++) {
+      frameBufs.push(fs.readFileSync(path.join(NSIS_ASSETS_DIR, `rail-vinyl-f${i}.bmp`)));
+    }
+    const bmpHeaderOk = (b) =>
+      b.length === 54 + 432 * 144 &&
+      b.toString('ascii', 0, 2) === 'BM' &&
+      b.readUInt32LE(10) === 54 &&
+      b.readUInt32LE(14) === 40 &&
+      b.readInt32LE(18) === 144 &&
+      b.readInt32LE(22) === 144 &&
+      b.readUInt16LE(28) === 24 &&
+      b.readUInt32LE(30) === 0;
+    ok(bmpHeaderOk(bmpBase) && frameBufs.every(bmpHeaderOk), 'rail-vinyl frames are 144x144 24-bit BI_RGB bitmaps');
+    ok(frameBufs[0].equals(bmpBase), 'rail-vinyl-f0 is byte-identical to rail-vinyl.bmp');
+    const frameHashes = frameBufs.map((b) => crypto.createHash('sha256').update(b).digest('hex'));
+    ok(new Set(frameHashes).size === 16, 'all 16 rail-vinyl frames have distinct sha256 hashes');
+    const diffCount = (a, b) => {
+      let n = 0;
+      for (let o = 54; o + 2 < a.length; o += 3) {
+        if (Math.abs(a[o] - b[o]) > 8 || Math.abs(a[o + 1] - b[o + 1]) > 8 || Math.abs(a[o + 2] - b[o + 2]) > 8) n++;
+      }
+      return n;
+    };
+    const adjDiffs = frameBufs.map((b, i) => diffCount(b, frameBufs[(i + 1) % 16]));
+    ok(
+      adjDiffs.every((d) => d >= 60 && d <= 1200),
+      `adjacent rail-vinyl frames differ by ${Math.min(...adjDiffs)}..${Math.max(...adjDiffs)} px (visible turn, no whole-image churn)`,
+    );
+    const cornerOk = (b) => {
+      for (const [x, y] of [[0, 0], [143, 0], [0, 143], [143, 143]]) {
+        const row = 143 - y; // BMP rows are stored bottom-up
+        const o = 54 + row * 432 + x * 3;
+        if (b[o] !== 0x14 || b[o + 1] !== 0x12 || b[o + 2] !== 0x12) return false;
+      }
+      return true;
+    };
+    ok(frameBufs.every(cornerOk), 'rail-vinyl frame corners stay #121214 (the rotated disc never shows black corners)');
+    const nsiText = fs.readFileSync(NSIS_TEMPLATE, 'utf8');
+    ok(
+      Array.from({ length: 16 }, (_, i) => nsiText.includes('File "${T_ASSETS_DIR}\\rail-vinyl-f' + i + '.bmp"')).every(Boolean) &&
+        nsiText.includes('$PLUGINSDIR\\rail-vinyl-f$R0.bmp'),
+      'netmusic.nsi unpacks and loads all 16 rail-vinyl frames',
+    );
     console.log(`PACKAGE SELF-TEST OK (${checks} assertions)`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
