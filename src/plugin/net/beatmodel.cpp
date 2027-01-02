@@ -197,6 +197,179 @@ std::vector<double> PickPeaks (const std::vector<float>& logits)
     return merged;
 }
 
+// Normalized autocorrelation of the positive beat activation at a fractional lag; the shifted
+// signal is linearly interpolated between frames. Returns 0 when either energy is zero.
+double ActivationCorr (const std::vector<double>& act, double lag)
+{
+    const int n = static_cast<int> (act.size ());
+    const int li = static_cast<int> (std::floor (lag));
+    const double fr = lag - static_cast<double> (li);
+    const int m = n - li - 1;
+    if (m <= 0)
+        return 0.0;
+    const double* a = act.data ();
+    double dot = 0.0, e1 = 0.0, e2 = 0.0;
+    for (int t = 0; t < m; ++t)
+    {
+        const double x = a[t];
+        const double y = a[t + li] * (1.0 - fr) + a[t + li + 1] * fr;
+        dot += x * y;
+        e1 += x * x;
+        e2 += y * y;
+    }
+    if (e1 <= 0.0 || e2 <= 0.0)
+        return 0.0;
+    return dot / std::sqrt (e1 * e2);
+}
+
+// Period score: the 2x-lag term keeps the search on the beat period instead of a half-beat.
+double PeriodScore (const std::vector<double>& act, double lag)
+{
+    return ActivationCorr (act, lag) + 0.25 * ActivationCorr (act, 2.0 * lag);
+}
+
+// Robust beat period estimation, replacing the global OLS as the primary estimate. The global OLS
+// treats every picked peak as the next whole beat, so passages where the model emits extra
+// half-beat peaks (dense hi-hats, syncopation) corrupt the beat index and shrink the fitted
+// period (92 BPM music was reported as 105.4 BPM). Instead:
+//   1. the autocorrelation of the positive beat activation gives a coarse period p0 (coarse lag
+//      sweep followed by a fine sweep around the winner, both with a 2x-lag term);
+//   2. every picked peak votes for a beat phase: the candidate phase with the most peaks within
+//      2.2 frames of the grid wins (ties broken by the smaller inlier residual sum);
+//   3. four rounds of inner-point least squares on (beat index, frame) with a fixed 2.2-frame
+//      tolerance refine phase and period while ignoring the off-grid half-beat peaks.
+// Returns 0 when no valid period could be fitted, so the caller falls back to the global OLS.
+double RefineBeatPeriod (const std::vector<float>& beatLogits, const std::vector<double>& peaks,
+                         const std::atomic<bool>* cancel)
+{
+    constexpr double kActivationThreshold = 0.3;
+    constexpr double kCoarseMin = 14.0;
+    constexpr double kCoarseMax = 46.0;
+    constexpr double kCoarseStep = 0.25;
+    constexpr double kFineRadius = 0.3;
+    constexpr double kFineStep = 0.01;
+    constexpr double kTolerance = 2.2;
+    constexpr int kIterations = 4;
+
+    std::vector<double> act (beatLogits.size ());
+    for (size_t i = 0; i < beatLogits.size (); ++i)
+        act[i] = std::max (static_cast<double> (beatLogits[i]) - kActivationThreshold, 0.0);
+
+    double center = kCoarseMin;
+    double bestScore = -1e300;
+    const int coarseCount = static_cast<int> ((kCoarseMax - kCoarseMin) / kCoarseStep + 0.5) + 1;
+    for (int i = 0; i < coarseCount; ++i)
+    {
+        if (cancel && (i & 15) == 0 && cancel->load ())
+            return 0.0;
+        const double lag = kCoarseMin + kCoarseStep * i;
+        const double score = PeriodScore (act, lag);
+        if (score > bestScore)
+        {
+            bestScore = score;
+            center = lag;
+        }
+    }
+
+    double p0 = center;
+    bestScore = -1e300;
+    const double fineStart = std::max (10.0, center - kFineRadius);
+    const double fineStop = center + kFineRadius;
+    const int fineCount = static_cast<int> (std::floor ((fineStop - fineStart) / kFineStep + 1e-9)) + 1;
+    for (int i = 0; i < fineCount; ++i)
+    {
+        if (cancel && (i & 15) == 0 && cancel->load ())
+            return 0.0;
+        const double lag = fineStart + kFineStep * i;
+        const double score = PeriodScore (act, lag);
+        if (score > bestScore)
+        {
+            bestScore = score;
+            p0 = lag;
+        }
+    }
+    if (! (p0 > 0.0) || ! std::isfinite (p0))
+        return 0.0;
+
+    long long bestCount = -1;
+    double bestResidualSum = 1e30;
+    double phi = 0.0;
+    for (size_t i = 0; i < peaks.size (); ++i)
+    {
+        const double cand = std::fmod (peaks[i], p0);
+        long long cnt = 0;
+        double rs = 0.0;
+        for (size_t j = 0; j < peaks.size (); ++j)
+        {
+            const double k = std::floor ((peaks[j] - cand) / p0 + 0.5);
+            const double res = std::fabs (peaks[j] - (cand + k * p0));
+            if (res <= kTolerance)
+            {
+                ++cnt;
+                rs += res;
+            }
+        }
+        if (cnt == 0)
+            rs = 1e30;
+        if (cnt > bestCount || (cnt == bestCount && rs < bestResidualSum))
+        {
+            bestCount = cnt;
+            phi = cand;
+            bestResidualSum = rs;
+        }
+    }
+
+    double slope = p0;
+    bool fitted = false;
+    std::vector<double> kIn;
+    std::vector<double> yIn;
+    for (int iter = 0; iter < kIterations; ++iter)
+    {
+        if (cancel && cancel->load ())
+            return 0.0;
+        kIn.clear ();
+        yIn.clear ();
+        for (size_t j = 0; j < peaks.size (); ++j)
+        {
+            const double y = peaks[j];
+            const double k = std::floor ((y - phi) / slope + 0.5);
+            if (std::fabs (y - (phi + k * slope)) <= kTolerance)
+            {
+                kIn.push_back (k);
+                yIn.push_back (y);
+            }
+        }
+        if (kIn.size () < 4)
+            break;
+        double sumK = 0.0, sumY = 0.0;
+        for (size_t i = 0; i < kIn.size (); ++i)
+        {
+            sumK += kIn[i];
+            sumY += yIn[i];
+        }
+        const double km = sumK / static_cast<double> (kIn.size ());
+        const double ym = sumY / static_cast<double> (kIn.size ());
+        double den = 0.0, num = 0.0;
+        for (size_t i = 0; i < kIn.size (); ++i)
+        {
+            const double dk = kIn[i] - km;
+            den += dk * dk;
+            num += dk * (yIn[i] - ym);
+        }
+        if (den <= 0.0)
+            break;
+        const double newSlope = num / den;
+        const double newPhi = ym - newSlope * km;
+        if (! (newSlope > 0.0) || ! std::isfinite (newSlope) || ! std::isfinite (newPhi))
+            break;
+        phi = newPhi;
+        slope = newSlope;
+        fitted = true;
+    }
+    if (! fitted || ! (slope > 0.0) || ! std::isfinite (slope))
+        return 0.0;
+    return slope;
+}
 bool RunModel (const std::vector<float>& mel, int frames, std::vector<float>& beatLogits,
                std::vector<float>& downLogits, std::wstring& error, const std::atomic<bool>* cancel)
 {
@@ -374,8 +547,8 @@ bool EstimateBpm (const std::vector<float>& mono, int sampleRate, double& bpm, s
         return false;
     }
 
-    // Least-squares fit of beat index -> beat frame averages out the 20 ms frame quantization of
-    // the peak picking (e.g. 140 BPM is 21.43 frames per beat, which a single peak rounds to 21).
+    // Global least-squares fit of beat index -> beat frame (the original estimator): kept as the
+    // fallback when the robust period refinement below cannot converge.
     const size_t count = beatFrames.size ();
     double sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0;
     for (size_t i = 0; i < count; ++i)
@@ -388,8 +561,21 @@ bool EstimateBpm (const std::vector<float>& mono, int sampleRate, double& bpm, s
         sumXY += x * y;
     }
     const double denom = static_cast<double> (count) * sumXX - sumX * sumX;
-    const double slope = denom > 0.0 ? (static_cast<double> (count) * sumXY - sumX * sumY) / denom : 0.0;
-    if (slope <= 0.0)
+    const double olsSlope =
+        denom > 0.0 ? (static_cast<double> (count) * sumXY - sumX * sumY) / denom : 0.0;
+
+    // Robust period: autocorrelation of the beat activation + inner-point least squares over the
+    // on-grid peaks. A global OLS counts every picked peak as the next beat, so passages where
+    // the model emits extra half-beat peaks (dense hi-hats, syncopation) corrupt the beat index
+    // and shrink the fitted period (92 BPM music was reported as 105.4 BPM).
+    const double refined = RefineBeatPeriod (beatLogits, beatFrames, cancel);
+    if (cancel && cancel->load ())
+    {
+        error = L"已取消";
+        return false;
+    }
+    const double slope = refined > 0.0 ? refined : olsSlope;
+    if (! (slope > 0.0) || ! std::isfinite (slope))
     {
         error = L"节拍间隔异常";
         return false;

@@ -1871,7 +1871,7 @@ int CmdAnalyzeTest ()
         ss << in.rdbuf ();
         const std::string body = ss.str ();
         TCheck (ok, L"t08-model-sidecar-fingerprint",
-                body.find ("version=4\n") != std::string::npos &&
+                body.find ("version=5\n") != std::string::npos &&
                     body.find ("models=beat-this-small0+musical-key-cnn-keynet\n") != std::string::npos);
     }
 
@@ -1886,7 +1886,7 @@ int CmdAnalyzeTest ()
     const std::string sizeText = std::to_string (static_cast<unsigned long long> (sampleSize));
     const std::string modelFingerprint = "beat-this-small0+musical-key-cnn-keynet";
     auto sidecarText = [&] (const std::string& bpm, const std::string& bpmInt, const std::string& tonic,
-                            const std::string& minor, const std::string& version = "4",
+                            const std::string& minor, const std::string& version = "5",
                             const std::string& source = "model",
                             const std::string& models = "beat-this-small0+musical-key-cnn-keynet",
                             const std::string& size = std::string ()) {
@@ -1919,30 +1919,32 @@ int CmdAnalyzeTest ()
         {L"tonic-range", sidecarText ("120.00", "120", "12", "0")},
         {L"minor-invalid", sidecarText ("120.00", "120", "0", "2")},
         {L"missing-minor", sidecarText ("120.00", "120", "0", "")},
-        {L"missing-source", sidecarText ("120.00", "120", "0", "0", "4", "")},
-        {L"missing-models", sidecarText ("120.00", "120", "0", "0", "4", "model", "")},
-        {L"models-wrong-old-skey", sidecarText ("120.00", "120", "0", "0", "4", "model", "beat-this-small0+skey")},
-        {L"models-wrong-keynet-only", sidecarText ("120.00", "120", "0", "0", "4", "model", "beat-this-small0+keynet")},
+        {L"missing-source", sidecarText ("120.00", "120", "0", "0", "5", "")},
+        {L"missing-models", sidecarText ("120.00", "120", "0", "0", "5", "model", "")},
+        {L"models-wrong-old-skey", sidecarText ("120.00", "120", "0", "0", "5", "model", "beat-this-small0+skey")},
+        {L"models-wrong-keynet-only", sidecarText ("120.00", "120", "0", "0", "5", "model", "beat-this-small0+keynet")},
         {L"version-3", sidecarText ("120.00", "120", "0", "0", "3")},
-        {L"size-mismatch", sidecarText ("120.00", "120", "0", "0", "4", "model", modelFingerprint, sizeText + "0")},
+        {L"version-4-legacy", sidecarText ("120.00", "120", "0", "0", "4")},
+        {L"version-6-future", sidecarText ("120.00", "120", "0", "0", "6")},
+        {L"size-mismatch", sidecarText ("120.00", "120", "0", "0", "5", "model", modelFingerprint, sizeText + "0")},
         {L"garbage-bpm", sidecarText ("120abc", "120", "0", "0")},
         {L"duplicate-bpm",
-         "version=4\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
+         "version=5\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
              "\nbpm=nan\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
         {L"duplicate-source",
-         "version=4\nsource=dsp\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
+         "version=5\nsource=dsp\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
              "\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
         {L"duplicate-version",
-         "version=3\nversion=4\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
+         "version=3\nversion=5\nsource=model\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
              "\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
         {L"duplicate-models",
-         "version=4\nsource=model\nmodels=beat-this-small0+keynet\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
+         "version=5\nsource=model\nmodels=beat-this-small0+keynet\nmodels=" + modelFingerprint + "\nsize=" + sizeText +
              "\nbpm=120.00\nbpmInt=120\ntonic=0\nminor=0\n"},
         {L"nul-bpm-suffix", sidecarText (std::string ("120.00\0junk", 11), "120", "0", "0")},
         {L"nul-size-suffix",
-         sidecarText ("120.00", "120", "0", "0", "4", "model", modelFingerprint, sizeText + std::string ("\0x", 2))},
+         sidecarText ("120.00", "120", "0", "0", "5", "model", modelFingerprint, sizeText + std::string ("\0x", 2))},
         {L"nul-models-suffix",
-         sidecarText ("120.00", "120", "0", "0", "4", "model", modelFingerprint + std::string ("\0x", 2))},
+         sidecarText ("120.00", "120", "0", "0", "5", "model", modelFingerprint + std::string ("\0x", 2))},
         {L"oversized", sidecarText ("120.00", "120", "0", "0") + std::string (5000, 'x')},
     };
     for (const BadCache& bad : badCases)

@@ -102,7 +102,7 @@
 - 模型文件与许可都在插件 bundle 内：模型在 `Netmusic.vst3\Contents\Resources\`，许可与来源原文在 `Netmusic.vst3\Contents\Resources\licenses\`：
 {{LICENSE_TABLE}}
 - 模型说明：BPM 由 Beat This! small0（MIT，代码与权重）估计；调性由 MusicalKeyCNN 的 ONNX 导出 `keynet.onnx`（模型作者以 MIT 声明发布权重；训练数据含 GiantSteps MTG 与 Beatport EDM Key Dataset，数据集标注 CC BY-SA 4.0，存在残余许可不确定性）估计。两个模型均随包分发；模型缺失/损坏或输入异常（过短/过静/形状不符/输出非有限）时，BPM 与调性各自回退内置 DSP 估计；DSP 回退结果不写入旁挂缓存。
-- 分析结果旁挂缓存带模型指纹与版本（`version=4`、`models=beat-this-small0+musical-key-cnn-keynet`），模型或插件更新后旧缓存自动失效重算。
+- 分析结果旁挂缓存带模型指纹与版本（`version=5`、`models=beat-this-small0+musical-key-cnn-keynet`），模型或插件更新后旧缓存自动失效重算。
 
 ## 使用边界与版权
 - 本插件仅用于个人学习与合法范围内的音乐分析/制作辅助；请遵守网易云音乐服务条款与音频版权规定，不要用于批量下载、传播或商业再分发受版权保护的音频。

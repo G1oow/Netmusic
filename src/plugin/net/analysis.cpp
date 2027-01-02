@@ -30,7 +30,7 @@ namespace Netmusic::Analysis {
 namespace {
 
 constexpr int kSampleRate = 44100; // decode rate: MusicalKeyCNN CQT input
-constexpr int kBeatRate = 22050;   // Beat This! log-mel and the DSP fallback (2:1 downsample)
+constexpr int kBeatRate = 22050;   // Beat This! log-mel and the DSP fallback (anti-aliased 2:1 decimation)
 constexpr int kFftSize = 1024;     // onset envelope (spectral flux) resolution
 constexpr int kHop = 256;
 constexpr int kChromaSize = 4096;  // longer window so low notes resolve to one semitone
@@ -52,7 +52,8 @@ constexpr float kSilencePeak = 1e-5f;
 constexpr double kMinSignalRms = 1e-3;
 constexpr double kMinOnsetEnergyPerFrame = 0.01;
 constexpr double kMinChromaPeakPerFrame = 0.01;
-constexpr int kCacheVersion = 4;
+// v5: anti-aliased 2:1 decimation into the beat-rate signal + autocorrelation/phase-fit BPM.
+constexpr int kCacheVersion = 5;
 // Identity of the model pair that produced a cached result. Bump whenever the bundled models (or
 // their front-end contracts) change so old sidecars can never be served for a different model.
 constexpr const char* kModelFingerprint = "beat-this-small0+musical-key-cnn-keynet";
@@ -145,14 +146,67 @@ std::vector<float> HannWindow (int size)
     return w;
 }
 
-// Beat This! and the DSP fallback run at 22050 Hz. The decoder produces 44100 Hz PCM, so taking
-// every second sample matches the previous linear resampler's 2:1 decimation for 44.1 kHz files.
-std::vector<float> DownsampleToBeatRate (const std::vector<float>& mono)
+// Beat This! and the DSP fallback run at 22050 Hz while the decoder produces 44100 Hz PCM. Taking
+// every second sample directly aliases content above the new 11.025 kHz Nyquist back into the
+// band (hi-hats/cymbals fold into the beat range and create spurious onsets), so a 65-tap
+// linear-phase Blackman-windowed sinc low-pass (cutoff 0.235 of the 44.1 kHz rate, ~10.36 kHz,
+// leaving the 10-11 kHz mel bins intact) is applied before decimating 2:1. The kernel is a
+// read-only table and all state stays local, so concurrent analyses stay deterministic.
+struct DecimationKernel
 {
-    const size_t outCount = (mono.size () + 1) / 2;
+    static constexpr int kTaps = 65;
+    static constexpr int kHalf = kTaps / 2;
+    static constexpr double kCutoff = 0.235;
+    float h[kTaps];
+    DecimationKernel ()
+    {
+        double coeff[kTaps];
+        double sum = 0.0;
+        for (int n = 0; n < kTaps; ++n)
+        {
+            const int m = n - kHalf;
+            const double base = m == 0 ? 2.0 * kCutoff : std::sin (2.0 * kPi * kCutoff * m) / (kPi * m);
+            const double w = 0.42 - 0.5 * std::cos (2.0 * kPi * n / (kTaps - 1)) +
+                             0.08 * std::cos (4.0 * kPi * n / (kTaps - 1));
+            coeff[n] = base * w;
+            sum += coeff[n];
+        }
+        for (int n = 0; n < kTaps; ++n)
+            h[n] = static_cast<float> (coeff[n] / sum);
+    }
+};
+
+std::vector<float> DownsampleToBeatRate (const std::vector<float>& mono,
+                                         const std::atomic<bool>* cancel = nullptr)
+{
+    static const DecimationKernel kernel;
+    const size_t inCount = mono.size ();
+    const size_t outCount = (inCount + 1) / 2;
     std::vector<float> out (outCount);
-    for (size_t i = 0; i < outCount; ++i)
-        out[i] = mono[i * 2];
+    for (size_t k = 0; k < outCount; ++k)
+    {
+        if (cancel && (k & 0xFF) == 0 && cancel->load ())
+            return {};
+        const size_t center = k * 2;
+        double acc = 0.0;
+        if (center >= static_cast<size_t> (DecimationKernel::kHalf) &&
+            center + static_cast<size_t> (DecimationKernel::kHalf) < inCount)
+        {
+            const float* src = mono.data () + (center - DecimationKernel::kHalf);
+            for (int n = 0; n < DecimationKernel::kTaps; ++n)
+                acc += static_cast<double> (kernel.h[n]) * static_cast<double> (src[n]);
+        }
+        else
+        {
+            for (int n = 0; n < DecimationKernel::kTaps; ++n)
+            {
+                const long long idx = static_cast<long long> (center) + (n - DecimationKernel::kHalf);
+                if (idx >= 0 && idx < static_cast<long long> (inCount))
+                    acc += static_cast<double> (kernel.h[n]) * static_cast<double> (mono[static_cast<size_t> (idx)]);
+            }
+        }
+        out[k] = static_cast<float> (acc);
+    }
     return out;
 }
 
@@ -493,7 +547,7 @@ bool LoadCache (const std::wstring& audioPath, Result& out)
         return false;
 
     // Every required field must be present with a valid value: version / source / models pin the
-    // sidecar to the model-only v4 format of the current model pair, the rest must be plausible
+    // sidecar to the model-only current format (v5) of the current model pair, the rest must be plausible
     // estimates.
     bool seenVersion = false, seenSource = false, seenModels = false, seenSize = false;
     bool seenBpm = false, seenBpmInt = false, seenTonic = false, seenMinor = false;
@@ -677,9 +731,14 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
         }
     }
 
-    // Beat This! and the DSP fallback consume 22050 Hz PCM (2:1 decimation); the key model runs on
-    // the decoded 44100 Hz PCM (librosa CQT contract).
-    const std::vector<float> monoBeat = DownsampleToBeatRate (pcm.mono);
+    // Beat This! and the DSP fallback consume 22050 Hz PCM (anti-aliased 2:1 decimation); the key
+    // model runs on the decoded 44100 Hz PCM (librosa CQT contract).
+    const std::vector<float> monoBeat = DownsampleToBeatRate (pcm.mono, cancel);
+    if (cancel && cancel->load ())
+    {
+        result.error = L"已取消";
+        return result;
+    }
 
     // Models first (Beat This! for tempo, MusicalKeyCNN for key); the DSP estimator fills in
     // whatever the models cannot provide (missing runtime/model files, very short audio, ...).
@@ -750,9 +809,12 @@ Result AnalyzeFile (const std::wstring& audioPath, bool force, const std::atomic
         result.error = L"调性估计失败";
         return result;
     }
+    // The sidecar stores bpm with two decimals, so the fresh result is quantized to the same
+    // precision: a cached run and a recomputed run then report exactly the same value.
+    const double rounded = std::round (bpm * 100.0) / 100.0;
     result.ok = true;
-    result.bpm = bpm;
-    result.bpmInt = std::max (1, static_cast<int> (std::lround (bpm)));
+    result.bpm = rounded;
+    result.bpmInt = std::max (1, static_cast<int> (std::lround (rounded)));
     result.tonic = tonic;
     result.minor = haveKey ? modelMinor : est.minor;
     result.keyName = KeyName (result.tonic, result.minor);

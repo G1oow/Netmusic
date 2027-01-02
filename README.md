@@ -160,7 +160,7 @@ node scripts/package-release.mjs                   # 真实打包（或加 --ski
 ## 运行时数据与登录态安全
 
 - 运行时数据目录按场景唯一确定（详见 ADR 0003 修订 / ADR 0011 / ADR 0013）：**开发构建**（模块位于 `<仓库>\dist\Netmusic.vst3\` 下且祖先目录含 `AGENTS.md`）用仓库根的 `.runtime/`（已 gitignore）；**安装/分发版**（Inno 安装器装到默认目录 `C:\Program Files\Common Files\VST3\Netmusic`、免管理员默认目录、任意自定义目录、手动复制到 `C:\Program Files\Common Files\VST3` 或 FL 自定义搜索路径，即使上级碰巧有 stray `AGENTS.md`）固定用 `%LOCALAPPDATA%\NetmusicVST`；环境变量 `NETMUSIC_DATA_DIR` 非空时优先覆盖。
-- 数据目录内容：`config.json`（**明文**保存登录态 `MUSIC_U` / `__csrf`，以及音质、字体、缩放字段）、`cache\<songId>\<歌手 - 标题> [<档位>].<ext>` 与同目录 `<音频文件名>.meta.txt`（`ext/quality/size/md5` 缓存元数据，缺失或不匹配即视为缓存未命中并重新下载）、分析旁挂缓存 `<音频文件名>.analysis.txt`（`version=4`、`source=model`、`models=<模型指纹>`，只在 BPM 与调性都来自模型时写入）、`logs\plugin.log`（编辑器诊断日志）。
+- 数据目录内容：`config.json`（**明文**保存登录态 `MUSIC_U` / `__csrf`，以及音质、字体、缩放字段）、`cache\<songId>\<歌手 - 标题> [<档位>].<ext>` 与同目录 `<音频文件名>.meta.txt`（`ext/quality/size/md5` 缓存元数据，缺失或不匹配即视为缓存未命中并重新下载）、分析旁挂缓存 `<音频文件名>.analysis.txt`（`version=5`、`source=model`、`models=<模型指纹>`，只在 BPM 与调性都来自模型时写入）、`logs\plugin.log`（编辑器诊断日志）。
 - 插件 bundle / 安装目录**永不写入**运行时文件：`editortest` 结束前扫描 `dist/Netmusic.vst3` 断言无配置/缓存/日志残留，`package-release.mjs` 自验也断言安装目录在 `probe` 与模型验证过程中不被写入额外文件。设置抽屉的「运行时目录」只读框显示当前路径，下方提示行按 `override` / `installed` / `repo` 给出中文说明，不可写时改用警示色（日志 `event=data-dir mode=... writable=0|1 warn=0|1 pathHex=... noteHex=...`，不记录明文路径）。仓库改名、移动会改变开发构建的数据位置，安装版不受影响。
 - 登录态在磁盘上以**明文**保存（本机任何进程/备份均可读）；日志不会记录 Cookie 值（`editortest` 对全日志做明文与 hex 双重扫描断言）。`config.json` 损坏时会被备份为 `config.json.corrupt-<timestamp>` 并在界面提示，不会静默丢登录态。
 - 「清理缓存」只删除 `<数据目录>/cache`（含音频、`.meta.txt` 与 `.analysis.txt`，删除前做路径归一与边界校验），保留 `config.json`。
@@ -184,7 +184,7 @@ node scripts/package-release.mjs                   # 真实打包（或加 --ski
 | MusicalKeyCNN（调性） | `Contents\Resources\keynet.onnx` | MIT 声明（附 `musical-key-cnn-LICENSE.txt`、`musical-key-cnn-rs-LICENSE.txt`、`musical-key-cnn-rs-LICENSE-ROSA.txt`、`musical-key-cnn-rs-SOURCE.md`） |
 
 - 两个随包模型与 ONNX Runtime 均允许公开与商业再分发（`scripts/bundle-assets.mjs` 中 `redistribution: 'allowed'`、`commercialUse: true`）；原 S-KEY 模型（权重仅限非商业研究）已淘汰，不再随包分发。MusicalKeyCNN 以 MIT 发布模型权重，但其训练数据含 GiantSteps MTG 与 Beatport EDM Key Dataset（标注 CC BY-SA 4.0）的许可 caveat 见 ADR 0010。
-- 模型与运行库缺失、损坏或输入异常（过短/过静/形状不符/输出非有限等）时，BPM 与调性各自回退到内置 DSP 估计（自相关 + 对数正态先验；4096 点 FFT 峰值 chroma + Krumhansl-Kessler 相关），DSP 回退结果不写入模型缓存（缓存为 `version=4`、`source=model`、`models=beat-this-small0+musical-key-cnn-keynet`，指纹不符自动失效重算）。
+- 模型与运行库缺失、损坏或输入异常（过短/过静/形状不符/输出非有限等）时，BPM 与调性各自回退到内置 DSP 估计（自相关 + 对数正态先验；4096 点 FFT 峰值 chroma + Krumhansl-Kessler 相关），DSP 回退结果不写入模型缓存（缓存为 `version=5`、`source=model`、`models=beat-this-small0+musical-key-cnn-keynet`，指纹不符自动失效重算）。
 - 工具链下载的组件以 `scripts/bootstrap-toolchain.mjs` 中固定的 URL/commit 与 sha256 为准（LLVM 23.1.7、xwin 0.10.0 / MSVC 14.44.17.14 / SDK 10.0.26100、VST3 SDK 3.8.1、ONNX Runtime 1.22.0、Beat This! small0 与 MusicalKeyCNN 两个模型及其许可快照，以及仅构建期使用的 Inno Setup 6.7.4 安装器编译器与简体中文语言文件）。
 - 许可过滤（`scripts/bundle-assets.mjs` 的 `selectLicensesForAssets`）会被构建与打包共用：被活跃资产引用的许可必含、仅被排除资产引用的许可剔除、未被任何资产引用的许可（如 VST3 SDK MIT）始终包含。**本项目自身代码未声明开源许可证**（仓库无 LICENSE 文件，默认保留所有权利 All rights reserved）；第三方组件与模型分别遵循上述许可。
 

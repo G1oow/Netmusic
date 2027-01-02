@@ -21,7 +21,7 @@
 - 原生 Direct2D/DirectWrite 界面（不依赖 WebView2 Runtime），顶栏「解析 / 节拍」双页签与设置抽屉。
 - 分享链接解析 → 下载原始格式音频（FLAC / 320k MP3 / 128k MP3）→ 拖拽或单击复制到宿主；节拍页复制 1 位小数 BPM。
 - 本地分析模型：BPM 用 Beat This! small0（MIT）；调性用 MusicalKeyCNN `keynet.onnx`（MIT 声明）。旧 S-KEY 非商业权重模型已移除，不再随包分发。
-- 分析旁挂缓存升级 `version=4` + 模型指纹（`models=beat-this-small0+musical-key-cnn-keynet`），旧缓存自动失效重算。
+- 分析旁挂缓存升级 `version=5` + 模型指纹（`models=beat-this-small0+musical-key-cnn-keynet`），旧缓存自动失效重算。
 - 设置抽屉扫码登录（含 8821 风控中文引导）与粘贴 Cookie；登录态以明文保存在 `%LOCALAPPDATA%\NetmusicVST\config.json`（`MUSIC_U` / `__csrf`，请勿分享）。
 - 已知限制：半速/倍速存在两种解读，需与曲目核对；调性模型无置信度拒识门限；扫码登录可能触发网易云 8821 风控，可改用粘贴 Cookie；二进制与安装程序未做代码签名（SmartScreen 可能提示）。
 

@@ -28,7 +28,7 @@
 - 第 2 档的判据是**两个条件同时成立**：某个祖先目录有 `AGENTS.md`，且模块相对该祖先的路径以 `dist/netmusic.vst3/` 开头（大小写不敏感、统一 `/` 分隔）。非 repo 模式下 `repoRoot` 为空。
 - `%LOCALAPPDATA%\NetmusicVST` 由 `SHGetKnownFolderPath(FOLDERID_LocalAppData)` 取得 LocalAppData 后拼 `NetmusicVST`；只有该调用极端失败时才退到 `./NetmusicVST`。
 - **插件 bundle（安装目录）永不写入** `config.json` / `cache` / `logs`：数据目录只可能是 `.runtime`、`%LOCALAPPDATA%\NetmusicVST` 或 `NETMUSIC_DATA_DIR`，与模块所在目录无关。`package-release.mjs` 自验会断言安装后的目录在验证过程中不被写入任何额外文件（不含 `config.json`/`cache`/`logs`）。
-- 目录内容与旧决策一致：`config.json`（字段 `cookie` / `quality`（`lossless`|`exhigh`|`standard`）/ `font` / `zoom`；**明文**保存 `MUSIC_U` / `__csrf`；JSON 损坏时备份 `config.json.corrupt-<timestamp>` 并提示，不静默丢登录态）、`cache/<songId>/<歌手 - 标题> [<档位>].<ext>`（档位标签 `lossless` / `320k` / `128k` / `<N>k` / `<ext>-<N>k`）与同目录 `<音频文件名>.meta.txt`、`<音频文件名>.analysis.txt`（`version=4` + 模型指纹，见 ADR 0010）、`logs/plugin.log`（编辑器诊断日志，追加写入）。
+- 目录内容与旧决策一致：`config.json`（字段 `cookie` / `quality`（`lossless`|`exhigh`|`standard`）/ `font` / `zoom`；**明文**保存 `MUSIC_U` / `__csrf`；JSON 损坏时备份 `config.json.corrupt-<timestamp>` 并提示，不静默丢登录态）、`cache/<songId>/<歌手 - 标题> [<档位>].<ext>`（档位标签 `lossless` / `320k` / `128k` / `<N>k` / `<ext>-<N>k`）与同目录 `<音频文件名>.meta.txt`、`<音频文件名>.analysis.txt`（`version=5` + 模型指纹，见 ADR 0010）、`logs/plugin.log`（编辑器诊断日志，追加写入）。
 - **可写性检测**：`DataDirWritable()` 创建目录后写入并删除 `.netmusic-write-test-<pid>.tmp`，失败即认为不可写。
 - **设置抽屉提示**（`04  运行时目录` 只读等宽框 + 下方 `rDataNote`/`dataDirNote` 提示行）：只读框显示当前数据目录；提示行按场景给出中文说明并在不可写时用 `Pal::Danger`：
   - 不可写：`目录不可写：登录态、缓存与日志可能无法保存`（`warn=1`）

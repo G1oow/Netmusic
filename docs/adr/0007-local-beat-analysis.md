@@ -3,7 +3,7 @@
 <!-- status: accepted -->
 <!-- 模型优先方案（Beat This! 估计 BPM、MusicalKeyCNN 估计调性）见 [0008-local-model-analysis.md](0008-local-model-analysis.md) 与 [0010-musical-key-cnn-key-model.md](0010-musical-key-cnn-key-model.md)；本文的 DSP 管线保留为模型不可用时的回退。 -->
 
-> 状态：部分取代（ADR 0008 / 0010）。BPM 与调性的默认来源已是本地 ONNX 模型（Beat This! small0 + MusicalKeyCNN）；本文的 DSP 管线降级为模型/运行库缺失、输入异常或取消时的回退。旁挂缓存现为 `version=4`、`source=model`、`models=<模型指纹>`，只缓存两个维度都来自模型的结果（DSP 回退结果不入缓存）；「复制 BPM」写入 1 位小数文本（如 `120.0`）等界面与交互决策仍有效。
+> 状态：部分取代（ADR 0008 / 0010）。BPM 与调性的默认来源已是本地 ONNX 模型（Beat This! small0 + MusicalKeyCNN）；本文的 DSP 管线降级为模型/运行库缺失、输入异常或取消时的回退。旁挂缓存现为 `version=5`、`source=model`、`models=<模型指纹>`，只缓存两个维度都来自模型的结果（DSP 回退结果不入缓存）；「复制 BPM」写入 1 位小数文本（如 `120.0`）等界面与交互决策仍有效。
 
 新增「节拍页」：显示当前缓存音频的 BPM 与调性，并提供「复制 BPM」按钮。BPM / 调性在**本机**由 DSP 估计，不引入第三方服务；按钮只把 BPM 写入剪贴板，不做宿主窗口自动化。
 

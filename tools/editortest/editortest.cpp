@@ -1965,7 +1965,7 @@ int main ()
             check (TestWav::Write (wav, 120.0, 0, false, 16.0), "T08: corrupt-cache WAV generated");
             const std::filesystem::path sidecar = std::filesystem::path (wav.wstring () + L".analysis.txt");
             const auto wavSize = std::filesystem::file_size (wav, ec);
-            const std::string corrupt = "version=4\nsource=model\nmodels=beat-this-small0+musical-key-cnn-keynet\nsize=" +
+            const std::string corrupt = "version=5\nsource=model\nmodels=beat-this-small0+musical-key-cnn-keynet\nsize=" +
                                         std::to_string (static_cast<unsigned long long> (wavSize)) +
                                         "\nbpm=nan\nbpmInt=120\ntonic=0\nminor=0\n";
             WriteTextFile (sidecar, corrupt);
