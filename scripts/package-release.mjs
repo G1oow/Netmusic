@@ -1010,6 +1010,61 @@ function takeRealEnvSnapshot() {
     label: `真实旧安装目录 ${REAL_FL_INSTALL_DIR}`,
     value: dirTreeSnapshot(REAL_FL_INSTALL_DIR),
   });
+  // Real Start Menu: only Netmusic-related entries (never hash the whole Programs tree, the
+  // user may install unrelated software between the two snapshots).
+  const startMenuRoots = [
+    ['用户', process.env.APPDATA || '', path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs')],
+    ['公共', process.env.ProgramData || '', path.join(process.env.ProgramData || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs')],
+  ];
+  const startMenuLines = [];
+  for (const [label, base, root] of startMenuRoots) {
+    if (!base) {
+      startMenuLines.push(`${label}: (env missing)`);
+      continue;
+    }
+    const netmusicDir = path.join(root, 'Netmusic');
+    if (fs.existsSync(netmusicDir)) {
+      const entries = [];
+      const walk = (dir, prefix) => {
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+          const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+          const p = path.join(dir, ent.name);
+          if (ent.isDirectory()) walk(p, rel);
+          else entries.push(`${rel}:${fs.statSync(p).size}`);
+        }
+      };
+      walk(netmusicDir, '');
+      startMenuLines.push(`${label}: Netmusic dir exists [${entries.join(', ')}]`);
+    } else {
+      startMenuLines.push(`${label}: Netmusic dir missing`);
+    }
+    const topEntries = fs.existsSync(root)
+      ? fs.readdirSync(root).filter((n) => /netmusic/i.test(n)).sort()
+      : [];
+    startMenuLines.push(`${label}: top-level Netmusic entries [${topEntries.join(', ')}]`);
+  }
+  items.push({ label: '真实开始菜单 Netmusic 相关条目', value: startMenuLines.join('\n') });
+  // Real runtime data dir: metadata only (relative path + size + mtime), never file contents
+  // because config.json holds the plaintext login cookie.
+  const realDataDir = path.join(process.env.LOCALAPPDATA || '', 'NetmusicVST');
+  let dataValue = 'missing';
+  if (process.env.LOCALAPPDATA && fs.existsSync(realDataDir)) {
+    const lines = [];
+    const walk = (dir, prefix) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+        const p = path.join(dir, ent.name);
+        if (ent.isDirectory()) walk(p, rel);
+        else {
+          const st = fs.statSync(p);
+          lines.push(`${rel}:${st.size}:${Math.floor(st.mtimeMs)}`);
+        }
+      }
+    };
+    walk(realDataDir, '');
+    dataValue = `exists\n${lines.join('\n')}`;
+  }
+  items.push({ label: `真实运行时数据目录 ${realDataDir}（仅元数据）`, value: dataValue });
   return items;
 }
 
@@ -1087,7 +1142,9 @@ function verifyPackage({ plan, setupPath, shaPath, setupName, repoRoot, probeExe
       }
     }
     snapshotBefore = takeRealEnvSnapshot();
-    console.log('[verify] 已记录真实环境只读快照（旧 Inno 卸载键、真实 NSIS 卸载键、FL 搜索路径与旧安装目录）');
+    console.log(
+      '[verify] 已记录真实环境只读快照（旧 Inno 卸载键、真实 NSIS 卸载键、FL 搜索路径、旧安装目录、真实开始菜单 Netmusic 条目与真实运行时数据目录元数据）',
+    );
 
     const baseEnv = { ...process.env };
     for (const k of ['NETMUSIC_DATA_DIR', 'NETMUSIC_MODELS_DIR', 'NETMUSIC_ONNXRUNTIME_DLL', 'NETMUSIC_EDITOR_TEST']) {
@@ -1137,7 +1194,14 @@ function verifyPackage({ plan, setupPath, shaPath, setupName, repoRoot, probeExe
       }
       return res;
     };
-    const installArgs = (dir, logFile, { uninstallSubKey = currentSubKey, prevSubKeyArg = null, noFlPath = false } = {}) => {
+    // Sandbox Start Menu root for every verifyPackage install: the uninstall shortcut must land
+    // under verifyRoot and never in the real Start Menu.
+    const smRoot = path.join(verifyRoot, 'sm-sandbox');
+    const installArgs = (
+      dir,
+      logFile,
+      { uninstallSubKey = currentSubKey, prevSubKeyArg = null, noFlPath = false, smDir = smRoot, noShortcuts = false, dataDir = null } = {},
+    ) => {
       const parts = [
         '/S',
         '/VERYSILENT',
@@ -1150,10 +1214,13 @@ function verifyPackage({ plan, setupPath, shaPath, setupName, repoRoot, probeExe
       if (noFlPath) parts.push('/NOFLPATH=1');
       parts.push(`/FLREGKEY=${quoteCmdValue(flBaseKey, '沙箱 FL 注册表根键')}`);
       parts.push(`/DIR=${quoteCmdValue(dir, '安装目录')}`);
+      parts.push(`/STARTMENUDIR=${quoteCmdValue(smDir, '沙箱开始菜单目录')}`);
+      if (noShortcuts) parts.push('/NOSHORTCUTS=1');
+      if (dataDir) parts.push(`/DATADIR=${quoteCmdValue(dataDir, '沙箱数据目录')}`);
       if (logFile) parts.push(`/LOG=${quoteCmdValue(logFile, '安装日志路径')}`);
       return parts.join(' ');
     };
-    const uninstallArgs = (keyName, logFile) =>
+    const uninstallArgs = (keyName, logFile, { cleanUserData = false, dataDir = null } = {}) =>
       [
         '/S',
         '/VERYSILENT',
@@ -1161,6 +1228,8 @@ function verifyPackage({ plan, setupPath, shaPath, setupName, repoRoot, probeExe
         '/NORESTART',
         '/CURRENTUSER',
         `/UNINSTALLSUBKEY=${assertCmdToken(keyName, '卸载子键')}`,
+        cleanUserData ? '/CLEANUSERDATA=1' : '',
+        dataDir ? `/DATADIR=${quoteCmdValue(dataDir, '沙箱数据目录')}` : '',
         logFile ? `/LOG=${quoteCmdValue(logFile, '卸载日志路径')}` : '',
       ]
         .filter(Boolean)
@@ -1204,6 +1273,7 @@ function verifyPackage({ plan, setupPath, shaPath, setupName, repoRoot, probeExe
         const out = [];
         if (fs.existsSync(path.join(installDir, 'Uninstall.exe'))) out.push('Uninstall.exe');
         if (regKeyExists(key)) out.push(`卸载注册项 ${key}`);
+        if (fs.existsSync(path.join(smRoot, 'Netmusic'))) out.push('沙箱开始菜单 Netmusic 目录');
         for (const rel of layout.paths) {
           if (fs.existsSync(path.join(installDir, ...rel.split('/')))) out.push(rel);
         }
@@ -1215,10 +1285,10 @@ function verifyPackage({ plan, setupPath, shaPath, setupName, repoRoot, probeExe
         );
       }
     };
-    const runUninstall = (installDir, keyName, logFile, label) => {
+    const runUninstall = (installDir, keyName, logFile, label, opts = {}) => {
       const uninstaller = path.join(installDir, 'Uninstall.exe');
       if (!fs.existsSync(uninstaller)) throw new PackageError(`${label}：安装目录缺少卸载程序 Uninstall.exe`);
-      runCmdLine(uninstaller, uninstallArgs(keyName, logFile), {
+      runCmdLine(uninstaller, uninstallArgs(keyName, logFile, opts), {
         label,
         logFile,
         timeoutMs: UNINSTALL_TIMEOUT_MS,
@@ -1387,6 +1457,14 @@ function verifyPackage({ plan, setupPath, shaPath, setupName, repoRoot, probeExe
       'Contents\\Resources',
       'Uninstall.exe',
       '应用和功能',
+      '安装的应用',
+      '卸载 Netmusic VST3',
+      '/S /CURRENTUSER',
+      '/S /ALLUSERS',
+      '/NOSHORTCUTS=1',
+      'Remove-Item',
+      '1223',
+      'NetmusicVST',
       DEFAULT_INSTALL_DIR_ADMIN,
       DEFAULT_INSTALL_DIR_USER,
     ]) {
@@ -1807,6 +1885,357 @@ function verifyPackage({ plan, setupPath, shaPath, setupName, repoRoot, probeExe
     fs.rmSync(qUser, { force: true });
     fs.rmSync(qDir, { recursive: true, force: true });
 
+    // 12b) Start Menu uninstall shortcut lifecycle (sandbox /STARTMENUDIR only): install creates
+    //      <smRoot>\Netmusic\卸载 Netmusic VST3.lnk pointing at <installDir>\Uninstall.exe with
+    //      /CURRENTUSER and records NetmusicSmPath / NetmusicSmDir in the uninstall key; the
+    //      uninstaller removes the .lnk and the empty Netmusic folder.
+    console.log('[verify] 开始菜单卸载快捷方式（创建 → 解析 → 卸载清理）…');
+    const smLnkName = '卸载 Netmusic VST3.lnk';
+    const smNetmusicDir = path.join(smRoot, 'Netmusic');
+    const smLnk = path.join(smNetmusicDir, smLnkName);
+    const smInstallDir = path.join(verifyRoot, '快捷方式 安装目录', 'Netmusic');
+    const smInstallLog = path.join(verifyRoot, 'sm-install.log');
+    runCmdLine(setupPath, installArgs(smInstallDir, smInstallLog), {
+      label: '开始菜单快捷方式用例安装',
+      logFile: smInstallLog,
+      timeoutMs: INSTALL_TIMEOUT_MS,
+    });
+    assertTreeAt(smInstallDir, '开始菜单快捷方式用例安装后');
+    if (!fs.existsSync(smLnk)) {
+      throw new PackageError(`沙箱安装未创建开始菜单卸载快捷方式：${smLnk}`);
+    }
+    const smKeyValues = regQueryValuesDetailed(sandboxUninstallKey);
+    if (!smKeyValues) throw new PackageError('开始菜单快捷方式用例安装后缺少沙箱卸载键');
+    const smPathVal = (smKeyValues.NetmusicSmPath || {}).data || '';
+    const smDirVal = (smKeyValues.NetmusicSmDir || {}).data || '';
+    if (normalizeDir(smPathVal) !== normalizeDir(smLnk)) {
+      throw new PackageError(`卸载键 NetmusicSmPath 与开始菜单快捷方式不一致：\n  实际 ${smPathVal}\n  预期 ${smLnk}`);
+    }
+    if (normalizeDir(smDirVal) !== normalizeDir(smNetmusicDir)) {
+      throw new PackageError(`卸载键 NetmusicSmDir 与快捷方式目录不一致：实际 ${smDirVal}，预期 ${smNetmusicDir}`);
+    }
+    const lnkPs = path.join(verifyRoot, 'read-lnk.ps1');
+    const lnkOut = path.join(verifyRoot, 'read-lnk.txt');
+    fs.writeFileSync(
+      lnkPs,
+      [
+        'param([string]$p, [string]$out)',
+        '$s = (New-Object -ComObject WScript.Shell).CreateShortcut($p)',
+        '$text = "TARGET=" + $s.TargetPath + "`nARGS=" + $s.Arguments + "`n"',
+        '[System.IO.File]::WriteAllText($out, $text, (New-Object System.Text.UTF8Encoding($false)))',
+      ].join('\n'),
+      'utf8',
+    );
+    const readLnk = (lnkPath) => {
+      fs.rmSync(lnkOut, { force: true });
+      const res = runTool(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', lnkPs, lnkPath, lnkOut],
+        { label: '读取 .lnk 快捷方式', timeoutMs: TOOL_TIMEOUT_MS },
+      );
+      if (res.status !== 0 || !fs.existsSync(lnkOut)) {
+        throw new PackageError(`读取快捷方式失败（exit ${res.status}）：${res.stdout || ''}${res.stderr || ''}`);
+      }
+      return parseKeyValues(fs.readFileSync(lnkOut, 'utf8'));
+    };
+    const smLnkInfo = readLnk(smLnk);
+    if (normalizeDir(smLnkInfo.TARGET || '') !== normalizeDir(path.join(smInstallDir, 'Uninstall.exe'))) {
+      throw new PackageError(`开始菜单快捷方式目标不是安装目录的 Uninstall.exe：实际 ${smLnkInfo.TARGET || '(空)'}`);
+    }
+    if ((smLnkInfo.ARGS || '').trim().toUpperCase() !== '/CURRENTUSER') {
+      throw new PackageError(`开始菜单快捷方式参数应为 /CURRENTUSER：实际 ${smLnkInfo.ARGS || '(空)'}`);
+    }
+    const smUninsLog = path.join(verifyRoot, 'sm-uninstall.log');
+    runUninstall(smInstallDir, currentSubKey, smUninsLog, '开始菜单快捷方式用例卸载');
+    if (fs.existsSync(smLnk)) throw new PackageError(`卸载后开始菜单卸载快捷方式仍存在：${smLnk}`);
+    if (fs.existsSync(smNetmusicDir)) throw new PackageError(`卸载后空的 Netmusic 开始菜单子目录仍存在：${smNetmusicDir}`);
+    fs.rmSync(smInstallDir, { recursive: true, force: true });
+
+    // 12c) /NOSHORTCUTS=1: no Start Menu entry is created and no NetmusicSmPath is recorded.
+    console.log('[verify] /NOSHORTCUTS=1（不创建开始菜单快捷方式）…');
+    const smNoShortDir = path.join(verifyRoot, 'sm-noshortcuts');
+    const nsInstallDir = path.join(verifyRoot, '无快捷方式 安装目录', 'Netmusic');
+    const nsLog = path.join(verifyRoot, 'noshortcuts-install.log');
+    runCmdLine(setupPath, installArgs(nsInstallDir, nsLog, { smDir: smNoShortDir, noShortcuts: true }), {
+      label: '/NOSHORTCUTS=1 安装',
+      logFile: nsLog,
+      timeoutMs: INSTALL_TIMEOUT_MS,
+    });
+    assertTreeAt(nsInstallDir, '/NOSHORTCUTS=1 安装后');
+    if (
+      fs.existsSync(path.join(smNoShortDir, 'Netmusic')) ||
+      (fs.existsSync(smNoShortDir) && collectFiles(smNoShortDir).some((f) => /\.lnk$/i.test(f)))
+    ) {
+      throw new PackageError(`/NOSHORTCUTS=1 仍在沙箱开始菜单目录创建了快捷方式：${smNoShortDir}`);
+    }
+    const nsKeyValues = regQueryValuesDetailed(sandboxUninstallKey);
+    if (!nsKeyValues) throw new PackageError('/NOSHORTCUTS=1 安装后缺少沙箱卸载键');
+    if (((nsKeyValues.NetmusicSmPath || {}).data || '') !== '') {
+      throw new PackageError(`/NOSHORTCUTS=1 不应写入 NetmusicSmPath：${nsKeyValues.NetmusicSmPath.data}`);
+    }
+    const nsUninsLog = path.join(verifyRoot, 'noshortcuts-uninstall.log');
+    runUninstall(nsInstallDir, currentSubKey, nsUninsLog, '/NOSHORTCUTS=1 卸载');
+    fs.rmSync(nsInstallDir, { recursive: true, force: true });
+
+    // 12d) Default uninstall keeps the runtime data directory (sandbox fake data dir): payload
+    //      and key are removed while the data dir and every planted file survive untouched.
+    console.log('[verify] 默认卸载保留数据目录（沙箱假数据目录）…');
+    const keepDataDir = path.join(verifyRoot, 'fake-data-keep');
+    const keepFiles = [
+      'config.json',
+      'config.json.corrupt-1700000000000',
+      'cache/keep.bin',
+      'logs/plugin.log',
+      'updates/pkg.bin',
+      'user-note.txt',
+    ];
+    for (const rel of keepFiles) {
+      const p = path.join(keepDataDir, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, `keep marker ${rel}\n`, 'utf8');
+    }
+    const kdInstallDir = path.join(verifyRoot, '保留数据 安装目录', 'Netmusic');
+    const kdLog = path.join(verifyRoot, 'keepdata-install.log');
+    runCmdLine(setupPath, installArgs(kdInstallDir, kdLog, { dataDir: keepDataDir }), {
+      label: '数据保留用例安装',
+      logFile: kdLog,
+      timeoutMs: INSTALL_TIMEOUT_MS,
+    });
+    assertTreeAt(kdInstallDir, '数据保留用例安装后');
+    const kdKeyValues = regQueryValuesDetailed(sandboxUninstallKey);
+    if (!kdKeyValues) throw new PackageError('数据保留用例安装后缺少沙箱卸载键');
+    if (normalizeDir((kdKeyValues.NetmusicDataDir || {}).data || '') !== normalizeDir(keepDataDir)) {
+      throw new PackageError(`沙箱卸载键 NetmusicDataDir 未指向 /DATADIR：${(kdKeyValues.NetmusicDataDir || {}).data || '(空)'}`);
+    }
+    const kdUserFile = path.join(kdInstallDir, 'user-keep-in-install.txt');
+    fs.writeFileSync(kdUserFile, 'user file inside install dir must survive\n', 'utf8');
+    const kdUninsLog = path.join(verifyRoot, 'keepdata-uninstall.log');
+    runUninstall(kdInstallDir, currentSubKey, kdUninsLog, '数据保留用例默认卸载');
+    for (const rel of keepFiles) {
+      const p = path.join(keepDataDir, ...rel.split('/'));
+      if (!fs.existsSync(p) || fs.readFileSync(p, 'utf8') !== `keep marker ${rel}\n`) {
+        throw new PackageError(`默认卸载改动了沙箱数据目录文件：${rel}`);
+      }
+    }
+    if (!fs.existsSync(kdUserFile)) throw new PackageError('默认卸载删除了安装目录中的用户文件');
+    fs.rmSync(kdUserFile, { force: true });
+    fs.rmSync(kdInstallDir, { recursive: true, force: true });
+    fs.rmSync(keepDataDir, { recursive: true, force: true });
+
+    // 12e) Optional cleanup (/CLEANUSERDATA=1, sandbox only): removes only config.json (and
+    //      corrupt backups), cache, logs and updates; user files in the data dir survive.
+    console.log('[verify] 可选清理数据目录（/CLEANUSERDATA=1 沙箱）…');
+    const cleanDataDir = path.join(verifyRoot, 'fake-data-clean');
+    const cleanTargets = ['config.json', 'config.json.corrupt-1700000000001', 'cache/a.bin', 'logs/l.log', 'updates/u.exe'];
+    for (const rel of cleanTargets) {
+      const p = path.join(cleanDataDir, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, `clean marker ${rel}\n`, 'utf8');
+    }
+    const cleanKeep = path.join(cleanDataDir, 'keep-extra.txt');
+    fs.writeFileSync(cleanKeep, 'user extra file in data dir must survive\n', 'utf8');
+    const cdInstallDir = path.join(verifyRoot, '清理数据 安装目录', 'Netmusic');
+    const cdLog = path.join(verifyRoot, 'cleandata-install.log');
+    runCmdLine(setupPath, installArgs(cdInstallDir, cdLog, { dataDir: cleanDataDir }), {
+      label: '数据清理用例安装',
+      logFile: cdLog,
+      timeoutMs: INSTALL_TIMEOUT_MS,
+    });
+    assertTreeAt(cdInstallDir, '数据清理用例安装后');
+    const cdUninsLog = path.join(verifyRoot, 'cleandata-uninstall.log');
+    runUninstall(cdInstallDir, currentSubKey, cdUninsLog, '数据清理用例卸载', { cleanUserData: true });
+    for (const rel of cleanTargets) {
+      const p = path.join(cleanDataDir, ...rel.split('/'));
+      if (fs.existsSync(p)) throw new PackageError(`/CLEANUSERDATA=1 未清理数据目录项：${rel}`);
+    }
+    for (const sub of ['cache', 'logs', 'updates']) {
+      if (fs.existsSync(path.join(cleanDataDir, sub))) {
+        throw new PackageError(`/CLEANUSERDATA=1 未删除数据目录子目录：${sub}`);
+      }
+    }
+    if (!fs.existsSync(cleanKeep)) throw new PackageError('/CLEANUSERDATA=1 删除了数据目录中的用户自有文件（应保留）');
+    fs.rmSync(cdInstallDir, { recursive: true, force: true });
+    fs.rmSync(cleanDataDir, { recursive: true, force: true });
+
+    // 12f) Elevation decision + parameter builder unit tests on the real installed
+    //      Uninstall.exe via the sandbox-only dry-run switch (/UELEVDRY + /UESIM): no UAC, no
+    //      elevation, no registry or file side effects.
+    console.log('[verify] 卸载提权判定与参数拼装（/UELEVDRY 沙箱干跑，无 UAC）…');
+    const elevDir = path.join(verifyRoot, '提权干跑 安装目录', 'Netmusic');
+    const elevLog = path.join(verifyRoot, 'elev-install.log');
+    runCmdLine(setupPath, installArgs(elevDir, elevLog), {
+      label: '提权干跑用例安装',
+      logFile: elevLog,
+      timeoutMs: INSTALL_TIMEOUT_MS,
+    });
+    assertTreeAt(elevDir, '提权干跑用例安装后');
+    const elevUn = path.join(elevDir, 'Uninstall.exe');
+    const dryRunKey = `Nm28DryRun${suffix.replace(/[^A-Za-z0-9]/g, '')}`;
+    const dryRunPrev = `Nm28DryPrev${suffix.replace(/[^A-Za-z0-9]/g, '')}`;
+    const decodeDry = (buf) => {
+      if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return buf.subarray(2).toString('utf16le');
+      if (buf.includes(0)) return buf.toString('utf16le');
+      return buf.toString('utf8');
+    };
+    const runElevDry = (label, argLine, expect) => {
+      const outFile = path.join(verifyRoot, `elev-dry-${expect.name}.txt`);
+      fs.rmSync(outFile, { force: true });
+      const res = spawnCmdLine(elevUn, `${argLine} /UELEVDRY=${quoteCmdValue(outFile, '干跑输出文件')}`, {
+        timeoutMs: TOOL_TIMEOUT_MS,
+      });
+      if (res.error) throw new PackageError(`${label}：无法运行 Uninstall.exe：${res.error.message}`);
+      if (res.signal) throw new PackageError(`${label}：Uninstall.exe 被信号 ${res.signal} 终止`);
+      if (res.status !== 0) {
+        throw new PackageError(`${label}：自拷贝启动器退出码 ${res.status}（预期 0，真实结果由干跑文件给出）`);
+      }
+      if (!waitUntil(() => fs.existsSync(outFile) && fs.statSync(outFile).size > 0, 20000, 150)) {
+        throw new PackageError(`${label}：未生成干跑输出文件 ${outFile}`);
+      }
+      const text = decodeDry(fs.readFileSync(outFile));
+      const kv = parseKeyValues(text);
+      fs.rmSync(outFile, { force: true });
+      if (kv.should !== expect.should) {
+        throw new PackageError(`${label}：should 应为 ${expect.should}，实际 ${kv.should || '(空)'}\n${text}`);
+      }
+      if (kv.mode !== expect.mode) {
+        throw new PackageError(`${label}：mode 应为 ${expect.mode}，实际 ${kv.mode || '(空)'}\n${text}`);
+      }
+      const params = kv.params || '';
+      for (const want of expect.includes || []) {
+        if (!params.includes(want)) throw new PackageError(`${label}：params 缺少 ${want}：${params}`);
+      }
+      for (const banned of expect.excludes || []) {
+        if (params.includes(banned)) throw new PackageError(`${label}：params 不应包含 ${banned}：${params}`);
+      }
+      return params;
+    };
+    const sbxParams = runElevDry(
+      '干跑：模拟非沙箱 AllUsers/HKLM 未提权',
+      `/S /UESIM=hklm /UNINSTALLSUBKEY=${dryRunKey} /PREVSUBKEY=${dryRunPrev} /FLREGKEY=${quoteCmdValue(flBaseKey, '沙箱 FL 注册表根键')}`,
+      {
+        name: 'hklm',
+        should: '1',
+        mode: 'ALLUSERS',
+        includes: [
+          '/S ',
+          '/ALLUSERS',
+          '/ELEVATEDCHILD',
+          `/UNINSTALLSUBKEY=${dryRunKey}`,
+          `/PREVSUBKEY=${dryRunPrev}`,
+          `/FLREGKEY=${flBaseKey}`,
+        ],
+        excludes: ['Netmusic.VST3.G1oow'],
+      },
+    );
+    if (!/\/EXITCODEFILE="[^"]+\.txt"/.test(sbxParams)) {
+      throw new PackageError(`干跑：静默提权参数缺少带引号的 /EXITCODEFILE="...txt"：${sbxParams}`);
+    }
+    if ((sbxParams.match(/"/g) || []).length % 2 !== 0) {
+      throw new PackageError(`干跑：静默提权参数引号不成对：${sbxParams}`);
+    }
+    runElevDry('干跑：CurrentUser 可写免提权', `/S /UESIM= /UNINSTALLSUBKEY=${dryRunKey}`, {
+      name: 'cu',
+      should: '0',
+      mode: 'CURRENTUSER',
+      includes: ['/CURRENTUSER', '/ELEVATEDCHILD'],
+      excludes: ['/ALLUSERS'],
+    });
+    runElevDry('干跑：已提权不再提权', `/S /UESIM=admin,hklm /UNINSTALLSUBKEY=${dryRunKey}`, {
+      name: 'admin',
+      should: '0',
+      mode: 'ALLUSERS',
+      includes: ['/ALLUSERS'],
+    });
+    runElevDry('干跑：/ELEVATEDCHILD 子进程不再提权（防 UAC 循环）', `/S /UESIM=hklm,child /UNINSTALLSUBKEY=${dryRunKey}`, {
+      name: 'child',
+      should: '0',
+      mode: 'ALLUSERS',
+      includes: ['/ALLUSERS'],
+    });
+    runElevDry('干跑：沙箱永不提权', `/S /UESIM=sandbox,hklm /UNINSTALLSUBKEY=${dryRunKey}`, {
+      name: 'sandbox',
+      should: '0',
+      mode: 'ALLUSERS',
+      includes: [`/UNINSTALLSUBKEY=${dryRunKey}`],
+    });
+    runElevDry('干跑：系统目录不可写时提权', `/S /UESIM=dirro /UNINSTALLSUBKEY=${dryRunKey}`, {
+      name: 'dirro',
+      should: '1',
+      mode: 'CURRENTUSER',
+      includes: ['/CURRENTUSER', '/ELEVATEDCHILD', '/S '],
+    });
+    runElevDry('干跑：GUI 移交不带静默参数与退出码文件', `/UESIM=hklm /UNINSTALLSUBKEY=${dryRunKey}`, {
+      name: 'gui',
+      should: '1',
+      mode: 'ALLUSERS',
+      includes: ['/ALLUSERS', '/ELEVATEDCHILD'],
+      excludes: ['/EXITCODEFILE', ' /S '],
+    });
+
+    // 12g) Sandbox-only parameters are refused outside sandbox mode with exit code 87 and zero
+    //      side effects (ValidateParams runs before any file or registry operation).
+    console.log('[verify] 非沙箱拒绝沙箱专用参数（退出码 87）…');
+    const guardDir = path.join(verifyRoot, '参数拒绝 临时目录');
+    const guardSm = path.join(verifyRoot, 'guard-sm');
+    const guardData = path.join(verifyRoot, 'guard-data');
+    const guardDry = path.join(verifyRoot, 'guard-dry.txt');
+    const guardUnDry = path.join(verifyRoot, 'guard-un-dry.txt');
+    for (const extra of [
+      `/STARTMENUDIR=${quoteCmdValue(guardSm, '拒绝用例开始菜单目录')}`,
+      `/DATADIR=${quoteCmdValue(guardData, '拒绝用例数据目录')}`,
+      '/CLEANUSERDATA=1',
+      `/UELEVDRY=${quoteCmdValue(guardDry, '拒绝用例干跑文件')}`,
+    ]) {
+      const res = spawnCmdLine(
+        setupPath,
+        `/S /CURRENTUSER /NOSHORTCUTS=1 /NOFLPATH=1 /DIR=${quoteCmdValue(guardDir, '拒绝用例目录')} ${extra}`,
+        { timeoutMs: INSTALL_TIMEOUT_MS },
+      );
+      if (res.error) throw new PackageError(`安装器非沙箱参数拒绝用例无法运行：${res.error.message}`);
+      if (res.signal) throw new PackageError(`安装器非沙箱参数拒绝用例被信号 ${res.signal} 终止`);
+      if (res.status !== 87) {
+        // Defensive cleanup only when the guard is broken (never expected to run).
+        regDeleteTree(REAL_UNINSTALL_KEY_NSIS_HKCU);
+        fs.rmSync(guardDir, { recursive: true, force: true });
+        throw new PackageError(`安装器在非沙箱模式下未以 87 拒绝 ${extra}（exit ${res.status}）`);
+      }
+      for (const p of [guardDir, guardSm, guardData, guardDry]) {
+        if (fs.existsSync(p)) throw new PackageError(`安装器拒绝 ${extra} 时不应产生副作用：${p}`);
+      }
+    }
+    // Uninstaller: the launcher returns before the self-copied copy finishes, so the copy is
+    // asked to mirror its exit code into a file (/ELEVATEDCHILD + /EXITCODEFILE are allowed
+    // outside sandbox; the forbidden parameter must abort before any elevation or deletion).
+    for (const [label, extra, sideEffect] of [
+      ['/STARTMENUDIR', `/STARTMENUDIR=${quoteCmdValue(guardSm, '拒绝用例开始菜单目录')}`, guardSm],
+      ['/UELEVDRY', `/UELEVDRY=${quoteCmdValue(guardUnDry, '拒绝用例干跑文件')}`, guardUnDry],
+    ]) {
+      const rcFile = path.join(verifyRoot, `guard-rc-${label.replace(/\W/g, '')}.txt`);
+      fs.rmSync(rcFile, { force: true });
+      const res = spawnCmdLine(
+        elevUn,
+        `/S /CURRENTUSER /DIR=${quoteCmdValue(guardDir, '拒绝用例目录')} ${extra} /ELEVATEDCHILD /EXITCODEFILE=${quoteCmdValue(rcFile, '退出码文件')}`,
+        { timeoutMs: TOOL_TIMEOUT_MS },
+      );
+      if (res.error) throw new PackageError(`卸载器非沙箱参数拒绝用例无法运行：${res.error.message}`);
+      if (res.signal) throw new PackageError(`卸载器非沙箱参数拒绝用例被信号 ${res.signal} 终止`);
+      if (res.status !== 0) {
+        throw new PackageError(`卸载器非沙箱参数拒绝用例自拷贝启动器退出码 ${res.status}（预期 0，真实退出码由退出码文件给出）`);
+      }
+      if (!waitUntil(() => fs.existsSync(rcFile) && fs.readFileSync(rcFile, 'utf8').trim() !== '', 20000, 150)) {
+        throw new PackageError(`卸载器在非沙箱模式下未以 87 拒绝 ${label}（未写出退出码文件）`);
+      }
+      const rc = fs.readFileSync(rcFile, 'utf8').trim();
+      fs.rmSync(rcFile, { force: true });
+      if (rc !== '87') throw new PackageError(`卸载器在非沙箱模式下未以 87 拒绝 ${label}（退出码 ${rc}）`);
+      for (const p of [guardDir, sideEffect]) {
+        if (fs.existsSync(p)) throw new PackageError(`卸载器拒绝 ${label} 时不应产生副作用：${p}`);
+      }
+    }
+    const elevUninsLog = path.join(verifyRoot, 'elev-uninstall.log');
+    runUninstall(elevDir, currentSubKey, elevUninsLog, '提权干跑用例卸载');
+    fs.rmSync(elevDir, { recursive: true, force: true });
+
     // 13) Tampered installer copies must EVERY ONE be rejected with zero residue: the NSIS CRC
     //     check has to fail for each payload offset. A tampered copy that installs successfully
     //     (or a test process that could not even start / was killed by the timeout) fails
@@ -2052,7 +2481,9 @@ async function main() {
       '[package] verified: NSIS build + .sha256, silent install to a custom Chinese/space dir, ' +
         'sandbox uninstall registry entry, installed tree hashes, bundle Contents\\Resources models + real inference, ' +
         'probe on installed module, installed data-dir rules, overwrite install, FL search-path sandbox seed/rollback, ' +
-        'sandbox migration, QuietUninstallString uninstall, tamper rejection, uninstall safety, real-env snapshot unchanged',
+        'sandbox migration, QuietUninstallString uninstall, Start Menu uninstall shortcut lifecycle, ' +
+        'default-keeps / optional-clean user data, uninstaller elevation dry-run, sandbox-param 87 guards, ' +
+        'tamper rejection, uninstall safety, real-env snapshot unchanged (8 items)',
     );
   } catch (err) {
     if (outputs) {
@@ -3043,6 +3474,150 @@ function runSelfTest() {
       Array.from({ length: 16 }, (_, i) => nsiText.includes('File "${T_ASSETS_DIR}\\rail-vinyl-f' + i + '.bmp"')).every(Boolean) &&
         nsiText.includes('$PLUGINSDIR\\rail-vinyl-f$R0.bmp'),
       'netmusic.nsi unpacks and loads all 16 rail-vinyl frames',
+    );
+
+    // --- Issue #28: uninstall permissions, Start Menu entry, optional data cleanup ---
+    const nsiLf = nsiText.replace(/\r\n/g, '\n');
+    const nsiFnBody = (name) => {
+      const m = new RegExp(`Function ${name.replace('.', '\\.')}\\b[\\s\\S]*?FunctionEnd`).exec(nsiLf);
+      return m ? m[0] : '';
+    };
+    const elevateBody = nsiFnBody('un.DoElevateAndQuit');
+    const evalBody = nsiFnBody('un.EvalElevate');
+    const buildParamsBody = nsiFnBody('un.BuildElevateParams');
+    ok(
+      nsiText.includes('Function un.BuildElevateParams') &&
+        nsiText.includes('Function un.EvalElevate') &&
+        nsiText.includes('Function un.ComputeElevateFlags') &&
+        nsiText.includes('Function un.WriteExitCodeFile') &&
+        buildParamsBody.includes('/ELEVATEDCHILD') &&
+        buildParamsBody.includes('/S /EXITCODEFILE=$\\"$R3$\\"') &&
+        elevateBody.includes('ShellExecuteW') &&
+        elevateBody.includes('event=un-elev') &&
+        nsiText.includes('/UELEVDRY') &&
+        nsiText.includes('/UESIM'),
+      'netmusic.nsi implements uninstaller elevation (EvalElevate / BuildElevateParams / exit-code file / dry-run switch)',
+    );
+    ok(
+      (nsiText.match(/ShellExecuteW/g) || []).length === 3 &&
+        nsiFnBody('ElevateSilentParent').includes('ShellExecuteW') &&
+        elevateBody.includes('ShellExecuteW') &&
+        /\$\{If\} \$Sandbox == 0\n\s*\$\{AndIf\} \$UnShouldElev == 1\n\s*Call un\.DoElevateAndQuit/.test(nsiLf),
+      'ShellExecuteW elevation is limited to the installer parent and un.DoElevateAndQuit, and the uninstaller call is guarded by $Sandbox == 0',
+    );
+    ok(
+      /\$\{If\} \$EvSandbox == 1\n\s*Return/.test(evalBody) &&
+        /\$\{If\} \$EvChild == 1\n\s*Return/.test(evalBody) &&
+        /\$\{If\} \$EvIsElevated == 1\n\s*Return/.test(evalBody) &&
+        /\$\{If\} \$EvUseHklm == 1\n\s*StrCpy \$R2 1/.test(evalBody) &&
+        /\$\{If\} \$EvDirWritable == 0\n\s*StrCpy \$R2 1/.test(evalBody),
+      'un.EvalElevate never elevates sandbox / elevated-child / already-elevated runs and elevates on HKLM or non-writable system dir',
+    );
+    ok(
+      buildParamsBody.includes('/UNINSTALLSUBKEY=$CurrentName') &&
+        buildParamsBody.includes('/PREVSUBKEY=$PrevSubKeyArg') &&
+        buildParamsBody.includes('/FLREGKEY=$FlRegKeyArg') &&
+        buildParamsBody.includes('/WAIT_PID=$WaitPid') &&
+        buildParamsBody.includes('/LOG=$\\"$LogPath$\\"') &&
+        !buildParamsBody.includes('Netmusic.VST3.G1oow'),
+      'un.BuildElevateParams passes sandbox keys through unchanged, never rewrites them to the production key and quotes /LOG',
+    );
+    ok(
+      elevateBody.includes('Sleep 300') &&
+        elevateBody.includes('IntOp $R6 $R6 + 1') &&
+        elevateBody.includes('${If} $R6 > 2000') &&
+        elevateBody.includes('SetErrorLevel $R8') &&
+        elevateBody.includes('SetErrorLevel 1223') &&
+        /\$\{EndIf\}\n  SetErrorLevel 0\n  Quit/.test(elevateBody),
+      'silent elevation mirrors the child exit code via a bounded poll (300ms x 2000), UAC cancel -> 1223 and GUI handoff -> 0',
+    );
+    const writeKeyBody = nsiFnBody('WriteUninstallKey');
+    const uninstallStringLines = writeKeyBody
+      .split('\n')
+      .filter((l) => l.includes('UninstallString') || l.includes('QuietString'))
+      .join('\n');
+    ok(
+      !/\/STARTMENUDIR|\/DATADIR|\/CLEANUSERDATA|\/UELEVDRY|\/UESIM/.test(writeKeyBody) &&
+        /\$\{If\} \$Sandbox == 1\n\s*StrCpy \$UninstallString '\$UninstallString \/UNINSTALLSUBKEY=\$CurrentName'/.test(writeKeyBody) &&
+        uninstallStringLines.includes('"$INSTDIR\\Uninstall.exe" $R0') &&
+        uninstallStringLines.includes('"$INSTDIR\\Uninstall.exe" /S $R0'),
+      'WriteUninstallKey keeps UninstallString/QuietUninstallString free of sandbox test parameters (only /UNINSTALLSUBKEY under $Sandbox == 1)',
+    );
+    ok(
+      writeKeyBody.includes('NetmusicSmPath') &&
+        writeKeyBody.includes('NetmusicSmDir') &&
+        writeKeyBody.includes('NetmusicDataDir') &&
+        nsiFnBody('CreateUninstallShortcut').includes('CreateShortCut "$SmPath" "$INSTDIR\\Uninstall.exe" "$R0"') &&
+        nsiText.includes('\\卸载 Netmusic VST3.lnk'),
+      'installer creates the Start Menu uninstall shortcut and records NetmusicSmPath / NetmusicSmDir / NetmusicDataDir metadata',
+    );
+    const cleanSmBody = nsiFnBody('un.CleanShortcut');
+    ok(
+      cleanSmBody.includes('\\卸载 Netmusic VST3.lnk') &&
+        cleanSmBody.includes('reason=suffix') &&
+        cleanSmBody.includes('RMDir "$R6"') &&
+        !cleanSmBody.includes('RMDir /r') &&
+        cleanSmBody.includes('\\Netmusic') &&
+        nsiFnBody('un.DoUninstall').includes('Call un.CleanShortcut'),
+      'un.CleanShortcut deletes only the fixed-suffix shortcut and removes the empty Netmusic folder non-recursively',
+    );
+    ok(
+      nsiText.includes('StrCpy $CleanUserData 0') &&
+        (nsiFnBody('un.DoUninstall').match(/Call un\.CleanUserDataDir/g) || []).length === 1 &&
+        /\$\{If\} \$CleanUserData == 1\n\s*StrCpy \$0 84\n\s*StrCpy \$1 "清理个人设置与本地缓存…"\n\s*Call un\.UiSetUnProgress\n\s*Call un\.CleanUserDataDir\n\s*\$\{EndIf\}/.test(
+          nsiFnBody('un.DoUninstall'),
+        ),
+      'optional data cleanup is off by default ($CleanUserData 0) and only invoked under the $CleanUserData == 1 gate',
+    );
+    const cleanDataBody = nsiFnBody('un.CleanUserDataDir');
+    const cleanRmR = cleanDataBody.split('\n').filter((l) => /RMDir\s+\/r/i.test(l));
+    ok(
+      cleanRmR.length === 3 &&
+        cleanRmR.every((l) => /\$DataDirClean\\(cache|logs|updates)"/.test(l)) &&
+        !/RMDir\s+\/r\s+"?\$DataDirClean"?\s*$/m.test(cleanDataBody) &&
+        cleanDataBody.includes('Delete "$DataDirClean\\config.json"') &&
+        cleanDataBody.includes('RMDir "$DataDirClean"') &&
+        cleanDataBody.includes('reason=real-data-dir'),
+      'un.CleanUserDataDir removes only config.json / cache / logs / updates with a non-recursive root RMDir and guards the real data dir',
+    );
+    ok(
+      !nsiLf.split('\n').some((l) => /RMDir[^\n]*NetmusicVST/i.test(l)) &&
+        !/RMDir\s+\/r\s+"?\$INSTDIR"?/i.test(nsiText),
+      'no template line combines RMDir with the literal NetmusicVST data dir and $INSTDIR is never removed recursively',
+    );
+    ok(
+      !/\bMessageBox\b/.test(nsiText) && !/taskkill/i.test(nsiText) && !/Stop-Process/i.test(nsiText),
+      'netmusic.nsi never uses MessageBox, taskkill or Stop-Process (in-page labels only, FL Studio is never force-killed)',
+    );
+    const lockBody = nsiFnBody('un.CheckPluginLocked');
+    ok(
+      lockBody.includes('CreateFileW') &&
+        lockBody.includes('i 0x80000000, i 0, p 0, i 3') &&
+        nsiFnBody('un.OnU1Confirm').includes('Call un.TryStartUninstall') &&
+        nsiFnBody('un.OnU1Recheck').includes('Call un.CheckPluginLocked') &&
+        nsiFnBody('un.TryStartUninstall').includes('event=uninstall-blocked reason=file-locked') &&
+        nsiFnBody('un.DoUninstall').includes('StrCpy $FinalExitCode 5'),
+      'uninstaller U1 blocks on a locked plugin DLL (exclusive CreateFileW probe), re-checks on demand and reports honest exit code 5',
+    );
+    ok(
+      installResearch.includes('卸载 Netmusic VST3') &&
+        installResearch.includes('/S /CURRENTUSER') &&
+        installResearch.includes('/S /ALLUSERS') &&
+        installResearch.includes('/NOSHORTCUTS=1') &&
+        installResearch.includes('Remove-Item') &&
+        installResearch.includes('1223') &&
+        installResearch.includes('安装的应用') &&
+        installResearch.includes('应用和功能'),
+      'INSTALL.md documents the three uninstall entry points, per-mode silent commands, UAC exit code 1223, /NOSHORTCUTS=1 and manual Remove-Item cleanup',
+    );
+    ok(
+      notesResearch.includes('卸载 Netmusic VST3') &&
+        notesResearch.includes('/S /CURRENTUSER') &&
+        notesResearch.includes('/S /ALLUSERS') &&
+        notesResearch.includes('Remove-Item') &&
+        notesPublic.includes('卸载 Netmusic VST3') &&
+        notesPublic.includes('/S /CURRENTUSER'),
+      'release notes document the Start Menu uninstall entry, per-mode silent uninstall commands and manual data-dir cleanup',
     );
     console.log(`PACKAGE SELF-TEST OK (${checks} assertions)`);
   } finally {

@@ -95,7 +95,7 @@ ADR 0013 当初否决 NSIS 的理由是「默认向导 UI 较旧、要做出体�
 - **卸载器三页（同 820×499 无边框 + 自绘顶栏，左导轨 `确认卸载`/`正在移除`/`卸载完成`）**：3 个 `UninstPage custom`，导轨步骤同样不跳页。`un.U1Create`（`UNINSTALL // CONFIRM`、标题「卸载 Netmusic VST3」、说明副标、安装目录与「数据保留」分区卡，页脚「取消」`un.OnU1Cancel`（1223）与主按钮「确认卸载」）→ `un.U2Create`（`UNINSTALL // REMOVING`、标题「正在移除」、大号百分比与进度条、页脚「正在移除…」，90ms `un.U2Tick` 首拍 `Call un.DoUninstall` 后前进）→ `un.U3Create`（`DONE` + 「卸载完成」标题、「已保留的数据」卡列出 `%LOCALAPPDATA%\NetmusicVST` 的 `config.json`/`cache`/`logs` 与 `updates`，页脚主按钮「完成」正常退出 0）。`un.DoUninstall` 顺序与保留规则不变（回滚 FL → 逐文件删除 → 不带 `/r` 的 `RMDir` → 删卸载键，不动 `%LOCALAPPDATA%\NetmusicVST`）。
 - **隔离桌面 GUI 验收与截图机理（本轮实测修正）**：严禁 `SW_HIDE`/`WindowStyle=Hidden`（NSIS stub 当作 `/S`）。GUI 验收全部在 `CreateDesktop` 隔离桌面跑（`run-pa-accept-shots.ps1` + `pa-accept-worker.ps1`，外层硬超时与按桌面窗口 PID/唯一命令行标记清理），且必带沙箱 `/UNINSTALLSUBKEY=<纯字母数字>`、沙箱 `/FLREGKEY=SOFTWARE\<...>`（或 `/NOFLPATH=1`）与短路径临时 `/DIR=`（Issue #27 之前的旧版本路径过长会在右对齐 `${STY_LCR}` 值列左侧被裁切，早期验收截图用 `%LOCALAPPDATA%\Temp\nm-pa-<8位>` 级长度保证完整显示；#27 起改用 `STY_LCRP` 路径省略，长路径不再裁掉盘符）。
   - **非输入隔离桌面截图结论**：`GetDC(NULL)` 屏幕 BitBlt 恒黑（无物理帧缓冲）；逐子控件 `PrintWindow` 会拖慢安装 30 倍且撕裂；直接 `SendMessageTimeout(WM_PRINT)` 对自绘 STATIC 返回失败。正确方法：**静态页用一次经典 `PrintWindow(pg, memDC, 0)`（flags=0，其中 `pg` 为可见最大 `#32770` 页面对话框，铺满 820×499 客户区含导轨与顶栏）**；**P03/U2 进度帧用纯子窗口 `GetWindowDC` + `BitBlt` 合成（`TryShotLive`，不发任何 `WM_PRINT` 消息、不阻塞 UI 线程），并在写盘前强制校验导轨区非背景像素占比 ≥85%、顶栏文字区像素达标、采样前后 `FindVisiblePageDlg` 未换页**，从而剔除页面切换瞬间的残缺帧。候选帧转 PNG 后做像素审计（`bmp-audit`）+ 与 Preview A 金图并排（左金图右实测）人工逐张验收。
-  - **04 页关闭铁律**：验收测试**绝不点 04 页「完成」**（`$LaunchFlAfter` 默认勾选时会启动真实 FL），测关闭用顶栏 `×`（`Click-AtDip(797,19)`，实测成功退出码 0 且不启动任何 FL 进程）。每次隔离桌面验收前后跑 `env-snapshot`/`env-compare`（HKCU/HKLM 真实 Inno/NSIS 卸载项与真实 FL `Plugin search paths` 快照必须 6/6 `IDENTICAL`）并断言真实 `%LOCALAPPDATA%\NetmusicVST` 文件与大小快照不变。
+  - **04 页关闭铁律**：验收测试**绝不点 04 页「完成」**（`$LaunchFlAfter` 默认勾选时会启动真实 FL），测关闭用顶栏 `×`（`Click-AtDip(797,19)`，实测成功退出码 0 且不启动任何 FL 进程）。每次隔离桌面验收前后跑 `env-snapshot`/`env-compare`（真实环境只读快照必须 8/8 `IDENTICAL`：HKCU/HKLM 真实 Inno/NSIS 卸载项、真实 FL `Plugin search paths`、真实旧安装目录、真实用户/公共开始菜单 Netmusic 条目与真实 `%LOCALAPPDATA%\NetmusicVST` 元数据，见 §10.7）。
 ### 4.4 Issue #27：文字对齐、克制动效与 GDI 生命周期
 
 - **错位根因（隔离桌面逐像素实测）**：`nsDialogs` 的单行 `STATIC` 按各自字体行框垂直居中，因此 13px/700 卡片标题与 11px tag 给同一个 `y` 时基线差 3px；P2「更改」按钮先建空文本再 `NSD_SetText` 会再上移 1px（框内偏上 2px）；右对齐值列 `STY_LCR` 对长路径从左侧裁切掉盘符。导轨序号（Consolas 11px）与中文标签（YaHei 12px）在 96 DPI 恰好同基线（191/192），但 125%/150% DPI 会各自漂移 1px。
@@ -108,6 +108,12 @@ ADR 0013 当初否决 NSIS 的理由是「默认向导 UI 较旧、要做出体�
 - **GDI 生命周期（修掉每页 +1 泄漏）**：旧模板的 `BuildRail` 每页调 `NSD_SetStretchedBitmap` 生成一张缩放位图存入 `$BmpHandle`，下一页直接覆盖变量、上一张无人 `DeleteObject` → 每次切页泄漏 1 个 GDI 位图。现 `BuildRail` 不再创建位图：只把 `$VinCtl` 指向 `STY_BMP` 静态并把 `$VinBuf[0]`（`VinylInit` 预载的 f0）`STM_SETIMAGE` 显示，全部位图 `VinylInit` 创建一次、`VinylFree` 释放。隔离桌面 15 轮 P1↔P2 往返实测 GDI `109 → 113` 后恒定 113（user 句柄 120/136 往返），不再线性增长。
 - **被否决方案**：运行时用 `PlgBlt` 现场旋转 `rail-vinyl.bmp` 生成 16 帧（`CreateDIBSection` + `CreateCompatibleDC` + `SelectObject` + `FillRect` + `PlgBlt`）。实测在 NSIS 的 `System::Call` 里把 `GetDC`/`CreateCompatibleDC` 返回的负值句柄再以 `p $Var` 传回会失败并把错误串压栈，后续 `Pop` 取到垃圾值，最终 `0xC0000005`（注入日志定位到 `FillRect` 前后）。改离线预渲染后完全避开运行时 GDI 绘制，且帧内容可用纯 Node 断言（确定性、无黑角、帧间差异）。
 - **标签统一**：插件实际渲染 `04  版本与更新`，模板/文档/发布模板里残留的 `05  版本与更新` 已全部改为 `04  版本与更新`（`AGENTS.md`、`README.md`、`scripts/package-release.mjs`、`scripts/release-install-template.md`、`scripts/release-notes-template.md`）。
+### 4.5 Issue #28：卸载界面与可发现入口（U1 勾选/占用提示、U3 三态、开始菜单快捷方式）
+
+- **U1「01 确认卸载」新增元素**（保持 Preview A 视觉与页脚位置不变，#27 入场滑移/悬停/GDI 逻辑沿用）：卡片下方 `203,292 594×40` 勾选行（外框 `C_LINE` + 内卡 `C_CARD`）与 `MKCHECK` 行内文字「同时删除个人设置、登录状态与本地缓存（默认保留）」，行/框/内/文字四处都绑 `un.OnToggleCleanUserData` 切换 `$CleanUserData` 0/1 并由 `un.UpdateCheckBox` 刷新红底白勾（与安装器 `MKCHECK` 同款结构但状态独立，默认不勾选）；`y=338` 小字说明「勾选后将删除数据目录中的 config.json（含明文登录 Cookie）、cache、logs 与 updates；不勾选则完整保留。」；`y=360 564×34` 的 `$U1LockNote`（`C_WARN`，平时空串不显示）用于宿主/文件占用中文提示；`y=398 92×26` 次级按钮「重新检测」绑 `un.OnU1Recheck`。`un.U1Create` 末尾先 `un.CheckPluginLocked` 刷新提示；入场后位置归位（`TransStart`/`TransStop` 与 #27 相同）。
+- **占用门禁（`un.CheckPluginLocked` + `un.TryStartUninstall`）**：对 `$INSTDIR\Netmusic.vst3\Contents\x86_64-win\Netmusic.vst3` 做 `CreateFileW(GENERIC_READ, share=0, OPEN_EXISTING)` 排他探测（FL 加载插件时持有句柄，独占打开失败即视为占用）；被占用时只把 `$U1LockNote` 设为中文提示（「检测到 FL Studio 正在运行或插件文件被占用。请先保存工程并关闭 FL Studio 后重试（本程序不会强制结束 FL）。」）并 `InvalidateRect`/`UpdateWindow` 局部刷新、日志 `event=uninstall-blocked reason=file-locked`、**停留 U1 不翻页**，绝不弹任何 `MessageBox`、绝不 `taskkill`/强杀 FL。关闭 FL 后点「重新检测」或再点「确认卸载」都会重新检测，未锁定即清空提示并 `SendMessage $HWNDPARENT ${WM_COMMAND} 1 0` 进入 U2；`$TransLock == 1` 时忽略点击。
+- **U3「03 卸载完成」三态**：默认「已保留的数据」卡（`%LOCALAPPDATA%\NetmusicVST` 与安装目录内用户自加文件）；`$CleanDataDone == 1` 时改为「已清理的个人数据」卡（沙箱下显示实际沙箱目录，生产显示 `%LOCALAPPDATA%\NetmusicVST`）并说明只删了固定四项；`$FinalExitCode != 0`（主 DLL 或卸载键仍存在 → 退出码 5）时 LED 与 `DONE` 标签用 `C_ERR` 重着色为红色 `ERROR`、标题「卸载未完成」、卡片给出残留位置与手动处理说明（后置 `SetCtlColors` 条件重着色，不依赖变量颜色）。
+- **开始菜单卸载快捷方式（必做 B）**：`BuildSmPath` 在生产按 `$InstallMode` 配对 `SetShellVarContext all/current` 得到 `$SMPROGRAMS\Netmusic\卸载 Netmusic VST3.lnk` 并恢复 `current`；沙箱传 `/STARTMENUDIR` 时直接拼 `<dir>\Netmusic\卸载 Netmusic VST3.lnk`，**不读写真实 `$SMPROGRAMS`**。`CreateUninstallShortcut`（`/NOSHORTCUTS=1` 或 `$INSTDIR\Uninstall.exe` 不存在时跳过并记日志）依次 `CreateDirectory` → `Delete` 旧 `.lnk` → `CreateShortCut "$SmPath" "$INSTDIR\Uninstall.exe" "$R0" "$INSTDIR\Uninstall.exe" 0 SW_SHOWNORMAL "" "卸载 Netmusic VST3"`（`$R0` 按 `$InstallMode` 固定为 `/ALLUSERS` 或 `/CURRENTUSER`，不接受用户注入），失败时清空 `$SmDir`/`$SmPath` 并记 `event=shortcut failed` 以免卸载误删。`DoInstall` 在 `WriteUninstallKey` 前调用，`WriteUninstallKey` 仅在非空时把 `NetmusicSmPath`/`NetmusicSmDir` 写入卸载键。卸载器 `un.onInit` 读回这两个值，`un.CleanShortcut` 严格校验 `$SmPath` 非空、长度大于固定后缀且以 `\卸载 Netmusic VST3.lnk` 结尾才 `Delete`，随后仅当父目录以 `\Netmusic` 结尾时做**不带 `/r` 的 `RMDir`**（目录非空自然保留，绝不误删开始菜单其它程序）。迁移目录 A→B 时 `MigratePrevious` 在删旧键前调 `DeleteOldShortcut` 删除旧键 `NetmusicSmPath` 记录的旧 `.lnk`（同样固定后缀校验 + 非递归 `RMDir`）。
 
 ## 5. 权限提升、FL 搜索路径与卸载安全
 
@@ -120,6 +126,7 @@ ADR 0013 当初否决 NSIS 的理由是「默认向导 UI 较旧、要做出体�
   - GUI：在确认模式后以 `ExecShell "runas"` 重组参数（模式为 `/ALLUSERS`、保留显式/当前目录 `/DIR="..."` 及必要选项）重启提权安装器，未提权父进程退出（`ExecShell` 返回 `<=32` 表示 UAC 取消/失败，提示中文错误或非零退出）。
   - 静默 `/ALLUSERS`：为避免父进程提前退出返回假 0，使用 `$TEMP` 一次性退出码文件：`ExecShell "runas"` 带 `/ELEVATEDCHILD` 与 `/EXITCODEFILE=` 启动子进程，父进程有界轮询读取子进程写入的真实退出码后删除文件并以同码退出；UAC 取消返回非零（1223）。
 - 访问卸载注册表、Common Files 与 FL 搜索路径时显式 `SetRegView 64`（匹配 FL 64 位与系统 64 位视图），函数结束 `SetRegView lastused` 恢复。CurrentUser 默认目录通过 `GetKnownFolderPath` 的 `FOLDERID_LocalAppData`（`{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}`）计算真实 LocalAppData，避免 `SetShellVarContext` 造成路径偏移。
+- **Issue #28 卸载器自提权（AllUsers / 系统目录）**：`un.onInit` 在确定 `$UseHklm` 与 `$INSTDIR` 后调用 `un.ComputeElevateFlags` + `un.EvalElevate`（纯标志判定 → `$R2` = 0/1）：沙箱（`$Sandbox == 1`）、已带 `/ELEVATEDCHILD`、`UserInfo::GetAccountType == Admin`（已提权）任一成立即 0；否则 `$UseHklm == 1` 或（`$INSTDIR` 位于 `$PROGRAMFILES64`/`$PROGRAMFILES`/`$COMMONFILES64`/`$COMMONFILES`/`$WINDIR`/`%PROGRAMDATA%` 之下且对 `$INSTDIR` 写探测文件 `.nm-un-w-<tick>.tmp` 失败）→ 1。外层只在 `${If} $Sandbox == 0 ${AndIf} $UnShouldElev == 1` 时调用 `un.DoElevateAndQuit`（全部 `ShellExecuteW("runas", ...)` 调用都收在该函数内，沙箱恒不进入）。`un.BuildElevateParams` 生成参数：模式 `/ALLUSERS`（`$ModeExplicit == 2` 或 `$UseHklm == 1`）或 `/CURRENTUSER` + `/ELEVATEDCHILD`；静默（`${Silent}`）追加 `/S` 与 `/EXITCODEFILE="$TEMP\netmusic-un-elev-<tick>-<pid>.txt"`；沙箱时原样透传 `/UNINSTALLSUBKEY=$CurrentName`、非空 `/PREVSUBKEY` 与非空 `/FLREGKEY`（绝不改写为生产键）；`$LogPath` 追加 `/LOG="..."`（含引号则跳过）；`$WaitPid` 追加 `/WAIT_PID=`。目标 exe 优先 `$INSTDIR\Uninstall.exe`，不存在才回退 `$EXEPATH`（NSIS 卸载器会自拷贝到 `$TEMP` 运行，父进程退出后临时副本会被清理）。**GUI**：`ShellExecuteW` 返回 ≤32（UAC 取消/失败）→ `SetErrorLevel 1223` 退出；>32 成功移交提权窗口后**父进程立即退出码 0**（约定：0 只表示已成功移交，不代表卸载完成；自动化请用 `/S` 或轮询卸载键/文件消失）。**静默**：返回 ≤32 → 删除退出码文件并退出 1223；>32 则 300ms × 2000 轮询退出码文件（超时 1460），读到整数即删文件并以该真实子进程退出码 `SetErrorLevel` 退出（不假报 0）。提权子进程在 `un.DoUninstall` 末尾、`un.OnU3Finish`、`un.OnTbClose`（U3 镜像结果、U1 取消 1223）、`un.OnU1Cancel`（1223）与 `Section "Uninstall"` 静默分支调用 `un.WriteExitCodeFile` 写入 `$FinalExitCode`；`ValidateParams` 的 87 分支经 `${P}WriteExitCodeIfChild` 也会在提权子进程里先写 87 再退出，避免父进程白等超时。
 
 ### 5.2 命令行参数
 
@@ -133,6 +140,12 @@ ADR 0013 当初否决 NSIS 的理由是「默认向导 UI 较旧、要做出体�
 
 - `/UNINSTALLSUBKEY=<name>` 与 `/PREVSUBKEY=<name>`：`name` 非空、长度 ≤128、只含 `[A-Za-z0-9._-]`（拒绝 `\`、`/`、`.`/`..`，防逃逸出 `Uninstall` 根键）。**只要传了其中之一即进入卸载键隔离模式**：卸载键只读写 HKCU `Software\Microsoft\Windows\CurrentVersion\Uninstall\<CurrentName>`（默认 `{{APP_ID}}`）与 `<PrevName>`（默认等于 `CurrentName`），绝不读写 HKLM、绝不读取/执行生产 `Netmusic.VST3.G1oow` 或 `Netmusic.VST3.G1oow_is1` 卸载键。卸载器收到 `/UNINSTALLSUBKEY=<CurrentName>` 只删 HKCU 该测试键。
 - `/FLREGKEY=<HKCU相对路径>`：默认 `SOFTWARE\Image-Line\Shared\Plugin search paths`；覆盖值必须以大写不敏感的 `SOFTWARE\` 开头、不含 `..` 段、不含前导反斜杠或 `HKEY` 字样，且**只作用于 HKCU**。实际使用的根键写入卸载键 `NetmusicFlRegKey` 值，卸载器据此回滚同一根键（卸载时无需重传）。
+- `/STARTMENUDIR=<绝对目录>`（**仅沙箱**）：重定向开始菜单根，快捷方式建在 `<目录>\Netmusic\卸载 Netmusic VST3.lnk`；必须绝对盘符路径、规范化后非盘符根、无 `..` 段、无换行、长度 ≤240，且规范化后不得落在真实用户/公共开始菜单目录内（`PathIsUnder`），否则 `SetErrorLevel 87`。
+- `/DATADIR=<绝对目录>`（**仅沙箱**）：重定向「个人数据目录」用于测试可选清理；同样要求绝对路径、非盘符根、无 `..`、≤240，且不得等于/位于/包含真实 `$LOCALAPPDATA\NetmusicVST`，不得等于 `$LOCALAPPDATA`/`$TEMP`/`$USERPROFILE`；安装器仅 `$Sandbox == 1 && $DataDirArg != ""` 时把它规范化记进卸载键 `NetmusicDataDir`。
+- `/CLEANUSERDATA=1`（**仅沙箱**）：静默预置「同时清理个人设置与缓存」勾选状态（等价 U1 勾选）；生产上只能由用户在 GUI 主动勾选，命令行传了直接 `SetErrorLevel 87`。
+- `/NOSHORTCUTS=1`（生产与沙箱均允许）：跳过开始菜单卸载快捷方式创建；卸载按卸载键是否记录 `NetmusicSmPath` 决定是否清理。
+- `/UELEVDRY=<绝对文件路径>` 与 `/UESIM=<逗号分隔标志>`（**仅沙箱**）：提权判定/拼参干跑——`un.DoElevationDryRun` 用 `/UESIM` 模拟 `hklm|admin|sandbox|child|dirro` 组合调用**真实的** `un.EvalElevate` 与 `un.BuildElevateParams`，把 `should=`/`params=`/`mode=` 写进该文件后 `SetErrorLevel 0` 退出；不启动任何进程、不写注册表、不动文件树。
+- **非沙箱硬拒绝**：未传 `/UNINSTALLSUBKEY`/`/PREVSUBKEY` 时传上述任一沙箱专用参数（`/STARTMENUDIR`、`/DATADIR`、`/CLEANUSERDATA` 非 0、`/UELEVDRY`、`/UESIM`）一律 `SetErrorLevel 87` 退出，且发生在 `ParseCmdLine`/`ValidateParams`（`.onInit`/`un.onInit` 最前）阶段、早于 `File` 解包与任何文件/注册表写入。
 
 ### 5.3 FL Studio 搜索路径登记与精确回滚（用户本次授权）
 
@@ -175,6 +188,9 @@ ADR 0013 当初否决 NSIS 的理由是「默认向导 UI 较旧、要做出体�
 - 因为卸载全部按已知载荷逐文件 `Delete`、目录只非递归 `RMDir`，**用户后来放进 `$INSTDIR` 或 bundle 内的额外文件与非空目录原样保留**（即使 `Uninstall.exe` 自拷贝临时运行，调用方按轮询等待其结束确认）。绝不 `RMDir /r $INSTDIR`，绝不删除 `%LOCALAPPDATA%\NetmusicVST`（含明文 Cookie 的 `config.json`、`cache`、`logs` 以及下载缓存 `updates\` 均保留，文档明确告知用户可手动清理）。
 - `INSTALL.md` 与 Release Notes 如实说明卸载器路径、静默参数与数据目录保留策略（`verifyPackage` 校验 `INSTALL.md` 必需关键词）。
 - 卸载串与沙箱边界：`UninstallString` 为 `"<InstallDir>\Uninstall.exe" /CURRENTUSER` 或 `... /ALLUSERS`（不带静默参数），`QuietUninstallString` 同值再加 `/S`；两者都按 `InstallMode` 写 `/CURRENTUSER` 或 `/ALLUSERS`。**仅当 `$Sandbox == 1`（命令行传了 `/UNINSTALLSUBKEY` 或 `/PREVSUBKEY`）时才额外拼 `/UNINSTALLSUBKEY=$CurrentName`**，生产安装的卸载串绝不含 `/UNINSTALLSUBKEY`（避免测试隔离参数泄漏到真实「应用和功能」卸载命令）。卸载器选择注册表 hive 的顺序：`$Sandbox == 1` 恒用 HKCU → 显式 `/ALLUSERS` 用 HKLM → 显式 `/CURRENTUSER` 用 HKCU → 否则比较 `InstallLocation` 与 `$INSTDIR` 判定（全程 `SetRegView 64`）；读取的 `InstallMode`/`InstallLocation` 值名与 `src/plugin/net/update.cpp` 一致。
+- **可选「同时清理个人设置与缓存」（Issue #28，默认关闭）**：`$CleanUserData` 初始 0（仅沙箱可由 `/CLEANUSERDATA=1` 预置），`un.DoUninstall` 仅 `${If} $CleanUserData == 1` 才调 `un.CleanUserDataDir`。目标目录：生产恒 `$LOCALAPPDATA\NetmusicVST`；沙箱只取卸载键 `NetmusicDataDir`（与命令行 `/DATADIR` 同时非空时必须规范化一致，否则跳过并记 `event=data-clean skipped reason=datadir-mismatch`），并再次拒绝盘符根、真实数据目录及其父/子路径、`$LOCALAPPDATA`/`$TEMP`/`$USERPROFILE` 本身。清理内容固定为 `Delete config.json`、`Delete config.json.corrupt-*`、`RMDir /r cache`、`RMDir /r logs`、`RMDir /r updates`，最后只对数据目录本身做**不带 `/r` 的 `RMDir`**（用户放在其中的其它文件会让目录保留）。`RMDir /r` 只出现在 `un.CleanUserDataDir` 内且只作用于 `$DataDirClean\{cache,logs,updates}`；全模板无 `RMDir /r $INSTDIR`、无 `RMDir` 行混用字面 `NetmusicVST`。
+- **卸载清理顺序与真实退出码（Issue #28 更新）**：FL 搜索路径回滚 → 逐文件 `Delete` 载荷与废弃清理行 → `Delete Uninstall.exe` → 非递归 `RMDir` 已知目录 → `un.CleanShortcut`（固定后缀校验后删 `.lnk`，父目录以 `\Netmusic` 结尾时非递归 `RMDir`）→ 仅勾选时 `un.CleanUserDataDir` → `DeleteRegKey` 删除本卸载键（开始菜单与数据目录清理都在删键**之前**，元数据从卸载键读回）。`un.DoUninstall` 结束时检查 `$INSTDIR\Netmusic.vst3\Contents\x86_64-win\Netmusic.vst3` 是否仍存在与卸载键 `DisplayName` 是否仍可读，任一成立 `$FinalExitCode = 5`（U3 显示红色 `ERROR`「卸载未完成」），否则 0；用户自加文件使 `$INSTDIR` 非空保留**不算失败**。静默分支 `SetErrorLevel $FinalExitCode`；GUI「完成」与顶栏 `×` 成功退出 0、失败镜像 `$FinalExitCode`。
+- **卸载串保持干净（Issue #28）**：`UninstallString`/`QuietUninstallString` 不包含 `/STARTMENUDIR`、`/DATADIR`、`/CLEANUSERDATA`、`/UELEVDRY`、`/UESIM` 等沙箱专用参数；开始菜单路径与沙箱数据目录只写进卸载键元数据 `NetmusicSmPath`/`NetmusicSmDir`/`NetmusicDataDir`，卸载器一律从卸载键读回，因此按 `QuietUninstallString` 卸载也会自动清理沙箱快捷方式。
 
 ## 6. 插件内「检查更新」与自动下载安装
 
@@ -226,6 +242,7 @@ ADR 0013 当初否决 NSIS 的理由是「默认向导 UI 较旧、要做出体�
   - 所有测试安装/卸载调用统一传沙箱隔离参数（`/UNINSTALLSUBKEY=Netmusic.VST3.G1oow.Verify.<pid>`、`/FLREGKEY=SOFTWARE\NetmusicVST.VerifyTest.<pid>\Plugin search paths`，迁移测试另传 `/PREVSUBKEY=...`），保证安装器只触碰这些专用 HKCU 测试键与临时目录。
   - 测试开始与结束对真实 `Netmusic.VST3.G1oow_is1`（HKCU/HKLM）与真实 `HKCU\SOFTWARE\Image-Line\Shared\Plugin search paths` 做 `reg query /s /reg:64` 快照并**断言前后逐字符一致**，证明零侵入；`finally` 删除沙箱卸载子键与沙箱 `HKCU\SOFTWARE\NetmusicVST.VerifyTest.<pid>` 测试树并清理 `verifyRoot`。
   - `verifyPackage` 保留并覆盖：`.sha256` 与 PE 头、中文+空格路径静默安装 exit 0、HKCU 卸载项与 `Uninstall.exe`/`UninstallString`/`QuietUninstallString`/`InstallLocation` 核对、安装文件集合精确等于 `layout.paths + Uninstall.exe` 且逐文件 sha256/size 一致、无 `model\` 与旧卸载器残留、Cookie 明文扫描、`INSTALL.md` 必需文案、`probe` 冒烟与安装树零改动、`nettest paths` 数据目录规则与 `NETMUSIC_DATA_DIR` 覆盖、`modelpath` 精确解析与 `NETMUSIC_MODELS_DIR` 独占、`modelinstalltest` 真实 ONNX 推理、覆盖安装保留用户文件、迁移旧沙箱实例到不同目录自动清理旧载荷与旧卸载键、沙箱 FL `List` 种子下的槽位复用/`plugclass=7`/`selected=1` 与内建 `custom=0` 不变、卸载后槽位精确恢复、`/NOFLPATH=1` 对照、按注册表 `QuietUninstallString` 卸载、多个数据区偏移篡改副本每一个非零退出且零文件残留。卸载器因 NSIS 自拷贝机制原进程可能先退，调用方用有界轮询等待 `Uninstall.exe`、卸载键与载荷全部消失再断言。
+- **Issue #28 扩展（`verifyPackage` 自动执行，全部沙箱键 + 临时目录）**：开始菜单快捷方式闭环（安装后 `<smRoot>\Netmusic\卸载 Netmusic VST3.lnk` 存在、卸载键 `NetmusicSmPath` 一致、用 `WScript.Shell` COM 解析 `.lnk` 断言 `TargetPath = <InstallDir>\Uninstall.exe`、`Arguments = /CURRENTUSER`，卸载后 `.lnk` 与空 `Netmusic` 子目录删除）；`/NOSHORTCUTS=1` 不创建快捷方式且不记 `NetmusicSmPath`；沙箱假数据目录（`/DATADIR`）默认卸载完整保留 `config.json`/`cache`/`updates`/用户文件且卸载键 `NetmusicDataDir` 指向该目录；`/CLEANUSERDATA=1` 只删 `config.json`、`cache`、`logs`、`updates` 并保留用户额外文件 `keep-extra.txt`；`/UELEVDRY` 干跑矩阵（`hklm` → `should=1` + `/ALLUSERS` + `/ELEVATEDCHILD` + `/S /EXITCODEFILE="..."` 引号配对；`cu`/`admin`/`child`/`sandbox` → `should=0`；`dirro` → `should=1`；GUI 无 `/S`、无 `/EXITCODEFILE`；带沙箱 `/UNINSTALLSUBKEY`/`/PREVSUBKEY`/`/FLREGKEY` 时原样透传且不改写为生产键名），全程不弹 UAC、不调用真实提权；非沙箱传 `/STARTMENUDIR`、`/DATADIR`、`/CLEANUSERDATA=1`、`/UELEVDRY`（安装器与卸载器）均经 `/ELEVATEDCHILD` + `/EXITCODEFILE` 捕获到真实退出码 87 且零文件/键副作用。真实环境只读快照扩到 8 项（新增真实用户/公共开始菜单 Netmusic 条目与真实 `%LOCALAPPDATA%\NetmusicVST` 元数据，后者只记相对路径/大小/mtime，绝不读取 `config.json` 内容）。
 
 ## 8. 被否决/未采用的替代方案
 
@@ -236,6 +253,7 @@ ADR 0013 当初否决 NSIS 的理由是「默认向导 UI 较旧、要做出体�
 - **默认安装目录去掉末级 `Netmusic` 直装 `Common Files\VST3`**：用户本次未勾选「默认直装标准 VST3 目录」，保留 Issue #22 的 `...\VST3\Netmusic` 末级目录归属，靠自动登记 FL 搜索路径解决扫描发现问题。
 - **插件内强杀 FL 立即热替换 DLL**：正在加载的 VST3 模块文件被 FL 进程锁定，强杀宿主会丢失未保存工程，明确否决；统一走外部安装器 `/WAIT_PID` 等用户保存退出后安装。
 - **把自动下载安装包放系统 `%TEMP%` 或安装目录**：安装目录保持纯净是硬约束，`%TEMP%` 易被清理；统一放数据目录 `updates\` 子目录并文档化。
+- **可选 C：插件设置抽屉「卸载插件」按钮（Issue #28 未做）**：需要在 `src/plugin/nativeui.cpp` 抽屉新增按钮与状态行，并同步 `tools/editortest` 的矩形/滚动/控件数断言；本地按用户既定要求**不运行 `editortest.exe`**，盲改 CI 布局断言风险不可控，Issue #28 原文也把该项列为「视范围决定」。因此本轮只落地必做 A（系统卸载项）与必做 B（开始菜单卸载快捷方式），卸载入口与说明已足够完整；后续如需该项，应先恢复本地 `editortest` 回归再实现（只拉起外部 `Uninstall.exe`，不在插件进程内删除正在加载的 DLL，不强杀 FL）。
 
 ## 9. 后果
 
@@ -257,7 +275,7 @@ ADR 0013 当初否决 NSIS 的理由是「默认向导 UI 较旧、要做出体�
 |---|---|
 | `node scripts/bootstrap-toolchain.mjs --self-test` | 226 条断言，0 网络请求（含 NSIS 3.13 三镜像 sha256/size pin、便携解压与 `isNsisComplete` 完成判定自检） |
 | `node scripts/build.mjs --self-test` | 83 条断言 |
-| `node scripts/package-release.mjs --self-test` | 129 条断言（纯离线：不联网、不调 `makensis`、不真实安装；覆盖 15 占位符、模板与沙箱契约、许可门禁、research 模式命名与横幅、命令行与哈希解析，以及 Issue #27 新增的 6 条 rail-vinyl 帧资产断言：16 帧头合法、f0 与 `rail-vinyl.bmp` 逐字节相同、16 帧 sha256 互不相同、相邻帧差异像素数、四角恒 `#121214`、模板 `File` 与 `$PLUGINSDIR` 引用齐全） |
+| `node scripts/package-release.mjs --self-test` | 144 条断言（纯离线：不联网、不调 `makensis`、不真实安装；覆盖 15 占位符、模板与沙箱契约、许可门禁、research 模式命名与横幅、命令行与哈希解析，以及 Issue #27 新增的 6 条 rail-vinyl 帧资产断言：16 帧头合法、f0 与 `rail-vinyl.bmp` 逐字节相同、16 帧 sha256 互不相同、相邻帧差异像素数、四角恒 `#121214`、模板 `File` 与 `$PLUGINSDIR` 引用齐全；Issue #28 新增 15 条：`un.EvalElevate`/`un.BuildElevateParams`/`un.DoElevateAndQuit` 的 `ShellExecuteW` 仅在非沙箱分支、静默父进程有界轮询与 `/EXITCODEFILE`、`UninstallString`/`QuietUninstallString` 不含沙箱专用参数、`$CleanUserData` 默认 0 且清理仅在 `$CleanUserData == 1` 门控、`RMDir /r` 仅作用于 `$DataDirClean\{cache,logs,updates}` 且无字面 `NetmusicVST`、无 `RMDir /r $INSTDIR`、模板无 `MessageBox`/`taskkill`/`Stop-Process`、U1 占用门禁与退出码 5、`INSTALL.md` 与 Release Notes 的三种卸载入口与 `Remove-Item` 清理说明） |
 | `node scripts/check-release-workflow.mjs` | `WORKFLOW CHECK OK (197 checks)`，退出码 0 |
 | `node scripts/check-release-tag.mjs v0.2.0` | `tag v0.2.0 与 VERSION（0.2.0）一致`，退出码 0 |
 
@@ -275,7 +293,7 @@ ADR 0013 当初否决 NSIS 的理由是「默认向导 UI 较旧、要做出体�
 
 关键节点（与 §7 一致）：中文+空格目录静默安装 exit 0；卸载键字段（`InstallLocation`/`InstallMode`/`UninstallString`/`QuietUninstallString`）与 `Uninstall.exe`；安装文件集合精确等于 `layout.paths + Uninstall.exe` 且逐文件 sha256/size 一致、无并列 `model\`；Cookie 明文扫描与 `INSTALL.md` 必需文案；`probe` 冒烟前后安装树零改动；stray `AGENTS.md` 下 `nettest paths` 与 `NETMUSIC_DATA_DIR` 覆盖；`modelpath` 精确解析与 `NETMUSIC_MODELS_DIR` 独占；`modelinstalltest` 真实 ONNX 推理（BPM 与调性均来自模型而非 DSP 回退）；同键覆盖安装保留用户文件；沙箱 FL `List` 槽位复用 / `plugclass=7` / `selected=1` / 内建 `custom=0` 不动与卸载精确回滚；`/NOFLPATH=1` 前后快照不变；Inno `_is1` 与 NSIS 旧版迁移 A→B（清理旧载荷与旧卸载键）；按 `QuietUninstallString` 卸载；4 个数据偏移篡改副本全部非零拒绝且零残留；卸载自删除完成。
 
-**真实环境前后快照逐字节一致**：HKCU/HKLM 真实 Inno `_is1` 与 NSIS 卸载键、真实 `HKCU\SOFTWARE\Image-Line\Shared\Plugin search paths`、`G:\FL26\Plugins\Netmusic` 文件清单均未改变（独立 `env-compare` 6 组快照全部 `IDENTICAL`）。
+**真实环境前后快照逐字节一致**：HKCU/HKLM 真实 Inno `_is1` 与 NSIS 卸载键、真实 `HKCU\SOFTWARE\Image-Line\Shared\Plugin search paths`、`G:\FL26\Plugins\Netmusic` 文件清单、真实用户/公共开始菜单 Netmusic 条目与真实 `%LOCALAPPDATA%\NetmusicVST` 元数据均未改变（独立 `env-compare` 8 组快照全部 `IDENTICAL`，见 §10.7）。
 
 ### 10.4 补充沙箱冒烟与 GUI 视觉审查（隔离 Win32 桌面，用户桌面零弹窗）
 
@@ -295,6 +313,7 @@ ADR 0013 当初否决 NSIS 的理由是「默认向导 UI 较旧、要做出体�
 7. **未做 Authenticode 代码签名**：SmartScreen「未知发布者」提示仍在；HTTPS + 同源 `.sha256` 不能防御 GitHub 仓库/Release 发布源整体失陷（见 §6.6）。
 8. GUI 沙箱测试默认走 CU（CurrentUser）模式；AU 卡点击切换高亮在隔离桌面做过交互检查，模式卡高亮状态经 `UpdateModeCards` 修正并复核。
 9. **Issue #27 GUI 验收的真实缩放/输入边界**：隔离桌面验收在本机 96 DPI（`GetDpiForSystem`=96，1920×1080）真实截图上完成；未改宿主显示缩放去截 125%/150% 真实画面，改为度量级验证（`dpi-metrics.ps1`：`CreateFontW` + `GetTextMetricsW` + `GetTextExtentPoint32W` 复算 `MKTEXTB` 在 96/120/144 的控件矩形、共享基线与文本宽度，全部通过）。主按钮 hover 的生产分支（`HoverTick` 读真实光标位置）未在真实交互桌面实测——隔离桌面不是输入桌面（`GetCursorPos` 恒 (0,0)、`SetCursorPos` 失败、`GetForegroundWindow` 恒 0），改用仅存在于 scratch 的变体模板注入悬停坐标验证像素变化，仓库模板保留真实门控逻辑。
+10. **Issue #28 可选 C（插件设置抽屉「卸载插件」按钮）未实现**：需修改 `src/plugin/nativeui.cpp` 与 `tools/editortest` 的布局/滚动断言，而本地按既定要求不运行 `editortest.exe`；Issue #28 原文将该项列为「视范围决定」，本轮已落地必做 A（系统卸载项）与必做 B（开始菜单卸载快捷方式）并在文档写清三种入口。另：**未弹真实 UAC、未做生产 AllUsers/HKLM 真实卸载**（自提权判定与拼参通过 `/UELEVDRY` 干跑真实 `un.EvalElevate`/`un.BuildElevateParams` 验证，`ShellExecuteW` 仅由静态断言确认位于非沙箱门控分支）；U1 占用门禁在隔离桌面用排他文件句柄锁真实 `Netmusic.vst3` 实测（非真实 FL 进程）；GUI 验收在本机 96 DPI 完成。
 
 ### 10.6 Issue #27 复核记录（最终源码实跑，全部退出码 0）
 
@@ -308,7 +327,7 @@ ADR 0013 当初否决 NSIS 的理由是「默认向导 UI 较旧、要做出体�
 | `nsi-static-lint.mjs scripts/installer/netmusic.nsi` | `errors: [] warnings: []`（lines 4392 / funcs 114 / pages 5），exit 0 |
 | `audit-nsi-contract.mjs <repo>` | `pass: 25 fail: 0`，exit 0 |
 | `node scripts/bootstrap-toolchain.mjs --self-test` | `SELF-TEST OK (226 assertions, 0 network requests)`，exit 0 |
-| `node scripts/package-release.mjs --self-test` | `PACKAGE SELF-TEST OK (129 assertions)`，exit 0（含 6 条 rail-vinyl 帧资产断言） |
+| `node scripts/package-release.mjs --self-test` | `PACKAGE SELF-TEST OK (144 assertions)`，exit 0（含 6 条 rail-vinyl 帧资产断言与 Issue #28 新增 15 条卸载安全契约断言；#27 复核当时为 129 条） |
 | `node scripts/check-release-workflow.mjs` | `WORKFLOW CHECK OK (197 checks)`，exit 0 |
 | `node scripts/check-release-tag.mjs v0.2.0` | `tag v0.2.0 与 VERSION（0.2.0）一致`，exit 0 |
 | `node scripts/package-release.mjs --skip-build` | `ok dist/release/Netmusic-0.2.0-win-x64-setup.exe`，sha256 `195d42cf8e096085890907be3f315c8c741a79c209363098382d2a325f62f6d6`，完整沙箱 `verifyPackage`（含 4 个篡改偏移拒绝、模型真实推理、FL 槽位回滚、沙箱迁移、真实环境快照不变）exit 0 |
@@ -322,3 +341,23 @@ ADR 0013 当初否决 NSIS 的理由是「默认向导 UI 较旧、要做出体�
 | 主按钮 hover（scratch 变体注入坐标） | 按钮体像素 `#E63B2E`（未悬停）→ `#FF4F42`（悬停）→ `#E63B2E`（移开），`hover-away.png` 与 `hover-restored.png` 哈希相同（`FCBB19F5…`），`hover-on.png` 不同（`1B6D0F55…`） |
 | DPI 基线/裁切（`dpi-metrics.ps1`） | 96/120/144 DPI 下 `by=23` 组四项基线 `23/23/23/23`、`28/28/28/28`、`34/34/34/34`；导轨 `by=192` 组 `192/192`、`240/240`、`288/288`；所有标签文本宽度 ≤ 标签宽、矩形均在客户区内（`DPI METRICS OK`，exit 0）。96 DPI 实测顶栏墨迹行：`NETMUSIC 14..22`、副标 `13..23`、版本 `15..23`、`× 16..21` |
 | 帧资产像素审计（`bmp-audit.mjs`） | 11 张选定过程帧：`darkPct` 93.0–94.2、`greyShellPct` 0、`blueSuspectPct` ≤0.03、`#E63B2E` 均存在；9 张 `ok:true`，两张 0% 起始帧为 `0.05%`（恰在 `>0.05%` 阈值边界）故审计标 `ok:false`，其配色仍符合（深炭为主、零灰壳、无蓝按钮） |
+
+### 10.7 Issue #28 复核记录（卸载增强，最终源码实跑）
+
+| 命令 / 环节 | 实测结果 |
+|---|---|
+| `node scripts/bootstrap-toolchain.mjs --self-test` | `SELF-TEST OK (226 assertions, 0 network requests)`，exit 0 |
+| `node scripts/build.mjs --self-test` | `SELF-TEST OK (83 assertions, offline)`，exit 0 |
+| `node scripts/package-release.mjs --self-test` | `PACKAGE SELF-TEST OK (144 assertions)`，exit 0（#27 为 129，本轮新增 15 条卸载契约断言） |
+| `node scripts/check-release-workflow.mjs` | `WORKFLOW CHECK OK (197 checks)`，exit 0 |
+| `node scripts/check-release-tag.mjs v0.2.0` | `tag v0.2.0 与 VERSION（0.2.0）一致`，exit 0 |
+| `node scripts/build.mjs` | 生成 `dist/Netmusic.vst3`（9283 KB）+ `build/{probe,nettest,editortest}.exe`，bundle assets 6 项 unchanged，exit 0（**未运行 `build\editortest.exe`**） |
+| `build\probe.exe` | `[probe] SUCCESS`，exit 0 |
+| `build\nettest.exe selftest` | `selftest=ok`，exit 0 |
+| `build\nettest.exe updatetest` | `updatetest=ok`，exit 0 |
+| `nsi-static-lint.mjs scripts/installer/netmusic.nsi` | `errors: [] warnings: []`（lines 5550 / funcs 139 / pages 5），exit 0 |
+| `audit-nsi-contract.mjs <repo>` | `pass: 25 fail: 0`，exit 0 |
+| `node scripts/package-release.mjs --skip-build` | `ok dist/release/Netmusic-0.2.0-win-x64-setup.exe`，sha256 `af19fe797b7ea7d3adea1229d51e952ea1432c8d150fe67e7a03da53890a95cd`，完整沙箱 `verifyPackage`（开始菜单快捷方式闭环、`/NOSHORTCUTS=1`、默认保留/`/CLEANUSERDATA=1` 假数据目录、`/UELEVDRY` 提权干跑矩阵、非沙箱 87 拒绝、4 个篡改偏移拒绝、模型真实推理、FL 槽位回滚、沙箱迁移、8 项真实环境快照不变）exit 0 |
+| 隔离桌面 GUI（`run-i28.ps1`，沙箱 `/UNINSTALLSUBKEY` + `/FLREGKEY` + `/STARTMENUDIR` + `/DATADIR` + `%LOCALAPPDATA%\Temp\nm28-*`，最终产物 `out-i28-d6731c2d`） | 安装 P1→P4 顶栏 `×` exit 0（未启动 FL）；`.lnk` 由 `WScript.Shell` 解析 `TARGET=<inst>\Uninstall.exe`、`ARGS=/CURRENTUSER`、卸载键 `NetmusicSmPath` 一致；U1「取消」exit **1223** 且载荷/键/快捷方式/假数据目录全保留；排他锁主 DLL → 点「确认卸载」停留 U1、页内中文占用提示（`检测到 FL Studio 正在运行或插件文件被占用。请先保存工程并关闭 FL Studio 后重试（本程序不会强制结束 FL）。`）、主 DLL 仍在；释放锁点「重新检测」→ U2（6 帧 0/3/25/53/70/92% 哈希互异 + 6 帧黑胶）→ U3「已保留的数据」→「完成」exit **0**，载荷/`Uninstall.exe`/卸载键/`.lnk`/空 `Netmusic` 目录全清，假数据目录 5 个文件与安装目录用户自加文件保留；另跑一轮 U3 顶栏 `×` exit **0** 同样清干净；勾选清理路径：默认未勾选（无 `✓`）→ 点方框勾选（红底白勾）→ 点文字取消 → 再点文字勾选 → 「确认卸载」→ U3「已清理的个人数据」→「完成」exit **0**，假数据目录只剩 `keep-extra.txt` |
+| U1 布局像素审计（`audit-u1.mjs`） | 勾选行 `203,292 594×40`、说明 `216,338 564×17`、占用提示 `216,360 564×34`、重新检测 `216,398 92×26`、页脚 `y=444/455` 互不重叠；锁定态提示两行墨迹在 y 362–374 / 380–391，间隙 `356–359`、`395–397`、`425–440` 均为 0 像素；默认/勾选/锁定态截图哈希互不相同（`EC3270C6C5AA` / `CEB4BE040595` / `DD25D912EBB1`） |
+| 真实环境快照（`env-snapshot`/`env-compare`） | 8/8 `IDENTICAL`：`hkcuInno`/`hklmInno`/`hkcuNsis`/`hklmNsis`/`flPaths`/`flDir`/`startMenu`/`dataDir`；真实 `%LOCALAPPDATA%\NetmusicVST` 保持 `ABSENT` |

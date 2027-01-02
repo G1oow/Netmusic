@@ -426,6 +426,44 @@ Var TransOff
 Var PriBtns
 Var HoverBtn
 Var CBDesc
+; --- Issue #28: uninstall permissions, Start Menu entry, optional data cleanup ---
+Var SmDirArg
+Var DataDirArg
+Var NoShortcutsArg
+Var CleanUserData
+Var DryRunFile
+Var SimFlags
+Var SmDir
+Var SmPath
+Var DataDirMeta
+Var DataDirClean
+Var CleanDataDone
+Var U1LockNote
+Var U1RetryOut
+Var U1RetryIn
+Var UnCkBox
+Var UnCkIn
+Var UnCkText
+Var UnCkRow
+Var UnShouldElev
+Var UnElevParams
+Var UnElevExe
+Var UnElevRc
+Var EvUseHklm
+Var EvIsElevated
+Var EvSandbox
+Var EvChild
+Var EvDirWritable
+Var U3Accent
+Var U3Status
+Var U3Head
+Var U3SubText
+Var U3CardKey
+Var U3CardValText
+Var U3CardBody
+Var U3FootText
+Var U3Led
+Var U3StatusCtl
 
 
 ; ---------------------------------------------------------------------------
@@ -1304,6 +1342,12 @@ Function ${P}ParseCmdLine
   StrCpy $ElevatedChild 0
   StrCpy $ExitCodeFile ""
   StrCpy $Sandbox 0
+  StrCpy $SmDirArg ""
+  StrCpy $DataDirArg ""
+  StrCpy $NoShortcutsArg 0
+  StrCpy $CleanUserData 0
+  StrCpy $DryRunFile ""
+  StrCpy $SimFlags ""
   Call ${P}GetParams
   ${Do}
     Call ${P}NextToken
@@ -1335,6 +1379,8 @@ Function ${P}ParseCmdLine
         StrCpy $NoFlArg 1
       ${ElseIf} $R1 == "/ELEVATEDCHILD"
         StrCpy $ElevatedChild 1
+      ${ElseIf} $R1 == "/NOSHORTCUTS"
+        StrCpy $NoShortcutsArg 1
       ${EndIf}
     ${Else}
       ${If} $R2 == "/DIR"
@@ -1356,6 +1402,26 @@ Function ${P}ParseCmdLine
         StrCpy $FlRegKeyArg $R3
       ${ElseIf} $R2 == "/EXITCODEFILE"
         StrCpy $ExitCodeFile $R3
+      ${ElseIf} $R2 == "/STARTMENUDIR"
+        StrCpy $SmDirArg $R3
+      ${ElseIf} $R2 == "/DATADIR"
+        StrCpy $DataDirArg $R3
+      ${ElseIf} $R2 == "/CLEANUSERDATA"
+        ${If} $R3 == "1"
+          StrCpy $CleanUserData 1
+        ${Else}
+          StrCpy $CleanUserData 0
+        ${EndIf}
+      ${ElseIf} $R2 == "/NOSHORTCUTS"
+        ${If} $R3 == "1"
+          StrCpy $NoShortcutsArg 1
+        ${Else}
+          StrCpy $NoShortcutsArg 0
+        ${EndIf}
+      ${ElseIf} $R2 == "/UELEVDRY"
+        StrCpy $DryRunFile $R3
+      ${ElseIf} $R2 == "/UESIM"
+        StrCpy $SimFlags $R3
       ${EndIf}
     ${EndIf}
   ${Loop}
@@ -1368,8 +1434,7 @@ Function ${P}ValidateParams
     StrCpy $R0 $SubKeyArg
     Call ${P}ValidateSubKey
     ${If} $R2 != 1
-      SetErrorLevel 87
-      Quit
+      Call ${P}FailParam87
     ${EndIf}
     StrCpy $CurrentName $SubKeyArg
   ${EndIf}
@@ -1378,8 +1443,7 @@ Function ${P}ValidateParams
     StrCpy $R0 $PrevSubKeyArg
     Call ${P}ValidateSubKey
     ${If} $R2 != 1
-      SetErrorLevel 87
-      Quit
+      Call ${P}FailParam87
     ${EndIf}
     StrCpy $PrevName $PrevSubKeyArg
   ${EndIf}
@@ -1389,10 +1453,106 @@ Function ${P}ValidateParams
     StrCpy $R0 $FlRegKeyArg
     Call ${P}ValidateFlRegKey
     ${If} $R2 != 1
-      SetErrorLevel 87
-      Quit
+      Call ${P}FailParam87
     ${EndIf}
     StrCpy $FlBaseKey $FlRegKeyArg
+  ${EndIf}
+  ; Issue #28: sandbox-only parameters are refused outside sandbox mode (exit 87)
+  ${If} $Sandbox == 0
+    ${If} $SmDirArg != ""
+    ${OrIf} $DataDirArg != ""
+    ${OrIf} $CleanUserData != 0
+    ${OrIf} $DryRunFile != ""
+    ${OrIf} $SimFlags != ""
+      Call ${P}FailParam87
+    ${EndIf}
+  ${EndIf}
+  ${If} $Sandbox == 1
+    ${If} $SmDirArg != ""
+      StrCpy $R0 $SmDirArg
+      Call ${P}ValidateSandboxPath
+      ${If} $R2 != 1
+        Call ${P}FailParam87
+      ${EndIf}
+      ; never allow a sandbox shortcut root inside the real Start Menu
+      StrCpy $R0 $SmDirArg
+      StrCpy $R1 "$APPDATA\Microsoft\Windows\Start Menu"
+      Call ${P}PathIsUnder
+      ${If} $R2 == 1
+        Call ${P}FailParam87
+      ${EndIf}
+      ReadEnvStr $R1 "PROGRAMDATA"
+      ${If} $R1 != ""
+        StrCpy $R1 "$R1\Microsoft\Windows\Start Menu"
+        StrCpy $R0 $SmDirArg
+        Call ${P}PathIsUnder
+        ${If} $R2 == 1
+          Call ${P}FailParam87
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    ${If} $DataDirArg != ""
+      StrCpy $R0 $DataDirArg
+      Call ${P}ValidateSandboxPath
+      ${If} $R2 != 1
+        Call ${P}FailParam87
+      ${EndIf}
+      ; never allow a sandbox data dir inside (or equal to a parent of) the real one
+      StrCpy $R0 $DataDirArg
+      StrCpy $R1 "$LOCALAPPDATA\NetmusicVST"
+      Call ${P}PathIsUnder
+      ${If} $R2 == 1
+        Call ${P}FailParam87
+      ${EndIf}
+      StrCpy $R0 "$LOCALAPPDATA\NetmusicVST"
+      StrCpy $R1 $DataDirArg
+      Call ${P}PathIsUnder
+      ${If} $R2 == 1
+        Call ${P}FailParam87
+      ${EndIf}
+      StrCpy $R0 $DataDirArg
+      Call ${P}NormalizeDir
+      StrCpy $R8 $R2
+      StrCpy $R0 "$LOCALAPPDATA"
+      Call ${P}NormalizeDir
+      ${If} $R8 == $R2
+        Call ${P}FailParam87
+      ${EndIf}
+      StrCpy $R0 "$TEMP"
+      Call ${P}NormalizeDir
+      ${If} $R8 == $R2
+        Call ${P}FailParam87
+      ${EndIf}
+      ReadEnvStr $R1 "USERPROFILE"
+      ${If} $R1 != ""
+        StrCpy $R0 $R1
+        Call ${P}NormalizeDir
+        ${If} $R8 == $R2
+          Call ${P}FailParam87
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    ${If} $DryRunFile != ""
+      StrCpy $R0 $DryRunFile
+      Call ${P}ValidateSandboxPath
+      ${If} $R2 != 1
+        Call ${P}FailParam87
+      ${EndIf}
+      StrCpy $R0 $DryRunFile
+      StrCpy $R1 "$LOCALAPPDATA\NetmusicVST"
+      Call ${P}PathIsUnder
+      ${If} $R2 == 1
+        Call ${P}FailParam87
+      ${EndIf}
+    ${EndIf}
+    ${If} $SimFlags != ""
+      StrCpy $R0 $SimFlags
+      StrCpy $R1 "abcdefghijklmnopqrstuvwxyz0123456789,"
+      Call ${P}ValidateChars
+      ${If} $R2 != 1
+        Call ${P}FailParam87
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
   ; WAIT_PID must be numeric
   ${If} $WaitPid != ""
@@ -1598,6 +1758,195 @@ Function ${P}EnsureTrailSlash
   ${If} $R4 != "\"
     StrCpy $R0 "$R2\"
   ${EndIf}
+FunctionEnd
+
+Function ${P}IsDriveRoot
+  ; $R0 -> $R2 = 1 if empty / "C:" / "C:\"
+  StrCpy $R2 0
+  StrLen $R1 $R0
+  ${If} $R1 == 0
+    StrCpy $R2 1
+    Return
+  ${EndIf}
+  ${If} $R1 == 2
+    StrCpy $R3 $R0 1 1
+    ${If} $R3 == ":"
+      StrCpy $R2 1
+    ${EndIf}
+    Return
+  ${EndIf}
+  ${If} $R1 == 3
+    StrCpy $R3 $R0 1 1
+    StrCpy $R4 $R0 1 2
+    ${If} $R3 == ":"
+    ${AndIf} $R4 == "\"
+      StrCpy $R2 1
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function ${P}StrStartsWith
+  ; $R0 haystack, $R1 prefix -> $R2 = 1/0 (case-insensitive)
+  StrCpy $R2 0
+  StrLen $R3 $R1
+  ${If} $R3 == 0
+    StrCpy $R2 1
+    Return
+  ${EndIf}
+  StrLen $R4 $R0
+  ${If} $R4 < $R3
+    Return
+  ${EndIf}
+  StrCpy $R5 $R0 $R3
+  ${If} $R5 == $R1
+    StrCpy $R2 1
+  ${EndIf}
+FunctionEnd
+
+Function ${P}PathIsUnder
+  ; $R0 path, $R1 root -> $R2 = 1 if path equals root or lies inside it (case-insensitive)
+  StrCpy $R8 $R1
+  Call ${P}NormalizeDir
+  StrCpy $R9 $R2
+  StrCpy $R0 $R8
+  Call ${P}NormalizeDir
+  StrCpy $R8 $R2
+  ${If} $R9 == $R8
+    StrCpy $R2 1
+    Return
+  ${EndIf}
+  StrCpy $R0 "$R8\"
+  StrCpy $R1 $R0
+  StrCpy $R0 $R9
+  Call ${P}StrStartsWith
+FunctionEnd
+
+Function ${P}ValidateSandboxPath
+  ; $R0 path -> $R2 = 1 valid sandbox absolute path / 0 invalid
+  ; rules: non-empty, length <= 240, "X:\..." drive path, not a drive root, no "..",
+  ; no CR/LF or wildcard/quote/pipe characters, ':' only as the drive separator
+  StrCpy $R2 0
+  StrCpy $R9 $R0
+  StrLen $R3 $R9
+  ${If} $R3 < 4
+    Return
+  ${EndIf}
+  ${If} $R3 > 240
+    Return
+  ${EndIf}
+  StrCpy $R4 $R9 1 1
+  ${If} $R4 != ":"
+    Return
+  ${EndIf}
+  StrCpy $R4 $R9 1 2
+  ${If} $R4 != "\"
+    Return
+  ${EndIf}
+  StrCpy $R4 $R9 1 0
+  StrCpy $R5 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+  StrCpy $R6 0
+  StrCpy $R7 0
+  ${Do}
+    StrCpy $R8 $R5 1 $R6
+    ${If} $R8 == ""
+      ${ExitDo}
+    ${EndIf}
+    ${If} $R8 == $R4
+      StrCpy $R7 1
+      ${ExitDo}
+    ${EndIf}
+    IntOp $R6 $R6 + 1
+  ${Loop}
+  ${If} $R7 != 1
+    Return
+  ${EndIf}
+  StrCpy $R6 0
+  ${Do}
+    StrCpy $R4 $R9 1 $R6
+    ${If} $R4 == ""
+      ${ExitDo}
+    ${EndIf}
+    ${If} $R4 == "$\r"
+    ${OrIf} $R4 == "$\n"
+    ${OrIf} $R4 == '"'
+    ${OrIf} $R4 == "*"
+    ${OrIf} $R4 == "?"
+    ${OrIf} $R4 == "<"
+    ${OrIf} $R4 == ">"
+    ${OrIf} $R4 == "|"
+      Return
+    ${EndIf}
+    ${If} $R4 == ":"
+    ${AndIf} $R6 != 1
+      Return
+    ${EndIf}
+    IntOp $R6 $R6 + 1
+  ${Loop}
+  StrCpy $R0 $R9
+  StrCpy $R1 ".."
+  Call ${P}StrContains
+  ${If} $R2 == 1
+    StrCpy $R2 0
+    Return
+  ${EndIf}
+  StrCpy $R0 $R9
+  Call ${P}IsDriveRoot
+  ${If} $R2 == 1
+    StrCpy $R2 0
+    Return
+  ${EndIf}
+  StrCpy $R2 1
+FunctionEnd
+
+Function ${P}WriteExitCodeIfChild
+  ; write $FinalExitCode for an elevated silent child so its parent can mirror it
+  ${If} $ElevatedChild == 1
+  ${AndIf} $ExitCodeFile != ""
+    FileOpen $9 "$ExitCodeFile" w
+    ${If} $9 != ""
+      FileWrite $9 "$FinalExitCode"
+      FileClose $9
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function ${P}FailParam87
+  ; invalid / forbidden command line parameter: mirror exit code 87 to an elevated
+  ; silent parent (if any) and quit before any file or registry side effect
+  StrCpy $FinalExitCode 87
+  Call ${P}WriteExitCodeIfChild
+  SetErrorLevel 87
+  Quit
+FunctionEnd
+
+Function ${P}ValidateChars
+  ; $R0 string, $R1 allowed characters -> $R2 = 1 valid / 0 invalid
+  StrCpy $R2 0
+  StrCpy $R8 0
+  ${Do}
+    StrCpy $R3 $R0 1 $R8
+    ${If} $R3 == ""
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $R4 0
+    StrCpy $R5 0
+    ${Do}
+      StrCpy $R6 $R1 1 $R4
+      ${If} $R6 == ""
+        ${ExitDo}
+      ${EndIf}
+      ${If} $R6 == $R3
+        StrCpy $R5 1
+        ${ExitDo}
+      ${EndIf}
+      IntOp $R4 $R4 + 1
+    ${Loop}
+    ${If} $R5 == 0
+      Return
+    ${EndIf}
+    IntOp $R8 $R8 + 1
+  ${Loop}
+  StrCpy $R2 1
 FunctionEnd
 
 Function ${P}LogLine
@@ -1997,31 +2346,6 @@ Function DetectPrev
   ${EndIf}
 FunctionEnd
 
-Function IsDriveRoot
-  ; $R0 -> $R2 = 1 if empty / "C:" / "C:\"
-  StrCpy $R2 0
-  StrLen $R1 $R0
-  ${If} $R1 == 0
-    StrCpy $R2 1
-    Return
-  ${EndIf}
-  ${If} $R1 == 2
-    StrCpy $R3 $R0 1 1
-    ${If} $R3 == ":"
-      StrCpy $R2 1
-    ${EndIf}
-    Return
-  ${EndIf}
-  ${If} $R1 == 3
-    StrCpy $R3 $R0 1 1
-    StrCpy $R4 $R0 1 2
-    ${If} $R3 == ":"
-    ${AndIf} $R4 == "\"
-      StrCpy $R2 1
-    ${EndIf}
-  ${EndIf}
-FunctionEnd
-
 Function ExtractQuotedExe
   ; $R0 -> $R1 = first token (quoted or up to first space)
   StrCpy $R1 ""
@@ -2326,6 +2650,9 @@ Function MigratePrevious
   ${If} $InstallFailed == 1
     Return
   ${EndIf}
+  ; remove any Start Menu shortcut the previous installation recorded (covers old
+  ; uninstallers that predate NetmusicSmPath; the new uninstaller removes its own)
+  Call DeleteOldShortcut
   ${If} $Sandbox == 1
     DeleteRegKey HKCU "${UNINSTALL_KEY_BASE}\$PrevName"
   ${Else}
@@ -2340,6 +2667,107 @@ Function MigratePrevious
   Call LogLine
 FunctionEnd
 
+; ---------------------------------------------------------------------------
+; Issue #28: Start Menu uninstall shortcut (create / clean)
+; ---------------------------------------------------------------------------
+Function BuildSmPath
+  ; -> $SmDir (dedicated Netmusic sub folder) and $SmPath (<dir>\卸载 Netmusic VST3.lnk)
+  StrCpy $SmDir ""
+  StrCpy $SmPath ""
+  ${If} $Sandbox == 1
+  ${AndIf} $SmDirArg != ""
+    StrCpy $R0 $SmDirArg
+    Call NormalizeDir
+    StrCpy $SmDir "$R2\Netmusic"
+    StrCpy $SmPath "$SmDir\卸载 Netmusic VST3.lnk"
+    Return
+  ${EndIf}
+  ; production: CurrentUser -> user Programs, AllUsers -> common Programs
+  ${If} $InstallMode == 1
+    SetShellVarContext all
+  ${Else}
+    SetShellVarContext current
+  ${EndIf}
+  StrCpy $SmDir "$SMPROGRAMS\Netmusic"
+  StrCpy $SmPath "$SmDir\卸载 Netmusic VST3.lnk"
+  SetShellVarContext current
+FunctionEnd
+
+Function CreateUninstallShortcut
+  StrCpy $SmDir ""
+  StrCpy $SmPath ""
+  ${If} $NoShortcutsArg == 1
+    StrCpy $0 "event=shortcut skipped reason=noshortcuts"
+    Call LogLine
+    Return
+  ${EndIf}
+  ${IfNot} ${FileExists} "$INSTDIR\Uninstall.exe"
+    StrCpy $0 "event=shortcut skipped reason=no-uninstaller"
+    Call LogLine
+    Return
+  ${EndIf}
+  Call BuildSmPath
+  ${If} $SmPath == ""
+    Return
+  ${EndIf}
+  ClearErrors
+  CreateDirectory "$SmDir"
+  Delete "$SmPath"
+  StrCpy $R0 "/CURRENTUSER"
+  ${If} $InstallMode == 1
+    StrCpy $R0 "/ALLUSERS"
+  ${EndIf}
+  CreateShortCut "$SmPath" "$INSTDIR\Uninstall.exe" "$R0" "$INSTDIR\Uninstall.exe" 0 SW_SHOWNORMAL "" "卸载 Netmusic VST3"
+  ${IfNot} ${FileExists} "$SmPath"
+    StrCpy $SmDir ""
+    StrCpy $SmPath ""
+    StrCpy $0 "event=shortcut failed"
+    Call LogLine
+    Return
+  ${EndIf}
+  StrCpy $0 "event=shortcut created path=$SmPath args=$R0"
+  Call LogLine
+FunctionEnd
+
+Function DeleteOldShortcut
+  ; remove the previous installation's Start Menu shortcut recorded in its uninstall key
+  StrCpy $R0 ""
+  ${If} $Sandbox == 1
+    ReadRegStr $R0 HKCU "${UNINSTALL_KEY_BASE}\$PrevName" "NetmusicSmPath"
+  ${ElseIf} $PrevKeyHive == 1
+    ReadRegStr $R0 HKLM "${UNINSTALL_KEY_BASE}\$PrevName" "NetmusicSmPath"
+  ${Else}
+    ReadRegStr $R0 HKCU "${UNINSTALL_KEY_BASE}\$PrevName" "NetmusicSmPath"
+  ${EndIf}
+  ${If} $R0 == ""
+    Return
+  ${EndIf}
+  StrCpy $R8 "\卸载 Netmusic VST3.lnk"
+  StrLen $R9 $R8
+  StrLen $R1 $R0
+  ${If} $R1 <= $R9
+    Return
+  ${EndIf}
+  IntOp $R7 $R9 * -1
+  StrCpy $R2 $R0 "" $R7
+  ${If} $R2 != $R8
+    Return
+  ${EndIf}
+  Delete "$R0"
+  IntOp $R5 $R1 - $R9
+  StrCpy $R6 $R0 $R5
+  StrCpy $R8 "\Netmusic"
+  StrLen $R9 $R8
+  StrLen $R1 $R6
+  ${If} $R1 > $R9
+    IntOp $R7 $R9 * -1
+    StrCpy $R2 $R6 "" $R7
+    ${If} $R2 == $R8
+      RMDir "$R6"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 Function WriteUninstallKey
   StrCpy $UninstallKey "${UNINSTALL_KEY_BASE}\$CurrentName"
   StrCpy $UseHklm 0
@@ -2351,6 +2779,14 @@ Function WriteUninstallKey
     DeleteRegKey HKLM "$UninstallKey"
   ${Else}
     DeleteRegKey HKCU "$UninstallKey"
+  ${EndIf}
+  ; sandbox data-dir override recorded only for sandbox installs (never production)
+  StrCpy $DataDirMeta ""
+  ${If} $Sandbox == 1
+  ${AndIf} $DataDirArg != ""
+    StrCpy $R0 $DataDirArg
+    Call NormalizeDir
+    StrCpy $DataDirMeta $R2
   ${EndIf}
   StrCpy $R0 "/CURRENTUSER"
   ${If} $InstallMode == 1
@@ -2374,6 +2810,13 @@ Function WriteUninstallKey
   !insertmacro WRITE_UNINSTALL_DWORD "NoModify" 1
   !insertmacro WRITE_UNINSTALL_DWORD "NoRepair" 1
   !insertmacro WRITE_UNINSTALL_DWORD "NetmusicFlMode" 0
+  ${If} $SmPath != ""
+    !insertmacro WRITE_UNINSTALL_VAL "NetmusicSmPath" '"$SmPath"'
+    !insertmacro WRITE_UNINSTALL_VAL "NetmusicSmDir" '"$SmDir"'
+  ${EndIf}
+  ${If} $DataDirMeta != ""
+    !insertmacro WRITE_UNINSTALL_VAL "NetmusicDataDir" '"$DataDirMeta"'
+  ${EndIf}
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
@@ -2944,6 +3387,7 @@ Function DoInstall
   StrCpy $0 72
   StrCpy $1 "写入卸载信息与元数据…"
   Call UiSetProgress
+  Call CreateUninstallShortcut
   Call WriteUninstallKey
   StrCpy $R0 $P3Tag3
   StrCpy $R1 $P3Text3
@@ -3827,6 +4271,19 @@ Function un.onInit
   SetRegView 64
   Call un.ParseCmdLine
   Call un.ValidateParams
+  StrCpy $FinalExitCode 0
+  UserInfo::GetAccountType
+  Pop $0
+  StrCpy $IsElevated 0
+  ${If} $0 == "Admin"
+    StrCpy $IsElevated 1
+  ${EndIf}
+  ; sandbox-only elevation dry run: evaluate the real flag logic + parameter builder,
+  ; write should/params/mode to /UELEVDRY=<file> and quit without touching anything
+  ${If} $Sandbox == 1
+  ${AndIf} $DryRunFile != ""
+    Call un.DoElevationDryRun
+  ${EndIf}
   StrCpy $RailUninst 1
   StrCpy $CurPage 0
   StrCpy $RailActive 0
@@ -3836,6 +4293,18 @@ Function un.onInit
   StrCpy $U2Fill ""
   StrCpy $U2Pct ""
   StrCpy $U3Finish ""
+  StrCpy $U1LockNote ""
+  StrCpy $U1RetryOut ""
+  StrCpy $U1RetryIn ""
+  StrCpy $UnCkBox ""
+  StrCpy $UnCkIn ""
+  StrCpy $UnCkText ""
+  StrCpy $SmPath ""
+  StrCpy $SmDir ""
+  StrCpy $DataDirMeta ""
+  StrCpy $DataDirClean ""
+  StrCpy $CleanDataDone 0
+  StrCpy $UnShouldElev 0
   StrCpy $FlMode 0
   StrCpy $FlSlot ""
   StrCpy $FlTargetPath ""
@@ -3896,6 +4365,15 @@ Function un.onInit
     Call un.NormalizeDir
     StrCpy $INSTDIR $R2
   ${EndIf}
+  ; Issue #28: AllUsers / system-directory uninstalls re-launch themselves elevated.
+  ; Sandbox runs never elevate (sandbox keys live in HKCU and never touch HKLM).
+  Call un.ComputeElevateFlags
+  Call un.EvalElevate
+  StrCpy $UnShouldElev $R2
+  ${If} $Sandbox == 0
+  ${AndIf} $UnShouldElev == 1
+    Call un.DoElevateAndQuit
+  ${EndIf}
   InitPluginsDir
   SetOutPath $PLUGINSDIR
   File "${T_ASSETS_DIR}\rail-vinyl.bmp"
@@ -3952,7 +4430,18 @@ Function un.onInit
   !insertmacro READ_UNINSTALL_DWORD "NetmusicFlOrigCountMissing" $FlOrigCountMissing
   IfErrors 0 +2
     StrCpy $FlOrigCountMissing 0
-  StrCpy $0 "event=uninit dir=$INSTDIR key=$UninstallKey hive=$UseHklm sandbox=$Sandbox flmode=$FlMode flslot=$FlSlot"
+  ; Issue #28 metadata: Start Menu shortcut path and sandbox data dir (if any)
+  !insertmacro READ_UNINSTALL_VAL "NetmusicSmPath" $SmPath
+  !insertmacro READ_UNINSTALL_VAL "NetmusicSmDir" $SmDir
+  ${If} $Sandbox == 1
+    StrCpy $R0 ""
+    !insertmacro READ_UNINSTALL_VAL "NetmusicDataDir" $R0
+    ${If} $R0 != ""
+      Call un.NormalizeDir
+      StrCpy $DataDirMeta $R2
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 "event=uninit dir=$INSTDIR key=$UninstallKey hive=$UseHklm sandbox=$Sandbox flmode=$FlMode flslot=$FlSlot sm=$SmPath clean=$CleanUserData"
   Call un.LogLine
 FunctionEnd
 
@@ -3962,6 +4451,559 @@ FunctionEnd
 
 Function un.onGUIEnd
   Call un.VinylFree
+FunctionEnd
+
+; ---------------------------------------------------------------------------
+; Issue #28: uninstaller elevation, Start Menu cleanup, optional data cleanup,
+; host-file lock gate and the U1 checkbox helpers.
+; ---------------------------------------------------------------------------
+Function un.WriteExitCodeFile
+  ; mirror the final uninstall exit code to an elevated silent parent
+  ${If} $ExitCodeFile == ""
+    Return
+  ${EndIf}
+  FileOpen $9 "$ExitCodeFile" w
+  ${If} $9 != ""
+    FileWrite $9 "$FinalExitCode"
+    FileClose $9
+  ${EndIf}
+FunctionEnd
+
+Function un.EvalElevate
+  ; pure flag evaluation -> $R2 = 1 when the uninstaller must re-launch itself elevated
+  ; inputs: $EvUseHklm $EvIsElevated $EvSandbox $EvChild $EvDirWritable
+  StrCpy $R2 0
+  ${If} $EvSandbox == 1
+    Return
+  ${EndIf}
+  ${If} $EvChild == 1
+    Return
+  ${EndIf}
+  ${If} $EvIsElevated == 1
+    Return
+  ${EndIf}
+  ${If} $EvUseHklm == 1
+    StrCpy $R2 1
+    Return
+  ${EndIf}
+  ${If} $EvDirWritable == 0
+    StrCpy $R2 1
+  ${EndIf}
+FunctionEnd
+
+Function un.IsSystemInstallDir
+  ; -> $R2 = 1 when $INSTDIR lies inside Program Files / Common Files / Windows / ProgramData
+  StrCpy $R2 0
+  StrCpy $R0 $INSTDIR
+  StrCpy $R1 "$PROGRAMFILES64"
+  Call un.PathIsUnder
+  ${If} $R2 == 1
+    Return
+  ${EndIf}
+  StrCpy $R0 $INSTDIR
+  StrCpy $R1 "$PROGRAMFILES"
+  Call un.PathIsUnder
+  ${If} $R2 == 1
+    Return
+  ${EndIf}
+  StrCpy $R0 $INSTDIR
+  StrCpy $R1 "$COMMONFILES64"
+  Call un.PathIsUnder
+  ${If} $R2 == 1
+    Return
+  ${EndIf}
+  StrCpy $R0 $INSTDIR
+  StrCpy $R1 "$COMMONFILES"
+  Call un.PathIsUnder
+  ${If} $R2 == 1
+    Return
+  ${EndIf}
+  StrCpy $R0 $INSTDIR
+  StrCpy $R1 "$WINDIR"
+  Call un.PathIsUnder
+  ${If} $R2 == 1
+    Return
+  ${EndIf}
+  ReadEnvStr $R1 "PROGRAMDATA"
+  ${If} $R1 != ""
+    StrCpy $R0 $INSTDIR
+    Call un.PathIsUnder
+  ${EndIf}
+FunctionEnd
+
+Function un.CheckDirWritable
+  ; -> $R2 = 1 writable / 0 not writable; a missing $INSTDIR gives no signal (treated as 1)
+  StrCpy $R2 1
+  ${IfNot} ${FileExists} "$INSTDIR\*.*"
+    Return
+  ${EndIf}
+  System::Call 'kernel32::GetTickCount() i .r0'
+  StrCpy $R3 "$INSTDIR\.nm-un-w-$0.tmp"
+  Delete "$R3"
+  FileOpen $9 "$R3" w
+  ${If} $9 == ""
+    StrCpy $R2 0
+    Return
+  ${EndIf}
+  FileWrite $9 "w"
+  FileClose $9
+  Delete "$R3"
+FunctionEnd
+
+Function un.ComputeElevateFlags
+  StrCpy $EvUseHklm $UseHklm
+  StrCpy $EvIsElevated $IsElevated
+  StrCpy $EvSandbox $Sandbox
+  StrCpy $EvChild $ElevatedChild
+  StrCpy $EvDirWritable 1
+  ${If} $Sandbox == 0
+  ${AndIf} $ElevatedChild == 0
+  ${AndIf} $IsElevated == 0
+  ${AndIf} $UseHklm == 0
+    Call un.IsSystemInstallDir
+    ${If} $R2 == 1
+      Call un.CheckDirWritable
+      StrCpy $EvDirWritable $R2
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function un.BuildElevateParams
+  ; Builds the elevated-child command line.
+  ; Output: $R2 = parameter string, $R3 = exit-code file path (silent mode only).
+  ; Clobbers $R1..$R9. Never rewrites sandbox keys to production keys.
+  StrCpy $R2 ""
+  StrCpy $R3 ""
+  StrCpy $R4 "/CURRENTUSER"
+  ${If} $ModeExplicit == 2
+    StrCpy $R4 "/ALLUSERS"
+  ${ElseIf} $ModeExplicit == 1
+    StrCpy $R4 "/CURRENTUSER"
+  ${ElseIf} $UseHklm == 1
+    StrCpy $R4 "/ALLUSERS"
+  ${EndIf}
+  StrCpy $R2 "$R4 /ELEVATEDCHILD"
+  ${If} ${Silent}
+    System::Call 'kernel32::GetTickCount() i .R5'
+    System::Call 'kernel32::GetCurrentProcessId() i .R6'
+    StrCpy $R3 "$TEMP\netmusic-un-elev-$R5-$R6.txt"
+    StrCpy $R2 "$R2 /S /EXITCODEFILE=$\"$R3$\""
+  ${EndIf}
+  ${If} $Sandbox == 1
+    StrCpy $R2 "$R2 /UNINSTALLSUBKEY=$CurrentName"
+    ${If} $PrevSubKeyArg != ""
+      StrCpy $R2 "$R2 /PREVSUBKEY=$PrevSubKeyArg"
+    ${EndIf}
+    ${If} $FlRegKeyArg != ""
+      StrCpy $R2 "$R2 /FLREGKEY=$FlRegKeyArg"
+    ${EndIf}
+  ${EndIf}
+  ${If} $LogPath != ""
+    ; skip a log path that could break the parameter quoting
+    StrCpy $R9 $R2
+    StrCpy $R0 $LogPath
+    StrCpy $R1 $\"
+    Call un.StrContains
+    StrCpy $R8 $R2
+    StrCpy $R2 $R9
+    ${If} $R8 == 0
+      StrCpy $R2 "$R2 /LOG=$\"$LogPath$\""
+    ${EndIf}
+  ${EndIf}
+  ${If} $WaitPid != ""
+    StrCpy $R2 "$R2 /WAIT_PID=$WaitPid"
+  ${EndIf}
+FunctionEnd
+
+Function un.DoElevateAndQuit
+  ; Re-launch the on-disk Uninstall.exe elevated. The running process may be the NSIS
+  ; self-copy under $TEMP, which disappears when this parent exits, so prefer the real
+  ; uninstaller path and fall back to $EXEPATH only when it is gone.
+  StrCpy $UnElevExe "$INSTDIR\Uninstall.exe"
+  ${IfNot} ${FileExists} "$UnElevExe"
+    StrCpy $UnElevExe "$EXEPATH"
+  ${EndIf}
+  Call un.BuildElevateParams
+  StrCpy $UnElevParams $R2
+  StrCpy $UnElevRc $R3
+  ${If} ${Silent}
+    StrCpy $0 "event=un-elev silent=1 exe=$UnElevExe"
+  ${Else}
+    StrCpy $0 "event=un-elev silent=0 exe=$UnElevExe"
+  ${EndIf}
+  Call un.LogLine
+  ${If} ${Silent}
+    ; silent: launch the elevated child and mirror its real exit code via the file
+    Delete "$UnElevRc"
+    System::Call 'shell32::ShellExecuteW(p 0, w "runas", w "$UnElevExe", w "$UnElevParams", p 0, i 1) p .R5'
+    ${If} $R5 <= 32
+      Delete "$UnElevRc"
+      SetErrorLevel 1223
+      Quit
+    ${EndIf}
+    StrCpy $R6 0
+    ${Do}
+      Sleep 300
+      ${If} ${FileExists} "$UnElevRc"
+        FileOpen $9 "$UnElevRc" r
+        FileRead $9 $R7
+        FileClose $9
+        ${If} $R7 != ""
+          ${ExitDo}
+        ${EndIf}
+      ${EndIf}
+      IntOp $R6 $R6 + 1
+      ${If} $R6 > 2000
+        Delete "$UnElevRc"
+        SetErrorLevel 1460
+        Quit
+      ${EndIf}
+    ${Loop}
+    Delete "$UnElevRc"
+    IntOp $R8 $R7 + 0
+    SetErrorLevel $R8
+    Quit
+  ${EndIf}
+  ; GUI handoff: exit 0 once the elevated uninstall window has been launched; the
+  ; user finishes the confirmation in that window (UAC cancel / failure -> 1223)
+  System::Call 'shell32::ShellExecuteW(p 0, w "runas", w "$UnElevExe", w "$UnElevParams", p 0, i 1) p .R5'
+  ${If} $R5 <= 32
+    SetErrorLevel 1223
+    Quit
+  ${EndIf}
+  SetErrorLevel 0
+  Quit
+FunctionEnd
+
+Function un.DoElevationDryRun
+  ; sandbox-only: simulate flags from /UESIM=<comma list>, run the real EvalElevate and
+  ; BuildElevateParams, write should/params/mode to /UELEVDRY=<file> and quit.
+  ; Never launches anything and never touches the registry or the filesystem tree.
+  StrCpy $UseHklm 0
+  StrCpy $InstallMode 0
+  ${If} $ModeExplicit == 2
+    StrCpy $UseHklm 1
+    StrCpy $InstallMode 1
+  ${EndIf}
+  StrCpy $EvUseHklm $UseHklm
+  StrCpy $EvIsElevated 0
+  StrCpy $EvSandbox 0
+  StrCpy $EvChild $ElevatedChild
+  StrCpy $EvDirWritable 1
+  StrCpy $R0 $SimFlags
+  ${Do}
+    ${If} $R0 == ""
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $R1 ""
+    ${Do}
+      StrCpy $R3 $R0 1
+      ${If} $R3 == ""
+      ${OrIf} $R3 == ","
+        ${ExitDo}
+      ${EndIf}
+      StrCpy $R1 $R1$R3
+      StrCpy $R0 $R0 "" 1
+    ${Loop}
+    StrCpy $R3 $R0 1
+    ${If} $R3 == ","
+      StrCpy $R0 $R0 "" 1
+    ${EndIf}
+    ${If} $R1 == "hklm"
+      StrCpy $EvUseHklm 1
+      StrCpy $UseHklm 1
+      StrCpy $InstallMode 1
+    ${ElseIf} $R1 == "admin"
+      StrCpy $EvIsElevated 1
+    ${ElseIf} $R1 == "sandbox"
+      StrCpy $EvSandbox 1
+    ${ElseIf} $R1 == "child"
+      StrCpy $EvChild 1
+    ${ElseIf} $R1 == "dirro"
+      StrCpy $EvDirWritable 0
+    ${EndIf}
+  ${Loop}
+  Call un.EvalElevate
+  StrCpy $UnShouldElev $R2
+  Call un.BuildElevateParams
+  StrCpy $UnElevParams $R2
+  FileOpen $9 "$DryRunFile" w
+  ${If} $9 == ""
+    SetErrorLevel 87
+    Quit
+  ${EndIf}
+  FileWrite $9 "should=$UnShouldElev$\r$\n"
+  FileWrite $9 "params=$UnElevParams$\r$\n"
+  StrCpy $R1 "CURRENTUSER"
+  ${If} $UseHklm == 1
+    StrCpy $R1 "ALLUSERS"
+  ${EndIf}
+  FileWrite $9 "mode=$R1$\r$\n"
+  FileClose $9
+  SetErrorLevel 0
+  Quit
+FunctionEnd
+
+Function un.CleanShortcut
+  ; Remove only the exact uninstall shortcut this install recorded (fixed file name
+  ; suffix) and then remove the dedicated Netmusic folder only when it is empty
+  ; (non-recursive RMDir: never touches other Start Menu entries).
+  ${If} $SmPath == ""
+    Return
+  ${EndIf}
+  StrCpy $R8 "\卸载 Netmusic VST3.lnk"
+  StrLen $R9 $R8
+  StrLen $R1 $SmPath
+  ${If} $R1 <= $R9
+    StrCpy $0 "event=shortcut cleanup skipped reason=path"
+    Call un.LogLine
+    Return
+  ${EndIf}
+  IntOp $R7 $R9 * -1
+  StrCpy $R2 $SmPath "" $R7
+  ${If} $R2 != $R8
+    StrCpy $0 "event=shortcut cleanup skipped reason=suffix"
+    Call un.LogLine
+    Return
+  ${EndIf}
+  ${IfNot} ${FileExists} "$SmPath"
+    StrCpy $0 "event=shortcut cleanup absent"
+    Call un.LogLine
+    Return
+  ${EndIf}
+  Delete "$SmPath"
+  ${If} ${FileExists} "$SmPath"
+    StrCpy $0 "event=shortcut cleanup failed path=$SmPath"
+    Call un.LogLine
+    Return
+  ${EndIf}
+  IntOp $R5 $R1 - $R9
+  StrCpy $R6 $SmPath $R5
+  StrCpy $R8 "\Netmusic"
+  StrLen $R9 $R8
+  StrLen $R1 $R6
+  ${If} $R1 > $R9
+    IntOp $R7 $R9 * -1
+    StrCpy $R2 $R6 "" $R7
+    ${If} $R2 == $R8
+      RMDir "$R6"
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 "event=shortcut removed path=$SmPath"
+  Call un.LogLine
+FunctionEnd
+
+Function un.CleanUserDataDir
+  ; Optional "also remove personal settings and cache" (default OFF). Only the four
+  ; documented items are removed and the data directory itself is only removed
+  ; non-recursively when empty, so user files placed there survive.
+  StrCpy $CleanDataDone 0
+  ${If} $CleanUserData != 1
+    Return
+  ${EndIf}
+  StrCpy $DataDirClean ""
+  ${If} $Sandbox == 1
+    ; sandbox: only the recorded / command-line test directory, never the real one
+    ${If} $DataDirMeta != ""
+    ${AndIf} $DataDirArg != ""
+      StrCpy $R0 $DataDirArg
+      Call un.NormalizeDir
+      StrCpy $R5 $R2
+      ${If} $R5 != $DataDirMeta
+        StrCpy $0 "event=data-clean skipped reason=datadir-mismatch"
+        Call un.LogLine
+        Return
+      ${EndIf}
+    ${EndIf}
+    ${If} $DataDirMeta != ""
+      StrCpy $DataDirClean $DataDirMeta
+    ${ElseIf} $DataDirArg != ""
+      StrCpy $R0 $DataDirArg
+      Call un.NormalizeDir
+      StrCpy $DataDirClean $R2
+    ${EndIf}
+  ${Else}
+    StrCpy $DataDirClean "$LOCALAPPDATA\NetmusicVST"
+  ${EndIf}
+  ${If} $DataDirClean == ""
+    Return
+  ${EndIf}
+  StrCpy $R0 $DataDirClean
+  Call un.NormalizeDir
+  StrCpy $DataDirClean $R2
+  StrCpy $R0 $DataDirClean
+  Call un.IsDriveRoot
+  ${If} $R2 == 1
+    StrCpy $0 "event=data-clean skipped reason=drive-root"
+    Call un.LogLine
+    Return
+  ${EndIf}
+  ${If} $Sandbox == 1
+    ; hard guards: never the real data dir, never inside it, never its parent
+    StrCpy $R0 $DataDirClean
+    StrCpy $R1 "$LOCALAPPDATA\NetmusicVST"
+    Call un.PathIsUnder
+    ${If} $R2 == 1
+      StrCpy $0 "event=data-clean skipped reason=real-data-dir"
+      Call un.LogLine
+      Return
+    ${EndIf}
+    StrCpy $R0 "$LOCALAPPDATA\NetmusicVST"
+    StrCpy $R1 $DataDirClean
+    Call un.PathIsUnder
+    ${If} $R2 == 1
+      StrCpy $0 "event=data-clean skipped reason=real-data-parent"
+      Call un.LogLine
+      Return
+    ${EndIf}
+  ${EndIf}
+  StrCpy $R8 $DataDirClean
+  StrCpy $R0 "$LOCALAPPDATA"
+  Call un.NormalizeDir
+  ${If} $R8 == $R2
+    Return
+  ${EndIf}
+  StrCpy $R0 "$TEMP"
+  Call un.NormalizeDir
+  ${If} $R8 == $R2
+    Return
+  ${EndIf}
+  ReadEnvStr $R1 "USERPROFILE"
+  ${If} $R1 != ""
+    StrCpy $R0 $R1
+    Call un.NormalizeDir
+    ${If} $R8 == $R2
+      Return
+    ${EndIf}
+  ${EndIf}
+  ; only the documented fixed items; the root itself is removed non-recursively
+  Delete "$DataDirClean\config.json"
+  Delete "$DataDirClean\config.json.corrupt-*"
+  RMDir /r "$DataDirClean\cache"
+  RMDir /r "$DataDirClean\logs"
+  RMDir /r "$DataDirClean\updates"
+  RMDir "$DataDirClean"
+  StrCpy $CleanDataDone 1
+  ${If} ${FileExists} "$DataDirClean\config.json"
+    StrCpy $CleanDataDone 0
+  ${EndIf}
+  ${If} ${FileExists} "$DataDirClean\cache\*.*"
+    StrCpy $CleanDataDone 0
+  ${EndIf}
+  ${If} ${FileExists} "$DataDirClean\logs\*.*"
+    StrCpy $CleanDataDone 0
+  ${EndIf}
+  ${If} ${FileExists} "$DataDirClean\updates\*.*"
+    StrCpy $CleanDataDone 0
+  ${EndIf}
+  StrCpy $0 "event=data-clean dir=$DataDirClean done=$CleanDataDone"
+  Call un.LogLine
+FunctionEnd
+
+Function un.CheckPluginLocked
+  ; -> $R2 = 1 when the installed plugin DLL exists and cannot be opened exclusively
+  ; (a running FL Studio holding the plugin keeps the file open with sharing enabled,
+  ; so an exclusive open fails). Nothing is ever killed or modified.
+  StrCpy $R2 0
+  StrCpy $R3 "$INSTDIR\Netmusic.vst3\Contents\x86_64-win\Netmusic.vst3"
+  ${IfNot} ${FileExists} "$R3"
+    Return
+  ${EndIf}
+  System::Call 'kernel32::CreateFileW(w "$R3", i 0x80000000, i 0, p 0, i 3, i 0x80, p 0) p .R4'
+  ${If} $R4 < 1
+    StrCpy $R2 1
+  ${Else}
+    System::Call 'kernel32::CloseHandle(p $R4)'
+  ${EndIf}
+FunctionEnd
+
+Function un.UpdateCheckBox
+  ; $R0 = box outer, $R1 = inner, $R2 = value 0/1
+  ${If} $R0 == ""
+    Return
+  ${EndIf}
+  ${If} $R2 == 1
+    SetCtlColors $R0 ${C_ACCENT} ${C_ACCENT}
+    SetCtlColors $R1 ${C_WHITE} ${C_ACCENT}
+    ${NSD_SetText} $R1 "✓"
+  ${Else}
+    SetCtlColors $R0 ${C_STRONG} ${C_STRONG}
+    SetCtlColors $R1 ${C_WHITE} ${C_GROOVE}
+    ${NSD_SetText} $R1 ""
+  ${EndIf}
+  System::Call 'user32::InvalidateRect(p $R0, p 0, i 1)'
+  System::Call 'user32::UpdateWindow(p $R0)'
+  System::Call 'user32::InvalidateRect(p $R1, p 0, i 1)'
+  System::Call 'user32::UpdateWindow(p $R1)'
+FunctionEnd
+
+Function un.ShowLockNote
+  ; $R0 = 1 show the host/file lock warning, 0 clear it
+  ${If} $U1LockNote == ""
+    Return
+  ${EndIf}
+  ${If} $R0 == 1
+    ${NSD_SetText} $U1LockNote "检测到 FL Studio 正在运行或插件文件被占用。请先保存工程并关闭 FL Studio 后重试（本程序不会强制结束 FL）。"
+  ${Else}
+    ${NSD_SetText} $U1LockNote ""
+  ${EndIf}
+  System::Call 'user32::InvalidateRect(p $U1LockNote, p 0, i 1)'
+  System::Call 'user32::UpdateWindow(p $U1LockNote)'
+FunctionEnd
+
+Function un.TryStartUninstall
+  ${If} $TransLock == 1
+    Return
+  ${EndIf}
+  Call un.CheckPluginLocked
+  ${If} $R2 == 1
+    StrCpy $R0 1
+    Call un.ShowLockNote
+    StrCpy $0 "event=uninstall-blocked reason=file-locked"
+    Call un.LogLine
+    Return
+  ${EndIf}
+  StrCpy $R0 0
+  Call un.ShowLockNote
+  SendMessage $HWNDPARENT ${WM_COMMAND} 1 0
+FunctionEnd
+
+Function un.OnU1Confirm
+  Pop $0
+  Call un.TryStartUninstall
+FunctionEnd
+
+Function un.OnU1Recheck
+  Pop $0
+  ${If} $TransLock == 1
+    Return
+  ${EndIf}
+  Call un.CheckPluginLocked
+  ${If} $R2 == 1
+    StrCpy $R0 1
+    Call un.ShowLockNote
+    StrCpy $0 "event=uninstall-recheck locked=1"
+    Call un.LogLine
+    Return
+  ${EndIf}
+  StrCpy $R0 0
+  Call un.ShowLockNote
+  StrCpy $0 "event=uninstall-recheck locked=0"
+  Call un.LogLine
+  SendMessage $HWNDPARENT ${WM_COMMAND} 1 0
+FunctionEnd
+
+Function un.OnToggleCleanUserData
+  Pop $0
+  ${If} $CleanUserData == 1
+    StrCpy $CleanUserData 0
+  ${Else}
+    StrCpy $CleanUserData 1
+  ${EndIf}
+  StrCpy $R0 $UnCkBox
+  StrCpy $R1 $UnCkIn
+  StrCpy $R2 $CleanUserData
+  Call un.UpdateCheckBox
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
@@ -4116,7 +5158,9 @@ Function un.DoFlRollback
 FunctionEnd
 
 Function un.DoUninstall
-  StrCpy $0 "event=uninstall-start dir=$INSTDIR"
+  StrCpy $FinalExitCode 0
+  StrCpy $CleanDataDone 0
+  StrCpy $0 "event=uninstall-start dir=$INSTDIR clean=$CleanUserData"
   Call un.LogLine
   StrCpy $0 10
   StrCpy $1 "回滚 FL Studio 搜索路径…"
@@ -4128,7 +5172,7 @@ Function un.DoUninstall
   !insertmacro UNINSTALL_DELETE_BODY
   !insertmacro PRE_CLEANUP_BODY
   Delete "$INSTDIR\Uninstall.exe"
-  StrCpy $0 70
+  StrCpy $0 60
   StrCpy $1 "清理已空的目录…"
   Call un.UiSetUnProgress
   RMDir "$INSTDIR\Netmusic.vst3\Contents\Resources\licenses"
@@ -4137,15 +5181,43 @@ Function un.DoUninstall
   RMDir "$INSTDIR\Netmusic.vst3\Contents"
   RMDir "$INSTDIR\Netmusic.vst3"
   RMDir "$INSTDIR"
-  StrCpy $0 90
+  StrCpy $0 74
+  StrCpy $1 "清理开始菜单卸载入口…"
+  Call un.UiSetUnProgress
+  Call un.CleanShortcut
+  ${If} $CleanUserData == 1
+    StrCpy $0 84
+    StrCpy $1 "清理个人设置与本地缓存…"
+    Call un.UiSetUnProgress
+    Call un.CleanUserDataDir
+  ${EndIf}
+  StrCpy $0 92
   StrCpy $1 "删除卸载注册项…"
   Call un.UiSetUnProgress
   !insertmacro DELETE_UNINSTALL_KEY
+  ; honest result code: 5 when the plugin payload or the uninstall key survived
+  StrCpy $FinalExitCode 0
+  ${If} ${FileExists} "$INSTDIR\Netmusic.vst3\Contents\x86_64-win\Netmusic.vst3"
+    StrCpy $FinalExitCode 5
+  ${EndIf}
+  StrCpy $R0 ""
+  ClearErrors
+  ${If} $UseHklm == 1
+    ReadRegStr $R0 HKLM "$UninstallKey" "DisplayName"
+  ${Else}
+    ReadRegStr $R0 HKCU "$UninstallKey" "DisplayName"
+  ${EndIf}
+  ${If} $R0 != ""
+    StrCpy $FinalExitCode 5
+  ${EndIf}
   StrCpy $0 100
   StrCpy $1 "卸载完成"
   Call un.UiSetUnProgress
-  StrCpy $0 "event=uninstall-done dir=$INSTDIR"
+  StrCpy $0 "event=uninstall-done dir=$INSTDIR rc=$FinalExitCode clean=$CleanDataDone"
   Call un.LogLine
+  ${If} $ElevatedChild == 1
+    Call un.WriteExitCodeFile
+  ${EndIf}
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
@@ -4157,6 +5229,13 @@ Function un.U1Create
   StrCpy $RailActive 1
   StrCpy $HPage ""
   StrCpy $U1Confirm ""
+  StrCpy $U1LockNote ""
+  StrCpy $U1RetryOut ""
+  StrCpy $U1RetryIn ""
+  StrCpy $UnCkBox ""
+  StrCpy $UnCkIn ""
+  StrCpy $UnCkText ""
+  StrCpy $UnCkRow ""
   StrCpy $ModeTag ""
   nsDialogs::Create 1018
   Pop $HPage
@@ -4185,13 +5264,38 @@ Function un.U1Create
 !insertmacro MKTEXT 360 181 423 18 ${STY_LCRP} "$INSTDIR" $U1Dir $FntCns11 ${C_TEXT} ${C_CARD}
   !insertmacro MKTEXT 216 216 120 18 ${STY_LM} "数据保留" $0 $FntSmall ${C_SUB} ${C_CARD}
   !insertmacro MKTEXT 216 241 564 30 ${STY_L} "您的设置、网易云登录状态（config.json）、缓存（cache）、日志（logs）与更新下载缓存（updates）都保存在 %LOCALAPPDATA%\NetmusicVST，卸载不会删除它们；安装目录中您自己添加的文件与子目录也会保留。" $U1Note $FntSmall11 ${C_SUB} ${C_CARD}
-  !insertmacro MKFOOT "卸载只删除本安装写入的文件，不会删除用户数据目录。" $FootNote
+  ; --- optional "also remove personal settings and cache" row (default OFF) ---
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 292 594 40 "" $UnCkRow
+  SetCtlColors $UnCkRow ${C_LINE} ${C_LINE}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 293 592 38 "" $0
+  SetCtlColors $0 ${C_TEXT} ${C_CARD}
+  !insertmacro MKCHECK 216 305 "同时删除个人设置、登录状态与本地缓存（默认保留）" 540 $UnCkBox $UnCkIn $UnCkText $FntBold12
+  ${NSD_OnClick} $UnCkRow un.OnToggleCleanUserData
+  ${NSD_OnClick} $UnCkBox un.OnToggleCleanUserData
+  ${NSD_OnClick} $UnCkIn un.OnToggleCleanUserData
+  ${NSD_OnClick} $UnCkText un.OnToggleCleanUserData
+  StrCpy $R0 $UnCkBox
+  StrCpy $R1 $UnCkIn
+  StrCpy $R2 $CleanUserData
+  Call un.UpdateCheckBox
+  !insertmacro MKTEXT 216 338 564 17 ${STY_LM} "勾选后将删除数据目录中的 config.json（含明文登录 Cookie）、cache、logs 与 updates；不勾选则完整保留。" $0 $FntSmall11 ${C_SUB} ${C_BG}
+  ; --- host / file lock warning (empty unless FL Studio holds the plugin DLL) ---
+  !insertmacro MKTEXT 216 360 564 34 ${STY_L} "" $U1LockNote $FntSmall ${C_WARN} ${C_BG}
+  !insertmacro MKSECBTN 216 398 92 26 "重新检测" $U1RetryOut $U1RetryIn $FntBtn12S
+  ${NSD_OnClick} $U1RetryOut un.OnU1Recheck
+  ${NSD_OnClick} $U1RetryIn un.OnU1Recheck
+  !insertmacro MKFOOT "卸载只删除本安装写入的文件，不会删除用户数据目录（除非勾选上方清理选项）。" $FootNote
   !insertmacro MKSECBTN 619 455 66 33 "取消" $U1CancelOut $U1CancelIn $FntBtn12S
   ${NSD_OnClick} $U1CancelOut un.OnU1Cancel
   ${NSD_OnClick} $U1CancelIn un.OnU1Cancel
   !insertmacro MKPRIBTN 693 455 104 33 "确认卸载" $U1Confirm $FntBtn12B
   ${NSD_OnClick} $U1Confirm un.OnU1Confirm
   !insertmacro MKDRAG "un."
+  Call un.CheckPluginLocked
+  ${If} $R2 == 1
+    StrCpy $R0 1
+    Call un.ShowLockNote
+  ${EndIf}
   Call un.FixZOrder
   Call un.TransStart
   nsDialogs::Show
@@ -4203,20 +5307,15 @@ Function un.U1Leave
   !insertmacro CLRPRIBTN
 FunctionEnd
 
-Function un.OnU1Confirm
-  Pop $0
-  ; ignore clicks while the page-entry slide is still running (prevents double-jump)
-  ${If} $TransLock == 1
-    Return
-  ${EndIf}
-  SendMessage $HWNDPARENT ${WM_COMMAND} 1 0
-FunctionEnd
-
 Function un.OnU1Cancel
   Pop $0
   StrCpy $0 "event=uninstall-cancelled"
   Call un.LogLine
   SetErrorLevel 1223
+  ${If} $ElevatedChild == 1
+    StrCpy $FinalExitCode 1223
+    Call un.WriteExitCodeFile
+  ${EndIf}
   SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
 FunctionEnd
 
@@ -4297,6 +5396,31 @@ Function un.U3Create
   StrCpy $HPage ""
   StrCpy $U3Finish ""
   StrCpy $ModeTag ""
+  StrCpy $U3Status "DONE"
+  StrCpy $U3Head "卸载完成"
+  StrCpy $U3SubText "已移除 Netmusic VST3 的程序文件，并回滚本安装登记的 FL Studio 搜索路径；卸载项已从系统中移除。"
+  StrCpy $U3CardKey "已保留的数据"
+  StrCpy $U3CardValText "%LOCALAPPDATA%\NetmusicVST"
+  StrCpy $U3CardBody "config.json（含网易云登录状态）、cache、logs 与 updates 下载缓存，以及安装目录中您自己添加的文件均保留。"
+  StrCpy $U3FootText "如需彻底清理，可在确认不再需要后手动删除 %LOCALAPPDATA%\NetmusicVST。"
+  ${If} $FinalExitCode != 0
+    StrCpy $U3Status "ERROR"
+    StrCpy $U3Head "卸载未完成"
+    StrCpy $U3SubText "部分文件未能移除：请关闭占用文件的程序（例如 FL Studio）后重试，或手动删除残留文件。"
+    StrCpy $U3CardKey "残留位置"
+    StrCpy $U3CardValText "$INSTDIR"
+    StrCpy $U3CardBody "未能移除的安装文件仍位于上方目录（例如插件主文件被占用）。请先保存工程并退出 FL Studio，再重新运行卸载程序或手动删除该目录中的残留文件。"
+    StrCpy $U3FootText "本程序不会强制结束 FL Studio；请先保存工程并退出后重试。"
+  ${ElseIf} $CleanDataDone == 1
+    StrCpy $U3CardKey "已清理的个人数据"
+    ${If} $Sandbox == 1
+      StrCpy $U3CardValText "$DataDirClean"
+    ${Else}
+      StrCpy $U3CardValText "%LOCALAPPDATA%\NetmusicVST"
+    ${EndIf}
+    StrCpy $U3CardBody "已按你的勾选删除 config.json（含网易云登录状态）、cache、logs 与 updates；安装目录中你自行添加的文件仍保留，数据目录中的其它自有文件也未被删除。"
+    StrCpy $U3FootText "登录状态与本地缓存已按勾选清除；如需使用请重新登录。"
+  ${EndIf}
   nsDialogs::Create 1018
   Pop $HPage
   ${If} $HPage == error
@@ -4312,21 +5436,26 @@ Function un.U3Create
   ${EndIf}
   !insertmacro MKKICK "UNINSTALL // DONE"
   !insertmacro MKMODETAG
-  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 93 6 6 "" $0
-  SetCtlColors $0 ${C_OK} ${C_OK}
-  !insertmacro MKTEXT 217 88 120 17 ${STY_LM} "DONE" $0 $FntCns11B ${C_OK} ${C_BG}
-  !insertmacro MKTEXT 203 112 594 25 ${STY_L} "卸载完成" $U3Title $FntH18 ${C_TEXT} ${C_BG}
-  !insertmacro MKTEXT 203 140 594 18 ${STY_L} "已移除 Netmusic VST3 的程序文件，并回滚本安装登记的 FL Studio 搜索路径；卸载项已从系统中移除。" $U3Sub $FntSmall ${C_SUB} ${C_BG}
+  !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 93 6 6 "" $U3Led
+  SetCtlColors $U3Led ${C_OK} ${C_OK}
+  !insertmacro MKTEXT 217 88 120 17 ${STY_LM} "DONE" $U3StatusCtl $FntCns11B ${C_OK} ${C_BG}
+  ${If} $FinalExitCode != 0
+    SetCtlColors $U3Led ${C_ERR} ${C_ERR}
+    SetCtlColors $U3StatusCtl ${C_ERR} ${C_ERR}
+    ${NSD_SetText} $U3StatusCtl "ERROR"
+  ${EndIf}
+  !insertmacro MKTEXT 203 112 594 25 ${STY_L} "$U3Head" $U3Title $FntH18 ${C_TEXT} ${C_BG}
+  !insertmacro MKTEXT 203 140 594 18 ${STY_L} "$U3SubText" $U3Sub $FntSmall ${C_SUB} ${C_BG}
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 203 172 594 106 "" $0
   SetCtlColors $0 ${C_LINE} ${C_LINE}
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 173 592 104 "" $0
   SetCtlColors $0 ${C_TEXT} ${C_CARD}
   !insertmacro DipCreate ${STY_L} ${EX_NONE} 204 207 592 1 "" $0
   SetCtlColors $0 ${C_LINE2} ${C_LINE2}
-  !insertmacro MKTEXT 216 181 140 18 ${STY_LM} "已保留的数据" $0 $FntSmall ${C_SUB} ${C_CARD}
-!insertmacro MKTEXT 360 181 423 18 ${STY_LCRP} "%LOCALAPPDATA%\NetmusicVST" $0 $FntCns11 ${C_TEXT} ${C_CARD}
-  !insertmacro MKTEXT 216 216 564 50 ${STY_L} "config.json（含网易云登录状态）、cache、logs 与 updates 下载缓存，以及安装目录中您自己添加的文件均保留。" $0 $FntSmall11 ${C_SUB} ${C_CARD}
-  !insertmacro MKFOOT "如需彻底清理，可在确认不再需要后手动删除 %LOCALAPPDATA%\NetmusicVST。" $FootNote
+  !insertmacro MKTEXT 216 181 140 18 ${STY_LM} "$U3CardKey" $0 $FntSmall ${C_SUB} ${C_CARD}
+!insertmacro MKTEXT 360 181 423 18 ${STY_LCRP} "$U3CardValText" $0 $FntCns11 ${C_TEXT} ${C_CARD}
+  !insertmacro MKTEXT 216 216 564 50 ${STY_L} "$U3CardBody" $0 $FntSmall11 ${C_SUB} ${C_CARD}
+  !insertmacro MKFOOT "$U3FootText" $FootNote
   !insertmacro MKPRIBTN 693 455 104 33 "完成" $U3Finish $FntBtn12B
   ${NSD_OnClick} $U3Finish un.OnU3Finish
   !insertmacro MKDRAG "un."
@@ -4347,6 +5476,14 @@ Function un.OnU3Finish
   ${If} $TransLock == 1
     Return
   ${EndIf}
+  ${If} $FinalExitCode != 0
+    SetErrorLevel $FinalExitCode
+  ${Else}
+    SetErrorLevel 0
+  ${EndIf}
+  ${If} $ElevatedChild == 1
+    Call un.WriteExitCodeFile
+  ${EndIf}
   SendMessage $HWNDPARENT ${WM_COMMAND} 1 0
 FunctionEnd
 
@@ -4359,8 +5496,21 @@ Function un.OnTbClose
     StrCpy $0 "event=uninstall-cancelled"
     Call un.LogLine
     SetErrorLevel 1223
+    ${If} $ElevatedChild == 1
+      StrCpy $FinalExitCode 1223
+      Call un.WriteExitCodeFile
+    ${EndIf}
     SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
     Return
+  ${EndIf}
+  ; page 03: closing via the top-bar X exits 0 on success, mirrors a failure code otherwise
+  ${If} $FinalExitCode != 0
+    SetErrorLevel $FinalExitCode
+  ${Else}
+    SetErrorLevel 0
+  ${EndIf}
+  ${If} $ElevatedChild == 1
+    Call un.WriteExitCodeFile
   ${EndIf}
   SendMessage $HWNDPARENT ${WM_CLOSE} 0 0
 FunctionEnd
@@ -4387,5 +5537,13 @@ FunctionEnd
 Section "Uninstall"
   ${If} ${Silent}
     Call un.DoUninstall
+    ${If} $ElevatedChild == 1
+      Call un.WriteExitCodeFile
+    ${EndIf}
+    SetErrorLevel $FinalExitCode
+  ${Else}
+    ${If} $ElevatedChild == 1
+      Call un.WriteExitCodeFile
+    ${EndIf}
   ${EndIf}
 SectionEnd

@@ -27,7 +27,7 @@
 - `Netmusic.vst3\Contents\Resources\`：本地分析模型（`beat_this_small0.onnx`、`drone-v2.onnx` 等）。安装器会自动放好，**没有单独的模型目录选项或额外确认步骤**；插件启动后自动从 bundle 内的 `Contents\Resources\` 加载模型（不再有外置的 `model` 目录）。
 - `Netmusic.vst3\Contents\Resources\licenses\`：第三方许可与来源原文。
 - `INSTALL.md`：本说明。
-- `Uninstall.exe`：**NSIS 生成的卸载程序**；安装时还会在 Windows「设置 → 应用 → 安装的应用」（控制面板「程序和功能」）登记卸载项 `Netmusic VST3 插件`。
+- `Uninstall.exe`：**NSIS 生成的卸载程序**；安装时还会在 Windows「设置 → 应用 → 安装的应用」（控制面板「程序和功能」/「应用和功能」）登记卸载项 `Netmusic VST3 插件`，并在开始菜单创建 `Netmusic\卸载 Netmusic VST3.lnk` 卸载快捷方式（可用 `/NOSHORTCUTS=1` 关闭）。
 
 ## 系统要求
 - Windows 10 及以上 x64（FL Studio 25/26 等 VST3 宿主）。
@@ -89,12 +89,45 @@
 - 插件内自动更新面向公开 `public` 安装包；仅限非商业研究的受限包请手动下载并核对 `.sha256`。
 - 卸载不会删除 `<数据目录>\updates\` 下载缓存，可手动清理。
 
-## 卸载
-- 优先在 Windows「应用和功能」卸载列表（设置 → 应用 → 安装的应用，或控制面板「程序和功能」）里找到 `Netmusic VST3 插件`，点卸载。
-- 也可运行 `<安装目录>\Uninstall.exe`，或静默卸载：
-  `"<InstallDir>\Uninstall.exe" /S`
-  或 `"<InstallDir>\Uninstall.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`（卸载器与安装器相同，兼容 `/CURRENTUSER` 与静默参数）。
-- 卸载由 NSIS 卸载器完成：只移除安装时写入的文件，**不会删除你后来放进安装目录的自有文件**（包括你自己放进 `Contents\Resources` 的模型），也**不会删除 `%LOCALAPPDATA%\NetmusicVST`** 中的配置（含明文登录态）、缓存与 `updates\` 下载缓存。如需清理登录态与缓存，可手动删除该数据目录，或在插件设置抽屉中点「清理缓存」。
+## 卸载（三种方式任选其一）
+卸载程序是安装目录下的 `Uninstall.exe`（NSIS 卸载器，暗色三页界面：确认卸载 → 正在移除 → 卸载完成）。系统卸载项显示名固定为 `Netmusic VST3 插件`（卸载子键 `Netmusic.VST3.G1oow`，当前用户安装写 HKCU、为所有用户安装写 HKLM）。
+
+### 方式 1：Windows 系统卸载项（推荐）
+- 打开 Windows「设置 → 应用 → 安装的应用」（或控制面板「程序和功能」/「应用和功能」），找到 `Netmusic VST3 插件` → 点卸载。
+- 为所有用户安装的版本会自动请求管理员权限（UAC）；在 UAC 提示里点取消会以非零退出码（`1223`）结束，不删除任何文件。
+- 该卸载项同时提供 `UninstallString`（`"<安装目录>\Uninstall.exe" /CURRENTUSER` 或 `/ALLUSERS`）与 `QuietUninstallString`（同值加 `/S`），均不含任何测试用沙箱参数。
+
+### 方式 2：开始菜单「卸载 Netmusic VST3」快捷方式
+- 安装器默认在开始菜单程序目录下创建 `Netmusic\卸载 Netmusic VST3.lnk`（当前用户安装在用户开始菜单、为所有用户安装在公共开始菜单），指向 `<安装目录>\Uninstall.exe` 并带上正确的 `/CURRENTUSER` 或 `/ALLUSERS` 参数。
+- 不需要该快捷方式时，可在安装时加 `/NOSHORTCUTS=1` 关闭创建；卸载器只删除自己创建的快捷方式，并只在 `Netmusic` 子目录已空时移除该子目录，绝不触碰开始菜单里的其它程序。
+- 也可直接双击 `<安装目录>\Uninstall.exe` 打开图形三页卸载向导：`01 确认卸载` → `02 正在移除` → `03 卸载完成`。第 1 页点「取消」（或顶栏 `×`）以退出码 `1223` 结束且不删除任何文件；为所有用户安装的版本会自动请求管理员权限（UAC）。
+
+### 方式 3：命令行卸载
+```powershell
+# 仅当前用户安装（默认免管理员目录可直接执行；退出码 0 成功、非零失败；/S 区分大小写）
+& "<安装目录>\Uninstall.exe" /S /CURRENTUSER
+
+# 为所有用户安装（在管理员终端执行；未提权时卸载器会自行请求 UAC）
+& "<安装目录>\Uninstall.exe" /S /ALLUSERS
+
+# 推荐给脚本 / CI 的写法：等待并读取退出码
+$p = Start-Process -FilePath "<安装目录>\Uninstall.exe" -ArgumentList '/S','/CURRENTUSER' -Wait -PassThru
+$p.ExitCode
+```
+- NSIS 卸载器启动时会先把自身复制到临时目录再运行，因此**外层启动进程可能先于实际卸载结束返回**；脚本调用方请在有界时间内轮询确认安装目录载荷与卸载注册项消失（或按注册表 `QuietUninstallString` 原样执行），不要固定 sleep 一秒就断言清理完成。
+- 静默卸载同样兼容 `/VERYSILENT`、`/SILENT`、`/SUPPRESSMSGBOXES`、`/NORESTART`。
+- 退出码：`0` 卸载完成；`5` 有文件未能移除（例如 FL Studio 仍占用插件）；`1223` 用户取消或 UAC 取消；`87` 命令行参数非法。
+
+### 卸载前提示与勾选项
+- 若 FL Studio 正在运行并占用 `Netmusic.vst3`，第 1 页会显示中文占用提示并阻止进入卸载（**卸载器绝不强杀 FL Studio**）：请先保存工程并关闭 FL Studio，再点「重新检测」或「确认卸载」。
+- 第 1 页提供可选项「同时删除个人设置、登录状态与本地缓存」，**默认不勾选**。勾选后卸载会删除数据目录中的 `config.json`（含明文登录 Cookie）、`config.json.corrupt-*`、`cache`、`logs` 与 `updates`；不勾选则完整保留（默认行为）。
+
+### 卸载后保留项与手动彻底清理
+- 默认卸载只移除安装时写入的程序文件（`Netmusic.vst3\`、`INSTALL.md`、`Uninstall.exe`）、回滚本安装登记的 FL Studio 搜索路径、删除本安装创建的卸载项与开始菜单快捷方式；**不会删除 `%LOCALAPPDATA%\NetmusicVST`** 中的配置（含明文登录态 `MUSIC_U`）、缓存、日志与 `updates\` 下载缓存，也**不会删除你后来放进安装目录的自有文件**（只对已知目录做非递归清理）。
+- 如需在卸载后彻底清除数据目录（会丢失登录态与本地缓存，请确认不再需要后再执行）：
+```powershell
+Remove-Item "$env:LOCALAPPDATA\NetmusicVST" -Recurse -Force
+```
 
 ## 使用
 - 顶栏两个页签：**解析** 与 **节拍**；右上角「设置」打开设置抽屉。
