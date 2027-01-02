@@ -7,6 +7,7 @@
 > 后续修订（ADR 0012，部分取代本文第 5–7 节的分发形式）：发行产物改为自研原生安装器 `Netmusic-<版本>-win-x64-setup.exe`（`setup.exe` 解包安装、自定义安装目录、模型装入 `<安装目录>\model\`）及同名 `.sha256`，不再以 zip 作为发行产物。本文版本源 `VERSION`、VERSIONINFO COFF 生成、分场景数据目录、许可门禁与筛选、GitHub Actions 安全约束（pin、最小权限、tag 校验、禁 `Compress-Archive` 绕过、测试门禁）继续有效。
 > 后续修订（ADR 0013，取代 ADR 0012 安装器部分）：发行安装器改由 Inno Setup 编译（`scripts/installer/netmusic.iss` + repo-local `.toolchain/inno/ISCC.exe`），模型收回插件 bundle `Contents\Resources`（不再有并列 `<安装目录>\model\`），安装器自身的 `VFT_APP` COFF VERSIONINFO 也随之废止（改由 ISCC `VersionInfo*` 指令写入；插件仍用本文的默认 `VFT_DLL` COFF VERSIONINFO）。本文其余规则（`VERSION` 单一来源、资产与许可清单及门禁、分场景数据目录、工作流安全约束）继续有效。下方 `v0.2.0` 远端记录发布的是 ADR 0012 的自研安装器，属历史事实；后续发行切到 ADR 0013 的 Inno 安装器。
 > 状态更新（远端运行记录）：`v0.1.0` tag 流水线（run `53187108176`）已在 GitHub Actions 全绿跑通并公开发布 `Netmusic 0.1.0` zip；ADR 0012 的 `setup.exe` 工作流也已在 `v0.2.0` tag 流水线（run `53194520172`）全绿跑通并发布 `Netmusic 0.2.0` 的 `setup.exe` 与 `.sha256`（该次发布的是 ADR 0012 的自研安装器；后续发行已切换为 ADR 0013 的 Inno Setup 安装器）。
+> 后续修订（ADR 0014，取代 ADR 0013 安装器框架部分）：发行安装器改由 NSIS 3.13 编译（`scripts/installer/netmusic.nsi` + repo-local `.toolchain/nsis/makensis.exe`），卸载器改为 `Uninstall.exe`（新卸载项 `Netmusic.VST3.G1oow`），支持旧 Inno 安装自动覆盖迁移、默认勾选登记 FL VST3 搜索路径与插件内检查更新下载校验拉起安装；本文 `VERSION` 单一来源、插件 VERSIONINFO、许可门禁、数据目录与 workflow 安全约束继续有效。
 
 ## 背景
 

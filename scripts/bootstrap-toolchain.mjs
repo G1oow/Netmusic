@@ -8,7 +8,7 @@
 //   - VST3 SDK 3.8.1 (public.sdk + base + pluginterfaces): steinbergmedia commit archives via gh-proxy.org
 //   - ONNX Runtime 1.22.0: NuGet flatcontainer
 //   - Models: Beat This! small (code and weights MIT) and MusicalKeyCNN keynet.onnx (code and weights MIT; CQT front end under rosa/musical-key-cnn-rs MIT)
-//   - Inno Setup 6.7.4 + its official ChineseSimplified.isl (same is-6_7_4 tag): GitHub release / raw via gh-proxy.org
+//   - NSIS 3.13 portable zip (makensis, headers, plugins, language files): official SourceForge mirrors
 // Usage:
 //   node scripts/bootstrap-toolchain.mjs [--self-test]
 // Env overrides (useful for isolated tests / cross-volume cache runs):
@@ -52,21 +52,37 @@ export const ORT_VERSION = '1.22.0';
 export const ORT_URL = `https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg`;
 export const ORT_SHA256 = 'd571e63a2329baacb713f441e65ad75284de354db6e1ac435fe4bebbb417986a';
 
-// Inno Setup (ISCC) is only used as the compiler for the installer generated from
-// scripts/installer/netmusic.iss. It is never installed system-wide: the installer package is
-// extracted into a throwaway staging directory with /CURRENTUSER /NOICONS (no admin rights, no
-// Start Menu icons) and the HKCU uninstall entry it creates is removed again right after extraction.
-export const INNO_VERSION = '6.7.4';
-export const INNO_URL = `${GH_PROXY}https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe`;
-export const INNO_SHA256 = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c';
-export const INNO_SIZE = 10604576;
-export const INNO_MARKER = '.netmusic-inno-pins.json';
-// Official Simplified Chinese language file, pinned to the same is-6_7_4 tag as the installer.
-export const INNO_ISL_FILE = 'ChineseSimplified.isl';
-export const INNO_ISL_URL = `${GH_PROXY}https://raw.githubusercontent.com/jrsoftware/issrc/is-6_7_4/Files/Languages/Unofficial/ChineseSimplified.isl`;
-export const INNO_ISL_SHA256 = '7d544b9bb1d142cfa11f2e5d3cc8abe2e55f8e066c5124e3772675aa236e1278';
-export const INNO_ISL_SIZE = 20905;
-export const INNO_UNINSTALL_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Inno Setup 6_is1';
+// NSIS 3.13 (makensis) is only used to compile the installer script under scripts/installer. It ships
+// as an official portable zip: nothing is installed system-wide, no registry keys are written, and
+// the archive is extracted inside the repository staging directory before being placed atomically.
+export const NSIS_VERSION = '3.13';
+export const NSIS_URL = `https://sourceforge.net/projects/nsis/files/NSIS%203/${NSIS_VERSION}/nsis-${NSIS_VERSION}.zip/download`;
+export const NSIS_URLS = [
+  NSIS_URL,
+  `https://downloads.sourceforge.net/project/nsis/NSIS%203/${NSIS_VERSION}/nsis-${NSIS_VERSION}.zip`,
+  `https://prdownloads.sourceforge.net/nsis/nsis-${NSIS_VERSION}.zip?download`,
+];
+export const NSIS_SHA256 = 'ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8';
+export const NSIS_SIZE = 2363925;
+export const NSIS_MARKER = '.netmusic-nsis-pins.json';
+export const NSIS_KEY_FILES = [
+  'makensis.exe',
+  'Include/MUI2.nsh',
+  'Include/nsDialogs.nsh',
+  'Include/LogicLib.nsh',
+  'Include/FileFunc.nsh',
+  'Include/WinMessages.nsh',
+  'Plugins/x86-unicode/nsDialogs.dll',
+  'Plugins/x86-unicode/nsExec.dll',
+  'Plugins/x86-unicode/UserInfo.dll',
+  'Plugins/x86-unicode/System.dll',
+  'Stubs/lzma_solid-x86-unicode',
+  'Stubs/uninst',
+  'Contrib/Language files/SimpChinese.nlf',
+  'Contrib/Language files/SimpChinese.nsh',
+  'COPYING',
+  'nsisconf.nsh',
+];
 
 const BEAT_THIS_HF_REV = '0d66b58ee1b3b42ec5e82334949626295f3ed82b';
 export const KEYNET_RS_PIN = '013a12ef729cf824a8ba553015257b8181a0685f';
@@ -125,15 +141,9 @@ const VST3_KEY_FILES = {
   vst3_base: ['source/fobject.cpp', 'source/fobject.h', 'thread/source/fcondition.cpp', 'thread/include/fcondition.h'],
   vst3_pluginterfaces: ['base/funknown.h', 'base/funknown.cpp', 'vst/ivstcomponent.h'],
 };
-// ISCC.exe and the files it needs at compile time; Languages/ChineseSimplified.isl is added below
-// after the silent extraction (the installer only ships the official languages).
-const INNO_KEY_FILES = ['ISCC.exe', 'Setup.e32', 'SetupLdr.e32', 'SetupLdr.e64', 'ISCmplr.dll', 'ISPP.dll', 'Default.isl'];
-const INNO_LANGUAGE_REL = `Languages/${INNO_ISL_FILE}`;
-const INNO_REQUIRED_FILES = [...INNO_KEY_FILES, INNO_LANGUAGE_REL];
-// Uninstaller files the silent /CURRENTUSER extraction drops next to ISCC.exe; they must not survive.
-const INNO_UNINSTALL_FILES = ['unins000.exe', 'unins000.dat', 'unins000.msg'];
+// makensis.exe plus the headers, plugins, stubs, language files and license it needs at compile time.
 const STAGING_PREFIX = '_bootstrap_tmp_';
-export const COMPONENT_NAMES = new Set(['llvm', 'xwin', 'vst3', 'onnxruntime', 'models', 'inno']);
+export const COMPONENT_NAMES = new Set(['llvm', 'xwin', 'vst3', 'onnxruntime', 'models', 'nsis']);
 
 function normalizeProxy(value) {
   const v = String(value || '').trim();
@@ -195,10 +205,11 @@ function listSubdirs(dir) {
   }
 }
 
-export function curlDownloadArgs(url, partPath, proxy = '') {
+export function curlDownloadArgs(url, partPath, proxy = '', extraCurlArgs = []) {
   const args = [
     '--fail', '--location', '--silent', '--show-error',
     '--retry', '3', '--retry-delay', '2', '--connect-timeout', '20', '--max-time', '3600',
+    ...extraCurlArgs,
     '--output', partPath,
   ];
   if (proxy) args.push('--proxy', proxy);
@@ -233,7 +244,7 @@ function defaultCurlRunner(args) {
 // first with strict failure flags. Only a non-empty sha256-verified .part is renamed to the cache file.
 export function ensureCachedFile({
   url, filePath, sha256, proxy = '', curlRunner = defaultCurlRunner,
-  log = (msg) => console.log(msg), maxAttempts = 2,
+  log = (msg) => console.log(msg), maxAttempts = 2, extraCurlArgs = [],
 }) {
   const expected = String(sha256 || '').toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(expected)) throw new Error(`invalid expected sha256 for ${url}`);
@@ -256,7 +267,7 @@ export function ensureCachedFile({
     fs.rmSync(part, { recursive: true, force: true });
     log(`  [download] ${url}${maxAttempts > 1 && attempt > 1 ? ` (attempt ${attempt}/${maxAttempts})` : ''}`);
     try {
-      curlRunner(curlDownloadArgs(url, part, proxy));
+      curlRunner(curlDownloadArgs(url, part, proxy, extraCurlArgs));
     } catch (err) {
       lastReason = err.message;
       fs.rmSync(part, { force: true });
@@ -426,183 +437,68 @@ export function isXwinComplete(root) {
   }
 }
 
-export function isInnoComplete(root) {
-  if (!hasAllFiles(root, INNO_REQUIRED_FILES)) return false;
-  const markerPath = path.join(root, INNO_MARKER);
+export function isNsisComplete(root) {
+  if (!hasAllFiles(root, NSIS_KEY_FILES)) return false;
+  const markerPath = path.join(root, NSIS_MARKER);
   if (!isNonEmptyFile(markerPath)) return false;
   try {
     if (fs.statSync(markerPath).size > 16384) return false;
     const m = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
-    return !!m && m.markerVersion === 1 && m.version === INNO_VERSION &&
-      m.sha256 === INNO_SHA256 && m.chineseIslSha256 === INNO_ISL_SHA256;
+    return !!m && m.version === NSIS_VERSION && m.sha256 === NSIS_SHA256 && m.size === NSIS_SIZE;
   } catch {
     return false;
   }
 }
 
-// Uninstaller files the silent extraction drops next to ISCC.exe. They are removed before placement
-// so .toolchain never carries a runnable uninstaller for a throwaway staging directory.
-export function innoUninstallResidue(root) {
-  return INNO_UNINSTALL_FILES.filter((name) => fs.existsSync(path.join(root, name)));
-}
-
-function writeInnoMarker(root) {
-  fs.writeFileSync(path.join(root, INNO_MARKER), JSON.stringify({
-    markerVersion: 1, version: INNO_VERSION, sha256: INNO_SHA256, chineseIslSha256: INNO_ISL_SHA256,
+function writeNsisMarker(root) {
+  fs.writeFileSync(path.join(root, NSIS_MARKER), JSON.stringify({
+    markerVersion: 1, version: NSIS_VERSION, sha256: NSIS_SHA256, size: NSIS_SIZE,
   }, null, 2) + '\n', 'utf8');
 }
 
-function defaultRegRunner(args) {
-  return spawnSync('reg.exe', args, { encoding: 'utf8', timeout: 30 * 1000, windowsHide: true });
-}
+// Short curl timeouts for the official NSIS mirrors; the base --retry 3 still applies.
+const NSIS_CURL_ARGS = ['--connect-timeout', '15', '--max-time', '180'];
 
-// `reg.exe query <key> /v InstallLocation` prints "    InstallLocation    REG_SZ    <dir>\".
-export function parseRegInstallLocation(stdout) {
-  const m = /InstallLocation\s+REG_(?:EXPAND_)?SZ\s+([^\r\n]+)/i.exec(String(stdout || ''));
-  return m ? m[1].trim() : '';
-}
-
-export function normalizeInnoDir(dir) {
-  const raw = String(dir || '').trim().replace(/^"+|"+$/g, '');
-  if (!raw) return '';
-  return path.resolve(raw).replace(/[\\/]+$/, '').toLowerCase();
-}
-
-// The silent extraction only creates HKCU\...\Uninstall\Inno Setup 6_is1 pointing at the /DIR it was
-// given. A pre-existing entry of a real Inno Setup install must never be touched.
-export function innoInstallLocationMatches(installLocation, stagedDir) {
-  const a = normalizeInnoDir(installLocation);
-  const b = normalizeInnoDir(stagedDir);
-  return !!a && !!b && a === b;
-}
-
-function regRunDetail(res) {
-  if (res && res.error) return res.error.message || String(res.error);
-  return `exit ${res ? res.status : 'null'}`;
-}
-
-export function innoUninstallKeyExists({ reg = defaultRegRunner, key = INNO_UNINSTALL_KEY } = {}) {
-  const q = reg(['query', key]);
-  if (q.error || q.status === null || q.status === undefined) {
-    throw new Error(`reg.exe query ${key} failed to run (${regRunDetail(q)})`);
-  }
-  if (q.status === 0) return true;
-  // exit 1 is reg.exe's "key not found"; anything else is a real failure, not a missing key.
-  if (q.status === 1) return false;
-  throw new Error(`reg.exe query ${key} failed (exit ${q.status})`);
-}
-
-export function backupInnoUninstallKey(backupFile, { reg = defaultRegRunner, key = INNO_UNINSTALL_KEY } = {}) {
-  const r = reg(['export', key, backupFile, '/y']);
-  if (r.error || r.status !== 0 || !isNonEmptyFile(backupFile)) {
-    throw new Error(`reg.exe export ${key} failed (${regRunDetail(r)})`);
-  }
-  return backupFile;
-}
-
-export function restoreInnoUninstallKey(backupFile, { reg = defaultRegRunner } = {}) {
-  const r = reg(['import', backupFile]);
-  if (r.error || r.status !== 0) {
-    throw new Error(`reg.exe import ${backupFile} failed (${regRunDetail(r)})`);
-  }
-}
-
-// Delete the uninstall key only when its InstallLocation resolves to our staging directory.
-export function cleanupInnoUninstallKey(stagedDir, { reg = defaultRegRunner, key = INNO_UNINSTALL_KEY, log = () => {} } = {}) {
-  const q = reg(['query', key, '/v', 'InstallLocation']);
-  if (q.error || q.status === null || q.status === undefined) {
-    throw new Error(`reg.exe query ${key} failed to run (${regRunDetail(q)})`);
-  }
-  if (q.status === 1) return { present: false, deleted: false, installLocation: '' };
-  if (q.status !== 0) throw new Error(`reg.exe query ${key} failed (exit ${q.status})`);
-  const installLocation = parseRegInstallLocation(q.stdout);
-  if (!innoInstallLocationMatches(installLocation, stagedDir)) {
-    log(`  [inno] keeping uninstall key whose InstallLocation is not ours (${installLocation || '<missing>'})`);
-    return { present: true, deleted: false, installLocation };
-  }
-  const del = reg(['delete', key, '/f']);
-  if (del.error || del.status !== 0) {
-    throw new Error(`reg.exe delete ${key} failed (${regRunDetail(del)})`);
-  }
-  return { present: true, deleted: true, installLocation };
-}
-
-// Registry teardown after the portable Inno Setup extraction. Runs whether the installer body
-// succeeded or threw: always try to delete the key our extraction created, then restore a
-// pre-existing key backup. A failed restore keeps the backup OUTSIDE the throwaway staging tree
-// (persistDir) so deleting staging can never destroy the only copy of a real user's uninstall key,
-// and any cleanup/restore failure is thrown instead of being logged as a warning.
-export function finalizeInnoUninstallRegistry({
-  stagedInno, persistDir, regBackupFile, hadRegBackup = false, bodyError = null,
-  regRunner = defaultRegRunner, log = () => {},
+// Download the NSIS portable zip into the cache, self-healing a bad cached archive or stale .part
+// and failing over through NSIS_URLS (every mirror serves the same pinned size + sha256).
+export function ensureNsisArchive({
+  cacheFile, proxy = '', curlRunner = defaultCurlRunner, log = (msg) => console.log(msg),
+  urls = NSIS_URLS, sha256 = NSIS_SHA256, size = NSIS_SIZE, extraCurlArgs = NSIS_CURL_ARGS,
 }) {
-  const errors = [];
-  let cleanup = { present: false, deleted: false, installLocation: '' };
-  try {
-    cleanup = cleanupInnoUninstallKey(stagedInno, { reg: regRunner, log });
-    if (cleanup.deleted) log('  [inno] removed temporary Inno Setup uninstall registry key');
-  } catch (err) {
-    errors.push(`清理临时卸载注册键失败：${err.message}`);
+  const expectedSha = String(sha256 || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(expectedSha)) throw new Error(`invalid expected NSIS sha256: ${sha256}`);
+  if (fs.existsSync(cacheFile)) {
+    if (isNonEmptyFile(cacheFile) && fs.statSync(cacheFile).size === size && sha256File(cacheFile) === expectedSha) {
+      log(`  [cached] ${path.basename(cacheFile)}`);
+      return { filePath: cacheFile, fromCache: true, downloaded: false, attempts: 0, mirror: '' };
+    }
+    log(`  [cache-invalid] removing bad cached file ${path.basename(cacheFile)}`);
+    fs.rmSync(cacheFile, { recursive: true, force: true });
+    fs.rmSync(`${cacheFile}.part`, { force: true });
+    if (fs.existsSync(cacheFile)) throw new Error(`failed to remove invalid cached file ${cacheFile}`);
+  } else {
+    fs.rmSync(`${cacheFile}.part`, { force: true });
   }
-  let restored = false;
-  let persistentBackup = '';
-  if (hadRegBackup) {
-    let restoreErr = null;
+  const failures = [];
+  for (const url of urls) {
     try {
-      restoreInnoUninstallKey(regBackupFile, { reg: regRunner });
-      restored = true;
-      log('  [inno] restored pre-existing Inno Setup uninstall registry key');
+      const res = ensureCachedFile({
+        url, filePath: cacheFile, sha256: expectedSha, proxy, curlRunner, log,
+        maxAttempts: 1, extraCurlArgs,
+      });
+      const actualSize = fs.statSync(cacheFile).size;
+      if (actualSize !== size) {
+        fs.rmSync(cacheFile, { force: true });
+        throw new Error(`size mismatch: expected ${size}, got ${actualSize}`);
+      }
+      return { ...res, mirror: url };
     } catch (err) {
-      restoreErr = err;
-    }
-    if (restored) {
-      fs.rmSync(regBackupFile, { force: true });
-    } else {
-      let savedBackup = '';
-      try {
-        fs.mkdirSync(persistDir, { recursive: true });
-        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-        let target = path.join(persistDir, `inno-uninstall-backup-${stamp}.reg`);
-        for (let n = 2; fs.existsSync(target); n++) {
-          target = path.join(persistDir, `inno-uninstall-backup-${stamp}-${n}.reg`);
-        }
-        fs.copyFileSync(regBackupFile, target);
-        if (!isNonEmptyFile(target) || sha256File(target) !== sha256File(regBackupFile)) {
-          throw new Error('persisted backup copy verification failed');
-        }
-        savedBackup = target;
-      } catch (copyErr) {
-        try {
-          const fallback = path.join(os.tmpdir(), `inno-uninstall-backup-${process.pid}-${Date.now()}.reg`);
-          fs.copyFileSync(regBackupFile, fallback);
-          savedBackup = fallback;
-          errors.push(`持久目录写入失败（${copyErr.message}），备份已改存到系统临时目录`);
-        } catch (fallbackErr) {
-          errors.push(
-            `恢复原卸载注册键失败（${restoreErr.message}）；保存备份副本失败（${copyErr.message}）` +
-              `且回退到系统临时目录也失败（${fallbackErr.message}）；原暂存备份 ${regBackupFile} 将随暂存目录清理被删除，无法自动保留`,
-          );
-          log('  [inno] ERROR 恢复原 Inno Setup 卸载注册键且备份无法保留');
-        }
-      }
-      if (savedBackup) {
-        persistentBackup = savedBackup;
-        errors.push(
-          `恢复原卸载注册键失败（${restoreErr.message}）；原卸载键备份已保存到 ${savedBackup}，` +
-            `请手工恢复：reg.exe import "${savedBackup}"`,
-        );
-        log(`  [inno] ERROR 恢复原 Inno Setup 卸载注册键失败：${restoreErr.message}`);
-        log(`  [inno] ERROR 原卸载键备份保存在 ${savedBackup}；请手工运行 reg.exe import "${savedBackup}"`);
-      }
+      fs.rmSync(`${cacheFile}.part`, { force: true });
+      failures.push(`${url}: ${err.message}`);
+      log(`  [mirror-failed] ${url}: ${err.message}`);
     }
   }
-  if (errors.length > 0) {
-    const parts = [...errors];
-    if (bodyError) parts.push(`安装器原始错误：${bodyError.message || bodyError}`);
-    throw new Error(`Inno Setup 注册表收尾失败（staging=${stagedInno}）：\n  - ${parts.join('\n  - ')}`);
-  }
-  if (bodyError) throw bodyError;
-  return { cleanup, restored, persistentBackup };
+  throw new Error(`NSIS ${NSIS_VERSION} 下载失败，所有镜像均不可用：\n  - ${failures.join('\n  - ')}`);
 }
 
 export function vst3ArchiveUrl(repoName) {
@@ -620,8 +516,7 @@ export function allDownloadUrls() {
     { kind: 'onnxruntime', url: ORT_URL },
     ...MODELS.map((m) => ({ kind: `model:${m.name}`, url: m.url })),
     ...MODEL_LICENSE_FILES.map((l) => ({ kind: `license:${l.name}`, url: l.url })),
-    { kind: 'inno', url: INNO_URL },
-    { kind: 'inno:isl', url: INNO_ISL_URL },
+    { kind: 'nsis', url: NSIS_URL },
   ];
 }
 
@@ -773,65 +668,33 @@ export function bootstrap(options = {}) {
       }
     }
 
-    if (components.has('inno')) {
-      const innoDir = path.join(tc, 'inno');
-      if (isInnoComplete(innoDir)) {
-        log('[toolchain] Inno Setup already complete');
+    if (components.has('nsis')) {
+      const nsisDir = path.join(tc, 'nsis');
+      if (isNsisComplete(nsisDir)) {
+        log('[toolchain] NSIS already complete');
       } else {
-        log('[toolchain] Inno Setup (ISCC for setup.exe)');
-        const setupExe = path.join(cache, `innosetup-${INNO_VERSION}.exe`);
-        ensureCachedFile({ url: INNO_URL, filePath: setupExe, sha256: INNO_SHA256, proxy, curlRunner, log });
-        if (fs.statSync(setupExe).size !== INNO_SIZE) {
-          throw new Error(`unexpected Inno Setup installer size: ${fs.statSync(setupExe).size} != ${INNO_SIZE}`);
+        log('[toolchain] NSIS (makensis for setup.exe)');
+        const archive = path.join(cache, `nsis-${NSIS_VERSION}.zip`);
+        ensureNsisArchive({ cacheFile: archive, proxy, curlRunner, log });
+        if (fs.statSync(archive).size !== NSIS_SIZE) {
+          throw new Error(`unexpected NSIS archive size: ${fs.statSync(archive).size} != ${NSIS_SIZE}`);
         }
-        const islCache = path.join(cache, 'inno', INNO_ISL_FILE);
-        ensureCachedFile({ url: INNO_ISL_URL, filePath: islCache, sha256: INNO_ISL_SHA256, proxy, curlRunner, log });
-        if (fs.statSync(islCache).size !== INNO_ISL_SIZE) {
-          throw new Error(`unexpected ${INNO_ISL_FILE} size: ${fs.statSync(islCache).size} != ${INNO_ISL_SIZE}`);
+        const extractDir = path.join(stagingRoot, 'nsis-extract');
+        extract(archive, extractDir);
+        const inner = findSingleTopDir(extractDir);
+        if (path.basename(inner) !== `nsis-${NSIS_VERSION}`) {
+          throw new Error(`unexpected NSIS archive top-level directory: ${path.basename(inner)}`);
         }
-        const stagedInno = path.join(stagingRoot, 'inno-stage');
-        fs.mkdirSync(stagedInno, { recursive: true });
-        // An already existing uninstall entry belongs to a real Inno Setup installation: keep a .reg
-        // backup and restore it after we removed the entry our own extraction just created.
-        const regBackup = path.join(stagingRoot, 'inno-uninstall-previous.reg');
-        let hadRegBackup = false;
-        if (innoUninstallKeyExists()) {
-          backupInnoUninstallKey(regBackup);
-          hadRegBackup = true;
-          log('  [inno] backed up existing Inno Setup uninstall registry key');
+        const stagedNsis = path.join(stagingRoot, 'nsis-stage');
+        assertSameVolume(inner, stagedNsis);
+        fs.renameSync(inner, stagedNsis);
+        if (!hasAllFiles(stagedNsis, NSIS_KEY_FILES)) {
+          throw new Error('extracted NSIS archive is missing required files');
         }
-        let bodyError = null;
-        try {
-          // Not a system install: /CURRENTUSER + /NOICONS + /DIR=<staging> keeps every byte inside the
-          // repository volume. spawnSync waits for the GUI installer; a shell `&` call would not.
-          run(setupExe, [
-            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', '/NOICONS', `/DIR=${stagedInno}`,
-          ]);
-        } catch (err) {
-          bodyError = err;
-        }
-        // Registry teardown runs after the installer body either way. persistDir (the toolchain root)
-        // is outside stagingRoot so a failed restore survives the staging cleanup in the outer finally.
-        finalizeInnoUninstallRegistry({
-          stagedInno, persistDir: tc, regBackupFile: regBackup, hadRegBackup, bodyError, log,
-        });
-        if (!hasAllFiles(stagedInno, INNO_KEY_FILES)) {
-          throw new Error(`Inno Setup staging directory is missing required files: ${stagedInno}`);
-        }
-        for (const residue of innoUninstallResidue(stagedInno)) {
-          fs.rmSync(path.join(stagedInno, residue), { force: true });
-        }
-        if (fs.existsSync(path.join(stagedInno, 'unins000.exe'))) throw new Error('Inno Setup staging still contains unins000.exe');
-        const islDest = path.join(stagedInno, ...INNO_LANGUAGE_REL.split('/'));
-        copyFileAtomic(islCache, islDest);
-        if (!isNonEmptyFile(islDest) || sha256File(islDest) !== INNO_ISL_SHA256) {
-          throw new Error(`${INNO_ISL_FILE} failed sha256 after install`);
-        }
-        writeInnoMarker(stagedInno);
-        if (!isInnoComplete(stagedInno)) throw new Error('staged Inno Setup failed completion check');
-        placeDirectoryAtomic(stagedInno, innoDir);
-        if (!isInnoComplete(innoDir)) throw new Error('Inno Setup placement failed completeness check');
-        if (fs.existsSync(path.join(innoDir, 'unins000.exe'))) throw new Error('installed Inno Setup still contains unins000.exe');
+        writeNsisMarker(stagedNsis);
+        if (!isNsisComplete(stagedNsis)) throw new Error('staged NSIS failed completion check');
+        placeDirectoryAtomic(stagedNsis, nsisDir);
+        if (!isNsisComplete(nsisDir)) throw new Error('NSIS placement failed completeness check');
       }
     }
 
@@ -930,8 +793,8 @@ export function runSelfTest() {
     };
     const dlRoot = path.join(tmp, 'proxy-dl');
     const urls = allDownloadUrls();
-    ok(urls.length === 15, `expected 15 download descriptors (LLVM, xwin, 3 VST3, ORT, 2 models, 5 model licenses, Inno Setup + its isl), got ${urls.length}`);
-    ok(urls.some((u) => u.url === INNO_URL) && urls.some((u) => u.url === INNO_ISL_URL), 'allDownloadUrls covers the Inno Setup pins');
+    ok(urls.length === 14, `expected 14 download descriptors (LLVM, xwin, 3 VST3, ORT, 2 models, 5 model licenses, NSIS 3.13), got ${urls.length}`);
+    ok(urls.some((u) => u.url === NSIS_URL), 'allDownloadUrls covers the NSIS 3.13 archive');
     for (const item of urls) {
       const payload = Buffer.from(`fixture-payload-for-${item.kind}\0with\0bytes`, 'utf8');
       payloads.set(item.url, payload);
@@ -944,7 +807,7 @@ export function runSelfTest() {
       ok(sha256File(target) === crypto.createHash('sha256').update(payload).digest('hex'));
       ok(!fs.existsSync(`${target}.part`), 'no .part left after rename');
     }
-    eq(recordedArgs.length, 15);
+    eq(recordedArgs.length, 14);
     for (let i = 0; i < recordedArgs.length; i++) {
       const a = recordedArgs[i];
       ok(a.includes('--fail') && a.includes('--location') && a.includes('--silent') && a.includes('--show-error'), 'strict curl flags present');
@@ -1072,284 +935,186 @@ export function runSelfTest() {
     ok(LEGACY_MODEL_FILES.includes('skey.onnx'), 'legacy S-KEY model is cleaned from .toolchain/models');
     console.log('ok - model and license manifest pins');
 
-    // 7) Inno Setup pins, completeness marker and the registry cleanup guard. Offline only: nothing
-    //    here downloads the installer or starts it.
-    ok(/^[0-9a-f]{64}$/.test(INNO_SHA256) && /^[0-9a-f]{64}$/.test(INNO_ISL_SHA256),
-      'Inno Setup installer and ChineseSimplified.isl sha256 pins are well formed');
-    ok(INNO_URL === `${GH_PROXY}https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-${INNO_VERSION}.exe`,
-      'Inno Setup URL is pinned to the is-6_7_4 tag through gh-proxy');
-    ok(INNO_ISL_URL === `${GH_PROXY}https://raw.githubusercontent.com/jrsoftware/issrc/is-6_7_4/Files/Languages/Unofficial/ChineseSimplified.isl`,
-      'ChineseSimplified.isl URL is pinned to the is-6_7_4 tag through gh-proxy');
-    ok(!/\/(main|master)\//.test(INNO_URL) && !/\/(main|master)\//.test(INNO_ISL_URL), 'no floating branch in Inno Setup pins');
-    ok(INNO_SIZE === 10604576 && INNO_ISL_SIZE === 20905, 'Inno Setup payload sizes are pinned');
-    ok(COMPONENT_NAMES.has('inno'), 'inno is part of the default bootstrap components');
+    // 7) NSIS 3.13 pins, completeness marker, archive cache self-heal and mirror failover.
+    //    Offline only: every download below is driven by a fake curl runner.
+    ok(/^[0-9a-f]{64}$/.test(NSIS_SHA256), 'NSIS archive sha256 pin is well formed');
+    ok(NSIS_VERSION === '3.13' && NSIS_SHA256 === 'ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8' &&
+      NSIS_SIZE === 2363925, 'NSIS version, sha256 and byte size pins match the official 3.13 zip');
+    ok(NSIS_URL === 'https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/nsis-3.13.zip/download',
+      'NSIS primary URL is the official SourceForge download endpoint');
+    eq(NSIS_URLS.length, 3, 'three official SourceForge mirrors are listed');
+    ok(NSIS_URLS[0] === NSIS_URL && new Set(NSIS_URLS).size === NSIS_URLS.length, 'mirrors are distinct and start with the primary URL');
+    for (const u of NSIS_URLS) {
+      let parsed = null;
+      try { parsed = new URL(u); } catch {}
+      ok(parsed && parsed.protocol === 'https:' && /^([a-z0-9-]+\.)*sourceforge\.net$/i.test(parsed.hostname),
+        `NSIS mirror is an official https sourceforge host: ${u}`);
+      const decodedPath = decodeURIComponent(parsed ? parsed.pathname : '').toLowerCase();
+      ok(decodedPath.includes('nsis-3.13.zip') || decodedPath.includes('nsis 3'), `NSIS mirror path pins the 3.13 zip: ${u}`);
+    }
+    ok(NSIS_MARKER === '.netmusic-nsis-pins.json', 'NSIS completion marker filename is pinned');
+    eq(NSIS_KEY_FILES.length, 16, 'NSIS key file list covers compiler, headers, plugins, stubs, language files and license');
+    for (const rel of ['makensis.exe', 'Include/MUI2.nsh', 'Include/nsDialogs.nsh', 'Include/LogicLib.nsh',
+      'Include/FileFunc.nsh', 'Include/WinMessages.nsh', 'Plugins/x86-unicode/nsDialogs.dll',
+      'Plugins/x86-unicode/nsExec.dll', 'Plugins/x86-unicode/UserInfo.dll', 'Plugins/x86-unicode/System.dll',
+      'Stubs/lzma_solid-x86-unicode', 'Stubs/uninst', 'Contrib/Language files/SimpChinese.nlf',
+      'Contrib/Language files/SimpChinese.nsh', 'COPYING', 'nsisconf.nsh']) {
+      ok(NSIS_KEY_FILES.includes(rel), `NSIS key files include ${rel}`);
+    }
+    ok(!NSIS_KEY_FILES.some((f) => /uac\.dll/i.test(f)), 'official NSIS zip does not ship UAC.dll');
+    ok(COMPONENT_NAMES.has('nsis'), 'nsis is part of the default bootstrap components');
+    ok(!COMPONENT_NAMES.has('inno'), 'inno is no longer a bootstrap component');
+    {
+      const urls = allDownloadUrls();
+      ok(!urls.some((u) => /inno/i.test(u.kind) || /inno/i.test(u.url)), 'allDownloadUrls no longer references Inno Setup');
+      ok(urls.some((u) => u.kind === 'nsis' && u.url === NSIS_URL), 'allDownloadUrls includes the NSIS archive');
+    }
 
-    const innoFake = path.join(tmp, 'inno-fake');
-    const putInno = (rel, content = 'x') => {
-      const f = path.join(innoFake, ...rel.split('/'));
+    const nsisFake = path.join(tmp, 'nsis-fake');
+    const putNsis = (rel, content = 'x') => {
+      const f = path.join(nsisFake, ...rel.split('/'));
       fs.mkdirSync(path.dirname(f), { recursive: true });
       fs.writeFileSync(f, content);
     };
-    for (const rel of INNO_REQUIRED_FILES) putInno(rel);
-    ok(!isInnoComplete(innoFake), 'Inno Setup without a pin marker is incomplete even when every file exists');
-    fs.writeFileSync(path.join(innoFake, INNO_MARKER), JSON.stringify({
-      markerVersion: 1, version: INNO_VERSION, sha256: INNO_SHA256, chineseIslSha256: INNO_ISL_SHA256,
+    for (const rel of NSIS_KEY_FILES) putNsis(rel);
+    ok(!isNsisComplete(nsisFake), 'NSIS without a pin marker is incomplete even when every file exists');
+    writeNsisMarker(nsisFake);
+    ok(isNsisComplete(nsisFake), 'complete NSIS layout with matching pin marker accepted');
+    fs.writeFileSync(path.join(nsisFake, NSIS_MARKER), JSON.stringify({
+      version: NSIS_VERSION, sha256: NSIS_SHA256, size: NSIS_SIZE, extra: 'ignored',
     }));
-    ok(isInnoComplete(innoFake), 'complete Inno Setup layout with matching pin marker accepted');
-    fs.writeFileSync(path.join(innoFake, INNO_MARKER), JSON.stringify({
-      markerVersion: 1, version: '0.0.0', sha256: INNO_SHA256, chineseIslSha256: INNO_ISL_SHA256,
+    ok(isNsisComplete(nsisFake), 'extra marker fields are ignored when version/sha256/size match');
+    fs.writeFileSync(path.join(nsisFake, NSIS_MARKER), JSON.stringify({
+      markerVersion: 1, version: '0.0.0', sha256: NSIS_SHA256, size: NSIS_SIZE,
     }));
-    ok(!isInnoComplete(innoFake), 'marker naming a different Inno Setup version rejected');
-    fs.writeFileSync(path.join(innoFake, INNO_MARKER), JSON.stringify({
-      markerVersion: 1, version: INNO_VERSION, sha256: '0'.repeat(64), chineseIslSha256: INNO_ISL_SHA256,
+    ok(!isNsisComplete(nsisFake), 'marker naming a different NSIS version rejected');
+    fs.writeFileSync(path.join(nsisFake, NSIS_MARKER), JSON.stringify({
+      markerVersion: 1, version: NSIS_VERSION, sha256: '0'.repeat(64), size: NSIS_SIZE,
     }));
-    ok(!isInnoComplete(innoFake), 'marker with a different installer sha256 rejected');
-    fs.writeFileSync(path.join(innoFake, INNO_MARKER), JSON.stringify({
-      markerVersion: 1, version: INNO_VERSION, sha256: INNO_SHA256, chineseIslSha256: '0'.repeat(64),
+    ok(!isNsisComplete(nsisFake), 'marker with a different archive sha256 rejected');
+    fs.writeFileSync(path.join(nsisFake, NSIS_MARKER), JSON.stringify({
+      markerVersion: 1, version: NSIS_VERSION, sha256: NSIS_SHA256, size: NSIS_SIZE + 1,
     }));
-    ok(!isInnoComplete(innoFake), 'marker with a different ChineseSimplified.isl sha256 rejected');
-    fs.writeFileSync(path.join(innoFake, INNO_MARKER), '{broken json');
-    ok(!isInnoComplete(innoFake), 'corrupt Inno Setup marker rejected');
-    writeInnoMarker(innoFake);
-    ok(isInnoComplete(innoFake), 'restored marker accepted again');
-    fs.rmSync(path.join(innoFake, 'ISCC.exe'));
-    ok(!isInnoComplete(innoFake), 'missing ISCC.exe rejected even with a valid marker');
-    putInno('ISCC.exe');
-    fs.rmSync(path.join(innoFake, 'Languages', INNO_ISL_FILE));
-    ok(!isInnoComplete(innoFake), 'missing Languages/ChineseSimplified.isl rejected even with a valid marker');
-    putInno(`Languages/${INNO_ISL_FILE}`);
-    ok(isInnoComplete(innoFake), 'all key files plus marker accepted');
-    putInno('unins000.exe');
-    putInno('unins000.dat');
-    eq(innoUninstallResidue(innoFake), ['unins000.exe', 'unins000.dat'], 'uninstaller residue is detected');
-    for (const residue of innoUninstallResidue(innoFake)) fs.rmSync(path.join(innoFake, residue), { force: true });
-    eq(innoUninstallResidue(innoFake), [], 'uninstaller residue removal leaves nothing behind');
-    ok(isInnoComplete(innoFake), 'uninstaller residue is not part of the completeness requirement');
+    ok(!isNsisComplete(nsisFake), 'marker with a different archive size rejected');
+    fs.writeFileSync(path.join(nsisFake, NSIS_MARKER), '{broken json');
+    ok(!isNsisComplete(nsisFake), 'corrupt NSIS marker rejected');
+    fs.rmSync(path.join(nsisFake, NSIS_MARKER));
+    ok(!isNsisComplete(nsisFake), 'missing NSIS marker rejected');
+    writeNsisMarker(nsisFake);
+    ok(isNsisComplete(nsisFake), 'restored marker accepted again');
+    fs.rmSync(path.join(nsisFake, 'makensis.exe'));
+    ok(!isNsisComplete(nsisFake), 'missing makensis.exe rejected even with a valid marker');
+    putNsis('makensis.exe');
+    fs.writeFileSync(path.join(nsisFake, 'Stubs', 'uninst'), '');
+    ok(!isNsisComplete(nsisFake), 'empty Stubs/uninst rejected even with a valid marker');
+    putNsis('Stubs/uninst', 'MZ');
+    fs.rmSync(path.join(nsisFake, 'Contrib', 'Language files', 'SimpChinese.nlf'));
+    ok(!isNsisComplete(nsisFake), 'missing SimpChinese.nlf rejected even with a valid marker');
+    putNsis('Contrib/Language files/SimpChinese.nlf');
+    fs.rmSync(path.join(nsisFake, 'Stubs', 'uninst'));
+    fs.mkdirSync(path.join(nsisFake, 'Stubs', 'uninst'));
+    ok(!isNsisComplete(nsisFake), 'Stubs/uninst must be a non-empty file, not a directory');
+    fs.rmSync(path.join(nsisFake, 'Stubs', 'uninst'), { recursive: true, force: true });
+    putNsis('Stubs/uninst', 'MZ');
+    ok(isNsisComplete(nsisFake), 'all key files plus marker accepted');
 
-    // The HKCU uninstall entry created by the silent extraction may only be deleted when its
-    // InstallLocation still points at our own staging directory.
-    const stagedSample = 'F:\\repo\\.toolchain\\_bootstrap_tmp_abc\\inno-stage';
-    const regSample = '\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Inno Setup 6_is1\r\n' +
-      `    InstallLocation    REG_SZ    ${stagedSample}\\\r\n\r\n`;
-    eq(parseRegInstallLocation(regSample), `${stagedSample}\\`);
-    eq(parseRegInstallLocation(''), '');
-    ok(innoInstallLocationMatches(`${stagedSample}\\`, stagedSample.toUpperCase()), 'InstallLocation match ignores case and a trailing backslash');
-    ok(!innoInstallLocationMatches('C:\\Program Files (x86)\\Inno Setup 6\\', stagedSample), 'a real Inno Setup install never matches our staging dir');
-    ok(!innoInstallLocationMatches('', stagedSample), 'a key without InstallLocation never matches');
-    const foreignCalls = [];
-    const foreign = cleanupInnoUninstallKey(stagedSample, {
-      reg: (args) => {
-        foreignCalls.push([...args]);
-        return args[0] === 'query'
-          ? { status: 0, stdout: regSample.replace(stagedSample, 'C:\\Program Files (x86)\\Inno Setup 6') }
-          : { status: 0, stdout: '' };
-      },
-    });
-    ok(foreign.present && !foreign.deleted && !foreignCalls.some((a) => a[0] === 'delete'),
-      'a foreign uninstall key is never deleted');
-    const ownCalls = [];
-    const own = cleanupInnoUninstallKey(stagedSample, {
-      reg: (args) => {
-        ownCalls.push([...args]);
-        return args[0] === 'query' ? { status: 0, stdout: regSample } : { status: 0, stdout: '' };
-      },
-    });
-    ok(own.present && own.deleted &&
-      ownCalls.some((a) => a[0] === 'delete' && a[1] === INNO_UNINSTALL_KEY && a.includes('/f')),
-      'our own staging uninstall key is deleted');
-    const absent = cleanupInnoUninstallKey(stagedSample, { reg: () => ({ status: 1, stdout: '' }) });
-    ok(!absent.present && !absent.deleted, 'a missing uninstall key is a no-op');
-    const backupFile = path.join(tmp, 'inno-uninstall-backup.reg');
-    const regCalls = [];
-    const fakeReg = (args) => {
-      regCalls.push(args[0]);
-      if (args[0] === 'export') fs.writeFileSync(args[2], 'Windows Registry Editor Version 5.00\r\n');
-      return { status: 0, stdout: '' };
-    };
-    backupInnoUninstallKey(backupFile, { reg: fakeReg });
-    restoreInnoUninstallKey(backupFile, { reg: fakeReg });
-    eq(regCalls, ['export', 'import'], 'pre-existing uninstall key is exported before and imported back after the extraction');
-
-    // Registry teardown must never lose a real Inno Setup uninstall key or report success after a
-    // failed cleanup/restore. Everything below uses an in-memory fake reg.exe: no real registry I/O.
-    const makeFakeReg = ({ store = new Map(), failDelete = false, failImport = false } = {}) => {
-      const calls = [];
-      const reg = (args) => {
-        calls.push([...args]);
-        const [cmd, key] = args;
-        if (cmd === 'query') {
-          if (!store.has(key)) return { status: 1, stdout: '', stderr: '' };
-          const hive = key.replace(/^HKCU\\/i, 'HKEY_CURRENT_USER\\');
-          return {
-            status: 0,
-            stdout: `\r\n${hive}\r\n    InstallLocation    REG_SZ    ${store.get(key)}\r\n\r\n`,
-            stderr: '',
-          };
-        }
-        if (cmd === 'export') {
-          if (!store.has(key)) return { status: 1, stdout: '', stderr: '' };
-          fs.writeFileSync(
-            args[2],
-            `Windows Registry Editor Version 5.00\r\n\r\n; key=${key}\r\n; InstallLocation=${store.get(key)}\r\n`,
-          );
-          return { status: 0, stdout: '', stderr: '' };
-        }
-        if (cmd === 'delete') {
-          if (failDelete) return { status: 1, stdout: '', stderr: 'access denied' };
-          store.delete(key);
-          return { status: 0, stdout: '', stderr: '' };
-        }
-        if (cmd === 'import') {
-          if (failImport) return { status: 1, stdout: '', stderr: 'access denied' };
-          const content = fs.readFileSync(args[1], 'utf8');
-          const keyMatch = /; key=(.+)\r?\n/.exec(content);
-          const locMatch = /; InstallLocation=(.*)\r?\n/.exec(content);
-          if (keyMatch && locMatch) store.set(keyMatch[1], locMatch[1]);
-          return { status: 0, stdout: '', stderr: '' };
-        }
-        return { status: 1, stdout: '', stderr: 'unsupported' };
-      };
-      return { store, calls, reg };
-    };
-
-    // a) Happy path: our staged key is deleted, the pre-existing key is restored, the staging backup
-    //    file is removed and nothing is persisted.
+    // Archive cache self-heal: corrupt cache + stale .part are removed before curl runs.
     {
-      const persistDir = path.join(tmp, 'inno-persist-normal');
-      const stagingDir = path.join(tmp, 'inno-stage-normal');
-      const stagedDir = path.join(stagingDir, 'inno-stage');
-      fs.mkdirSync(stagedDir, { recursive: true });
-      const originalLocation = 'C:\\Program Files (x86)\\Inno Setup 6\\';
-      const fake = makeFakeReg();
-      fake.store.set(INNO_UNINSTALL_KEY, originalLocation);
-      const regBackupFile = path.join(stagingDir, 'inno-uninstall-previous.reg');
-      backupInnoUninstallKey(regBackupFile, { reg: fake.reg });
-      // The silent extraction overwrites the uninstall key with our staging InstallLocation.
-      fake.store.set(INNO_UNINSTALL_KEY, `${stagedDir}\\`);
-      const finale = finalizeInnoUninstallRegistry({
-        stagedInno: stagedDir, persistDir, regBackupFile, hadRegBackup: true, bodyError: null,
-        regRunner: fake.reg, log: () => {},
+      const goodZip = Buffer.from('fake-nsis-zip-payload-1234567890');
+      const goodSha = crypto.createHash('sha256').update(goodZip).digest('hex');
+      const cacheFile = path.join(tmp, 'nsis-cache', `nsis-${NSIS_VERSION}.zip`);
+      fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+      fs.writeFileSync(cacheFile, 'corrupt-cached-zip');
+      fs.writeFileSync(`${cacheFile}.part`, 'stale-part');
+      const observations = [];
+      const argsSeen = [];
+      const mirrorOne = 'https://mirror-one.invalid/nsis-3.13.zip';
+      const res = ensureNsisArchive({
+        cacheFile, proxy, urls: [mirrorOne], sha256: goodSha, size: goodZip.length,
+        curlRunner: (args) => {
+          argsSeen.push([...args]);
+          observations.push({
+            targetExistedAtCurl: fs.existsSync(cacheFile),
+            partExistedAtCurl: fs.existsSync(`${cacheFile}.part`),
+          });
+          fs.writeFileSync(args[args.indexOf('--output') + 1], goodZip);
+        },
+        log: () => {},
       });
-      eq(finale.cleanup.deleted, true, 'finalize deletes the uninstall key created by our own extraction');
-      eq(finale.restored, true, 'finalize restores the pre-existing Inno Setup uninstall key');
-      eq(fake.store.get(INNO_UNINSTALL_KEY), originalLocation, 'restored uninstall key keeps the original InstallLocation');
-      ok(!fs.existsSync(regBackupFile), 'staging .reg backup is removed after a successful restore');
-      ok(!fs.existsSync(persistDir), 'nothing is persisted outside staging when the restore succeeds');
-      rmTree(stagingDir);
-    }
+      ok(observations.length === 1 && observations[0].targetExistedAtCurl === false &&
+        observations[0].partExistedAtCurl === false,
+      'bad NSIS cache and stale .part deleted before curl re-download starts');
+      ok(res.downloaded && res.fromCache === false && res.mirror === mirrorOne);
+      ok(fs.readFileSync(cacheFile).equals(goodZip) && !fs.existsSync(`${cacheFile}.part`), 'verified NSIS archive renamed into cache');
+      const a = argsSeen[0];
+      ok(a.includes('--fail') && a.includes('--location') && a.includes('--silent') && a.includes('--show-error'),
+        'NSIS download keeps strict curl flags');
+      ok(a[a.indexOf('--proxy') + 1] === proxy, 'NSIS download passes the resolved proxy');
+      ok(a[a.lastIndexOf('--max-time') + 1] === '180' && a[a.lastIndexOf('--connect-timeout') + 1] === '15',
+        'NSIS download applies its shorter curl timeouts');
+      eq(a[a.length - 1], mirrorOne, 'NSIS mirror URL is the final curl argument');
 
-    // b) Restore (reg import) fails: the backup must be persisted outside staging, survive the
-    //    staging cleanup intact, and the thrown error must name it plus the manual import command.
-    {
-      const persistDir = path.join(tmp, 'inno-persist-restorefail');
-      const stagingDir = path.join(tmp, 'inno-stage-restorefail');
-      const stagedDir = path.join(stagingDir, 'inno-stage');
-      fs.mkdirSync(stagedDir, { recursive: true });
-      const originalLocation = 'C:\\Program Files (x86)\\Inno Setup 6\\';
-      const fake = makeFakeReg();
-      fake.store.set(INNO_UNINSTALL_KEY, originalLocation);
-      const regBackupFile = path.join(stagingDir, 'inno-uninstall-previous.reg');
-      backupInnoUninstallKey(regBackupFile, { reg: fake.reg });
-      const backupContent = fs.readFileSync(regBackupFile, 'utf8');
-      fake.store.set(INNO_UNINSTALL_KEY, `${stagedDir}\\`);
-      const failing = makeFakeReg({ store: fake.store, failImport: true });
-      let message = '';
-      let threw = false;
+      // A valid cached archive is reused without invoking curl at all.
+      let cacheCalls = 0;
+      const reuse = ensureNsisArchive({
+        cacheFile, proxy: '', urls: [mirrorOne], sha256: goodSha, size: goodZip.length,
+        curlRunner: () => { cacheCalls++; }, log: () => {},
+      });
+      ok(reuse.fromCache && !reuse.downloaded && cacheCalls === 0, 'valid cached NSIS archive is reused offline');
+
+      // Mirror failover: first mirror serves corrupt bytes, second serves the verified archive.
+      fs.rmSync(cacheFile, { force: true });
+      const failoverUrls = ['https://mirror-one.invalid/nsis-3.13.zip', 'https://mirror-two.invalid/nsis-3.13.zip'];
+      const failoverCalls = [];
+      const failover = ensureNsisArchive({
+        cacheFile, proxy: '', urls: failoverUrls, sha256: goodSha, size: goodZip.length,
+        curlRunner: (args) => {
+          const url = args[args.length - 1];
+          failoverCalls.push(url);
+          fs.writeFileSync(args[args.indexOf('--output') + 1], url === failoverUrls[0] ? 'corrupt-mirror-bytes' : goodZip);
+        },
+        log: () => {},
+      });
+      eq(failoverCalls, failoverUrls, 'first mirror is tried, fails, then the next mirror is tried');
+      ok(failover.downloaded && failover.mirror === failoverUrls[1] && fs.readFileSync(cacheFile).equals(goodZip));
+      ok(!fs.existsSync(`${cacheFile}.part`), 'no .part remains after mirror failover');
+
+      // Every mirror failing leaves no bad cache or .part and reports every mirror reason.
+      fs.rmSync(cacheFile, { force: true });
+      const badUrls = ['https://mirror-one.invalid/nsis-3.13.zip', 'https://mirror-two.invalid/nsis-3.13.zip'];
+      let failMessage = '';
+      let failThrew = false;
       try {
-        finalizeInnoUninstallRegistry({
-          stagedInno: stagedDir, persistDir, regBackupFile, hadRegBackup: true, bodyError: null,
-          regRunner: failing.reg, log: () => {},
+        ensureNsisArchive({
+          cacheFile, proxy: '', urls: badUrls, sha256: goodSha, size: goodZip.length,
+          curlRunner: (args) => fs.writeFileSync(args[args.indexOf('--output') + 1], 'still-bad'),
+          log: () => {},
         });
       } catch (err) {
-        threw = true;
-        message = err.message;
+        failThrew = true;
+        failMessage = err.message;
       }
-      ok(threw, 'a failed registry restore throws instead of logging a warning and reporting success');
-      const persisted = fs.existsSync(persistDir)
-        ? fs.readdirSync(persistDir).filter((n) => /^inno-uninstall-backup-.*\.reg$/.test(n))
-        : [];
-      eq(persisted.length, 1, 'a failed restore keeps exactly one timestamped .reg backup in persistDir');
-      const persistedPath = persisted.length === 1 ? path.join(persistDir, persisted[0]) : '';
-      ok(
-        persistedPath && message.includes(persistedPath) && message.includes(`reg.exe import "${persistedPath}"`),
-        'restore failure error names the persisted backup path and the manual reg.exe import command',
-      );
-      rmTree(stagingDir);
-      ok(
-        persistedPath && isNonEmptyFile(persistedPath) && fs.readFileSync(persistedPath, 'utf8') === backupContent,
-        'persisted backup survives staging removal with the original .reg content intact',
-      );
-      rmTree(persistDir);
-    }
+      ok(failThrew && failMessage.includes('NSIS') && badUrls.every((u) => failMessage.includes(u)),
+        'all-mirror failure throws a Chinese error naming each mirror');
+      ok(/失败/.test(failMessage) && !fs.existsSync(cacheFile) && !fs.existsSync(`${cacheFile}.part`),
+        'all-mirror failure leaves no cache file or .part behind');
 
-    // c) Cleanup (reg delete) fails: fatal, the key is left alone and nothing is silently ignored.
-    {
-      const persistDir = path.join(tmp, 'inno-persist-delfail');
-      const stagingDir = path.join(tmp, 'inno-stage-delfail');
-      const stagedDir = path.join(stagingDir, 'inno-stage');
-      fs.mkdirSync(stagedDir, { recursive: true });
-      const fake = makeFakeReg({ failDelete: true });
-      fake.store.set(INNO_UNINSTALL_KEY, `${stagedDir}\\`);
-      let message = '';
-      let threw = false;
+      // A payload with the pinned sha256 but an unexpected byte size is rejected too.
+      fs.rmSync(cacheFile, { force: true });
+      let sizeThrew = false;
       try {
-        finalizeInnoUninstallRegistry({
-          stagedInno: stagedDir, persistDir, regBackupFile: path.join(stagingDir, 'none.reg'),
-          hadRegBackup: false, bodyError: null, regRunner: fake.reg, log: () => {},
+        ensureNsisArchive({
+          cacheFile, proxy: '', urls: [mirrorOne], sha256: goodSha, size: goodZip.length + 1,
+          curlRunner: (args) => fs.writeFileSync(args[args.indexOf('--output') + 1], goodZip),
+          log: () => {},
         });
-      } catch (err) {
-        threw = true;
-        message = err.message;
-      }
-      ok(threw && message.includes('清理临时卸载注册键失败'), 'a failed reg delete makes finalize throw');
-      ok(fake.store.has(INNO_UNINSTALL_KEY), 'the uninstall key is untouched when reg delete fails');
-      ok(!fs.existsSync(persistDir), 'no backup is persisted when only cleanup failed');
-      rmTree(stagingDir);
-    }
-
-    // d) Installer body error with a successful registry teardown: the original error propagates as-is.
-    {
-      const stagingDir = path.join(tmp, 'inno-stage-bodyerr');
-      const stagedDir = path.join(stagingDir, 'inno-stage');
-      fs.mkdirSync(stagedDir, { recursive: true });
-      const fake = makeFakeReg();
-      fake.store.set(INNO_UNINSTALL_KEY, `${stagedDir}\\`);
-      const bodyErr = new Error('installer body exploded');
-      let caught = null;
-      try {
-        finalizeInnoUninstallRegistry({
-          stagedInno: stagedDir, persistDir: path.join(tmp, 'inno-persist-bodyerr'),
-          regBackupFile: path.join(stagingDir, 'none.reg'), hadRegBackup: false, bodyError: bodyErr,
-          regRunner: fake.reg, log: () => {},
-        });
-      } catch (err) {
-        caught = err;
-      }
-      ok(caught === bodyErr, 'installer body error is rethrown unchanged when registry teardown succeeds');
-      ok(!fake.store.has(INNO_UNINSTALL_KEY), 'registry cleanup still runs when the installer body failed');
-      rmTree(stagingDir);
-    }
-
-    // e) A reg.exe process failure (status null + error) is an error, never treated as "key missing".
-    {
-      const spawnFail = () => ({ status: null, error: new Error('spawnSync reg.exe ENOENT') });
-      let existsThrew = false;
-      try {
-        innoUninstallKeyExists({ reg: spawnFail });
       } catch {
-        existsThrew = true;
+        sizeThrew = true;
       }
-      ok(existsThrew, 'innoUninstallKeyExists throws on a reg.exe process failure instead of returning false');
-      let cleanupThrew = false;
-      try {
-        cleanupInnoUninstallKey(stagedSample, { reg: spawnFail });
-      } catch {
-        cleanupThrew = true;
-      }
-      ok(cleanupThrew, 'cleanupInnoUninstallKey throws on a reg.exe process failure instead of returning a no-op');
+      ok(sizeThrew && !fs.existsSync(cacheFile) && !fs.existsSync(`${cacheFile}.part`),
+        'NSIS archive with wrong byte size is rejected and removed from cache');
     }
-    console.log('ok - inno registry teardown: restore, persisted backup and failure propagation');
-    console.log('ok - inno setup pins, marker and registry cleanup guard');
+    console.log('ok - nsis 3.13 pins, completeness marker, cache self-heal and mirror failover');
 
     console.log(`SELF-TEST OK (${checks} assertions, 0 network requests)`);
     return checks;

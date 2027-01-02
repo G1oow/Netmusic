@@ -63,6 +63,11 @@ bool CancelToken::WaitCancelled (int waitMs) const
 
 namespace {
 
+bool IsLoopbackHost (const std::wstring& host)
+{
+    return host == L"127.0.0.1" || host == L"localhost" || host == L"::1";
+}
+
 bool ParsePort (const std::wstring& text, int& port)
 {
     if (text.empty () || text.size () > 5)
@@ -444,7 +449,7 @@ std::wstring ResolveLocation (const std::wstring& baseUrl, const std::wstring& l
 // stripped as soon as the chain crosses origins.
 bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::wstring& headers, const void* body,
            DWORD bodyLen, const RedirectPolicy& policy, const CancelToken* cancel, int receiveTimeoutMs,
-           std::wstring& err, bool& cancelled)
+           std::wstring& err, bool& cancelled, int connectTimeoutMs = 0)
 {
     cancelled = false;
     err.clear ();
@@ -466,6 +471,11 @@ bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::
         err = L"该地址必须使用 HTTPS：" + url;
         return false;
     }
+    if (policy.loopbackHttpOnly && initial.scheme == L"http" && ! IsLoopbackHost (initial.host))
+    {
+        err = L"测试模式只允许回环 HTTP 地址：" + url;
+        return false;
+    }
     HINTERNET session = WinHttpOpen (L"NetmusicVST/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
     if (! session)
         session = WinHttpOpen (L"NetmusicVST/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
@@ -477,7 +487,8 @@ bool Open (Request& r, const wchar_t* verb, const std::wstring& url, const std::
     }
     r.session = Handle (session);
     const int recvMs = receiveTimeoutMs > 0 ? receiveTimeoutMs : kReceiveTimeoutMs;
-    WinHttpSetTimeouts (r.session.h, kResolveTimeoutMs, kConnectTimeoutMs, kSendTimeoutMs, recvMs);
+    const int connMs = connectTimeoutMs > 0 ? connectTimeoutMs : kConnectTimeoutMs;
+    WinHttpSetTimeouts (r.session.h, kResolveTimeoutMs, connMs, kSendTimeoutMs, recvMs);
 
     std::wstring currentUrl = Text::Trim (url);
     std::wstring currentHeaders = headers;
@@ -672,6 +683,69 @@ bool ReadBody (HINTERNET req, size_t maxBytes, std::string& out, std::wstring& e
     return true;
 }
 
+// Strict variant of ReadBody: a body larger than maxBytes fails instead of being truncated.
+bool ReadBodyLimited (HINTERNET req, size_t maxBytes, std::string& out, std::wstring& err,
+                      const CancelToken* cancel, bool& cancelled, int& winError, bool& tooLarge)
+{
+    cancelled = false;
+    winError = 0;
+    tooLarge = false;
+    out.clear ();
+    std::vector<char> chunk (32768);
+    while (true)
+    {
+        if (Cancelled (cancel))
+        {
+            cancelled = true;
+            err = L"已取消";
+            return false;
+        }
+        DWORD avail = 0;
+        if (! WinHttpQueryDataAvailable (req, &avail))
+        {
+            if (Cancelled (cancel))
+            {
+                cancelled = true;
+                err = L"已取消";
+            }
+            else
+            {
+                winError = static_cast<int> (GetLastError ());
+                err = L"读取响应失败：" + ErrorText (static_cast<DWORD> (winError));
+            }
+            return false;
+        }
+        if (avail == 0)
+            break;
+        const DWORD want = avail > chunk.size () ? static_cast<DWORD> (chunk.size ()) : avail;
+        DWORD got = 0;
+        if (! WinHttpReadData (req, chunk.data (), want, &got))
+        {
+            if (Cancelled (cancel))
+            {
+                cancelled = true;
+                err = L"已取消";
+            }
+            else
+            {
+                winError = static_cast<int> (GetLastError ());
+                err = L"读取响应失败：" + ErrorText (static_cast<DWORD> (winError));
+            }
+            return false;
+        }
+        if (got == 0)
+            break;
+        if (out.size () + got > maxBytes)
+        {
+            tooLarge = true;
+            err = L"响应内容超过大小上限（" + std::to_wstring (maxBytes) + L" 字节）";
+            return false;
+        }
+        out.append (chunk.data (), got);
+    }
+    return true;
+}
+
 bool IsMd5Hex (const std::wstring& s)
 {
     if (s.size () != 32)
@@ -753,6 +827,11 @@ RedirectCheck CheckRedirect (const std::wstring& currentUrl, const std::wstring&
         out.reason = L"禁止从 HTTPS 降级到 HTTP 的重定向";
         return out;
     }
+    if (policy.loopbackHttpOnly && to.scheme == L"http" && ! IsLoopbackHost (to.host))
+    {
+        out.reason = L"测试模式只允许回环 HTTP 重定向：" + target;
+        return out;
+    }
     out.action = RedirectAction::Follow;
     out.crossOrigin = from.scheme != to.scheme || from.host != to.host || from.port != to.port;
     out.target = target;
@@ -790,6 +869,154 @@ Result GetWithPolicy (const std::wstring& url, const std::wstring& headers, size
     }
     if (! ReadBody (r.req, maxBytes, res.body, res.error, cancel, res.cancelled, res.winError))
         return res;
+    res.ok = true;
+    return res;
+}
+
+Result GetWithPolicyLimit (const std::wstring& url, const std::wstring& headers, size_t maxBytes,
+                           const RedirectPolicy& policy, const CancelToken* cancel, int receiveTimeoutMs,
+                           int connectTimeoutMs)
+{
+    Result res;
+    Request r;
+    if (! Open (r, L"GET", url, headers, nullptr, 0, policy, cancel, receiveTimeoutMs, res.error, res.cancelled,
+                connectTimeoutMs))
+    {
+        res.winError = r.winError;
+        return res;
+    }
+    res.status = StatusCode (r.req);
+    res.finalUrl = r.finalUrl;
+    res.rawHeaders = RawHeaders (r.req);
+    if (res.status != 200)
+    {
+        bool bodyCancelled = false;
+        int bodyWinError = 0;
+        if (! ReadBody (r.req, 4096, res.body, res.error, cancel, bodyCancelled, bodyWinError))
+        {
+            res.body.clear ();
+            if (bodyCancelled)
+            {
+                res.cancelled = true;
+                return res;
+            }
+        }
+        res.error = L"HTTP " + std::to_wstring (res.status);
+        return res;
+    }
+    bool tooLarge = false;
+    if (! ReadBodyLimited (r.req, maxBytes, res.body, res.error, cancel, res.cancelled, res.winError, tooLarge))
+    {
+        res.body.clear ();
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
+StreamResult GetStream (const std::wstring& url, const std::wstring& headers, size_t maxBytes,
+                        const RedirectPolicy& policy,
+                        const std::function<bool (const char* data, size_t len, uint64_t got, uint64_t total)>& onChunk,
+                        const CancelToken* cancel, int receiveTimeoutMs, int connectTimeoutMs)
+{
+    StreamResult res;
+    Request r;
+    std::wstring err;
+    bool cancelled = false;
+    if (! Open (r, L"GET", url, headers, nullptr, 0, policy, cancel, receiveTimeoutMs, err, cancelled,
+                connectTimeoutMs))
+    {
+        res.cancelled = cancelled;
+        res.winError = r.winError;
+        res.error = err;
+        return res;
+    }
+    res.status = StatusCode (r.req);
+    res.finalUrl = r.finalUrl;
+    res.contentLength = ContentLength (r.req);
+    if (res.status != 200)
+    {
+        res.error = L"HTTP " + std::to_wstring (res.status);
+        return res;
+    }
+    std::vector<char> chunk (65536);
+    uint64_t got = 0;
+    while (true)
+    {
+        if (Cancelled (cancel))
+        {
+            res.cancelled = true;
+            res.error = L"已取消";
+            return res;
+        }
+        DWORD avail = 0;
+        if (! WinHttpQueryDataAvailable (r.req, &avail))
+        {
+            if (Cancelled (cancel))
+            {
+                res.cancelled = true;
+                res.error = L"已取消";
+            }
+            else
+            {
+                res.winError = static_cast<int> (GetLastError ());
+                res.error = L"读取响应失败：" + ErrorText (static_cast<DWORD> (res.winError));
+            }
+            return res;
+        }
+        if (avail == 0)
+            break;
+        const DWORD want = avail > chunk.size () ? static_cast<DWORD> (chunk.size ()) : avail;
+        DWORD read = 0;
+        if (! WinHttpReadData (r.req, chunk.data (), want, &read))
+        {
+            if (Cancelled (cancel))
+            {
+                res.cancelled = true;
+                res.error = L"已取消";
+            }
+            else
+            {
+                res.winError = static_cast<int> (GetLastError ());
+                res.error = L"读取响应失败：" + ErrorText (static_cast<DWORD> (res.winError));
+            }
+            return res;
+        }
+        if (read == 0)
+            break;
+        if (maxBytes != 0 && got + read > maxBytes)
+        {
+            res.error = L"响应内容超过大小上限（" + std::to_wstring (maxBytes) + L" 字节）";
+            return res;
+        }
+        got += read;
+        if (onChunk && ! onChunk (chunk.data (), read, got, res.contentLength))
+        {
+            if (Cancelled (cancel))
+            {
+                res.cancelled = true;
+                res.error = L"已取消";
+            }
+            else
+            {
+                res.error = L"写入已中止";
+            }
+            return res;
+        }
+        if (Cancelled (cancel))
+        {
+            res.cancelled = true;
+            res.error = L"已取消";
+            return res;
+        }
+    }
+    if (res.contentLength != 0 && got != res.contentLength)
+    {
+        res.error = L"下载不完整：" + std::to_wstring (got) + L" / " + std::to_wstring (res.contentLength) +
+                    L" 字节";
+        return res;
+    }
+    res.bytes = got;
     res.ok = true;
     return res;
 }

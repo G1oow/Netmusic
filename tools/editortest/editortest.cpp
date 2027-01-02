@@ -3312,6 +3312,180 @@ int main ()
         PumpFor (80);
     }
 
+    // ---- T15: settings drawer "05 版本与更新" real-UI flow driven by a loopback-scripted GitHub API.
+    // Every transition is triggered by a real mouse click on the rendered update button; the worker
+    // thread only talks to the loopback server (production URL is never contacted). ----
+    if (children.host)
+    {
+        TestHttp::Server updSrv;
+        check (updSrv.Start (), "T15: local update HTTP server started");
+        wchar_t prevUpdBase[2048] {};
+        const DWORD prevUpdBaseLen = GetEnvironmentVariableW (L"NETMUSIC_UPDATE_API_BASE", prevUpdBase, 2048);
+        const bool hadPrevUpdBase = prevUpdBaseLen > 0 && prevUpdBaseLen < 2048;
+        const std::wstring prevUpdBaseVal =
+            hadPrevUpdBase ? std::wstring (prevUpdBase, prevUpdBaseLen) : std::wstring ();
+        check (closeDrawerReal () && openDrawerReal (),
+               "T15: drawer opened via real settings button click for update tests");
+        SetEnvironmentVariableW (L"NETMUSIC_UPDATE_API_BASE", updSrv.BaseUrl ().c_str ());
+
+        // The plugin under test is loaded from dist/; derive a strictly newer version from VERSION.
+        std::string verRaw = ReadFileBytes (repoRoot / L"VERSION");
+        while (! verRaw.empty () &&
+               (verRaw.back () == '\n' || verRaw.back () == '\r' || verRaw.back () == ' '))
+            verRaw.pop_back ();
+        const std::wstring curVer = Utf8ToWide (verRaw);
+        long long vMajor = 0, vMinor = 0, vPatch = 0;
+        const int verParts = std::swscanf (curVer.c_str (), L"%lld.%lld.%lld", &vMajor, &vMinor, &vPatch);
+        check (verParts == 3 && vMajor >= 0 && vMinor >= 0, "T15: repo VERSION parses as X.Y.Z");
+        const std::wstring newVer = std::to_wstring (vMajor) + L"." + std::to_wstring (vMinor + 1) + L".0";
+        const std::string setupName = "Netmusic-" + WideToUtf8 (newVer) + "-win-x64-setup.exe";
+        const std::wstring setupNameW = Utf8ToWide (setupName);
+        const std::string apiPath = "/repos/G1oow/Netmusic/releases/latest";
+        const std::string updBase = WideToUtf8 (updSrv.BaseUrl ());
+        const std::string exeUrl = updBase + "/dl/exe";
+        const std::string shaUrl = updBase + "/dl/sha";
+        const std::filesystem::path updatesDir = sandbox.dataDir / L"updates";
+        const std::filesystem::path finalPath = updatesDir / setupNameW;
+        const std::filesystem::path partPath = updatesDir / (setupNameW + L".part");
+        std::error_code updEc;
+        std::filesystem::remove_all (updatesDir, updEc);
+        updEc.clear ();
+
+        // Deterministic 4096-byte fake installer (MZ header + LCG body). Its SHA-256 was computed
+        // offline (node:crypto) for exactly this generator; editortest links no CNG/hash code.
+        std::string payload (4096u, '\0');
+        payload[0] = 'M';
+        payload[1] = 'Z';
+        uint32_t prng = 0x13579BDFu;
+        for (size_t i = 2; i < payload.size (); ++i)
+        {
+            prng = prng * 1664525u + 1013904223u;
+            payload[i] = static_cast<char> ((prng >> 24) & 0xFF);
+        }
+        const std::string goodSha = "37c3456779ad144119bc9d45fb542bf33c58b0a11a19059133a9105d90b0d446";
+        const std::string wrongSha = "0000000000000000000000000000000000000000000000000000000000000000";
+
+        auto updResp = [] (int status, const std::string& body) {
+            TestHttp::Response r;
+            r.status = status;
+            r.body = body;
+            return r;
+        };
+        auto updBytes = [] (const std::string& body) {
+            TestHttp::Response r;
+            r.contentType = "application/octet-stream";
+            r.body = body;
+            return r;
+        };
+        auto releaseJson = [&] (const std::wstring& ver) {
+            return std::string ("{\"tag_name\":\"v") + WideToUtf8 (ver) +
+                   "\",\"draft\":false,\"prerelease\":false,\"assets\":[" + "{\"name\":\"" + setupName +
+                   "\",\"browser_download_url\":\"" + exeUrl + "\",\"size\":" +
+                   std::to_string (payload.size ()) + "}," + "{\"name\":\"" + setupName +
+                   ".sha256\",\"browser_download_url\":\"" + shaUrl + "\",\"size\":120}]}";
+        };
+        auto updStateNow = [&] () {
+            return static_cast<int> (std::strtol (FieldOf (layoutNow (), " updateState=").c_str (), nullptr, 10));
+        };
+        auto hexToUtf8 = [] (const std::string& hex) {
+            auto nib = [] (char c) -> int {
+                if (c >= '0' && c <= '9')
+                    return c - '0';
+                if (c >= 'a' && c <= 'f')
+                    return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F')
+                    return c - 'A' + 10;
+                return -1;
+            };
+            std::string out;
+            for (size_t i = 0; i + 1 < hex.size (); i += 2)
+            {
+                const int hi = nib (hex[i]);
+                const int lo = nib (hex[i + 1]);
+                if (hi < 0 || lo < 0)
+                    return std::string ();
+                out.push_back (static_cast<char> ((hi << 4) | lo));
+            }
+            return out;
+        };
+        // Status text is laid out in at most two lines; longer strings are cut by two chars + "…".
+        auto shownFitsOrTruncated = [&hexToUtf8] (const std::string& hex, const std::string& fullUtf8) {
+            const std::string shown = hexToUtf8 (hex);
+            if (shown == fullUtf8)
+                return true;
+            const std::string ell = "\xE2\x80\xA6";
+            if (shown.size () <= ell.size () ||
+                shown.compare (shown.size () - ell.size (), ell.size (), ell) != 0)
+                return false;
+            const std::string head = shown.substr (0, shown.size () - ell.size ());
+            return ! head.empty () && fullUtf8.rfind (head, 0) == 0;
+        };
+
+        // 1) Latest tag equals the running version -> UpToDate.
+        updSrv.SetRoute (apiPath, updResp (200, releaseJson (curVer)));
+        const size_t upToDateFrom = readLog ().size ();
+        check (scrollDrawerRectVisible ("updateBtn"), "T15: real click on the update button (first check) dispatched");
+        const bool upToDate = PumpUntil ([&] () { return updStateNow () == 2; }, 10000);
+        const std::string upToDateLayout = layoutNow ();
+        const std::string upToDateLog = readLog ().substr (upToDateFrom);
+        check (upToDate && FieldOf (upToDateLayout, " updateStatusHex=") == WideHex (L"已是最新版本"),
+               "T15: same-version release reaches UpToDate and shows the up-to-date text");
+        check (LastLineFor (upToDateLog, "event=update-check ok=1 newer=0 reason=uptodate")
+                       .find ("latest=" + verRaw) != std::string::npos,
+               "T15: update-check logs reason=uptodate with the latest release version");
+        check (updSrv.Requests ().size () == 1 && updSrv.Requests ().back ().target == apiPath &&
+                   updSrv.Requests ().back ().Header ("accept") == "application/vnd.github+json" &&
+                   updSrv.Requests ().back ().Header ("user-agent").rfind ("Netmusic-VST/", 0) == 0,
+               "T15: update check hit the overridden loopback API with GitHub JSON headers");
+
+        // 2) Newer release whose .sha256 disagrees with the streamed bytes -> Error, nothing kept.
+        updSrv.SetRoute (apiPath, updResp (200, releaseJson (newVer)));
+        updSrv.SetRoute ("/dl/sha", updBytes (wrongSha + "  " + setupName + "\n"));
+        updSrv.SetRoute ("/dl/exe", updBytes (payload));
+        const size_t hashErrFrom = readLog ().size ();
+        check (scrollDrawerRectVisible ("updateBtn"), "T15: real click on the update button (retry from UpToDate) dispatched");
+        const bool hashError = PumpUntil ([&] () { return updStateNow () == 8; }, 15000);
+        const std::string hashErrLayout = layoutNow ();
+        const std::string hashErrLog = readLog ().substr (hashErrFrom);
+        const std::string hashErrStatus = hexToUtf8 (FieldOf (hashErrLayout, " updateStatusHex="));
+        check (hashError && hashErrStatus.rfind (WideToUtf8 (L"SHA-256 校验失败"), 0) == 0,
+               "T15: SHA-256 mismatch ends in Error and shows the Chinese hash-mismatch text");
+        check (LastLineFor (hashErrLog, "event=update-download ok=0").find ("SHA-256") != std::string::npos,
+               "T15: failed download logs event=update-download ok=0 with the SHA-256 error");
+        check (! std::filesystem::exists (finalPath, updEc) && ! std::filesystem::exists (partPath, updEc),
+               "T15: hash-mismatch download leaves neither the setup exe nor a .part file");
+        updEc.clear ();
+
+        // 3) Correct .sha256 -> ReadyToInstall with the verified setup exe under <DataDir>/updates.
+        updSrv.SetRoute ("/dl/sha", updBytes (goodSha + "  " + setupName + "\n"));
+        const size_t readyFrom = readLog ().size ();
+        check (scrollDrawerRectVisible ("updateBtn"), "T15: real click on the update button (retry from Error) dispatched");
+        const bool ready = PumpUntil ([&] () { return updStateNow () == 6; }, 20000);
+        const std::string readyLayout = layoutNow ();
+        const std::string readyLog = readLog ().substr (readyFrom);
+        check (ready &&
+                   LastLineFor (readyLog, "event=update-download ok=1 ver=" + WideToUtf8 (newVer))
+                           .find ("sha256=" + goodSha) != std::string::npos,
+               "T15: verified download reaches ReadyToInstall and logs ver/sha256");
+        check (shownFitsOrTruncated (FieldOf (readyLayout, " updateStatusHex="),
+                                     WideToUtf8 (L"新版本 v" + newVer +
+                                                 L" 已下载并通过 SHA-256 校验，请保存工程")),
+               "T15: ReadyToInstall shows the downloaded-and-verified status text");
+        check (std::filesystem::exists (finalPath, updEc) && ! updEc &&
+                   ReadFileBytes (finalPath) == payload && ! std::filesystem::exists (partPath, updEc),
+               "T15: verified setup exe written to <DataDir>/updates with exact bytes and no .part left");
+        check (FieldOf (readyLayout, " settingsOpen=") == "1" && rectFieldOk (readyLayout, "updateBtn"),
+               "T15: update section stays laid out inside the open drawer after ReadyToInstall");
+        // Never click the update button again: ReadyToInstall would ShellExecute the fake setup.
+        check (readyLog.find ("event=update-launch") == std::string::npos,
+               "T15: no installer launch is logged before the user confirms");
+        updSrv.Stop ();
+        SetEnvironmentVariableW (L"NETMUSIC_UPDATE_API_BASE",
+                                 hadPrevUpdBase ? prevUpdBaseVal.c_str () : nullptr);
+        check (closeDrawerReal (), "T15: drawer closed after update flow tests");
+        std::filesystem::remove_all (updatesDir, updEc);
+    }
+
     // ---- T11: drawer child clipping/focus handoff, shared shortcuts + GetKeyState hook,
     //           IME composition gating, placeholder paint and combo/owner-draw metrics ----
     if (children.host && children.linkEdit)
