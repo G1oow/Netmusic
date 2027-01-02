@@ -1,8 +1,8 @@
 # 以 Inno Setup 生成安装器并把模型收回 bundle `Contents\Resources`
 
-<!-- status: accepted -->
+<!-- status: partially superseded by 0014 (installer framework replaced by NSIS 3; bundle self-containment & layout retained) -->
 
-> 状态：已接受。**取代 ADR 0012** 的自研 `setup.exe` 安装器（`tools/setup/setup.cpp`）、PE overlay 容器与双层 SHA-256、`.netmusic-install.json` 清单卸载、把模型外置到并列 `<安装目录>\model\` 的布局、`/UNINSTALL` 自研 CLI 与「同输入字节级确定」的安装器要求，以及 ADR 0012 对 ADR 0008 / 0010 安装版模型位置的修订。ADR 0011 的 `VERSION` 单一版本源、插件 COFF VERSIONINFO、资产与许可单一清单及门禁、分场景运行时数据目录、GitHub Actions 安全约束（action SHA pin、最小权限、tag 前置校验、禁 `Compress-Archive` 绕过、`build.mjs --test` 测试门禁）**全部继续有效**；ADR 0012 中「安装器由 `version-resource.mjs` 生成 `VFT_APP` COFF 对象」的描述随之废止（安装器自己的 VERSIONINFO 由 Inno 编译器按 `VersionInfo*` 指令写入，插件仍用默认 `VFT_DLL` COFF VERSIONINFO）。ADR 0003（修订）、0008 与 0010 中「安装版资源随 bundle 落在 `Contents\x86_64-win` / `Contents\Resources`」由本文恢复为准。
+> 状态：安装器框架部分**已被 ADR 0014 部分取代**（当前状态：ADR 0014 接受后 Inno Setup 安装器退役）。自 ADR 0014 起，Inno Setup 编译器、`netmusic.iss`、`unins000.*`、`_is1` 新写入卸载键及「安装器不改写 FL 搜索路径」条款废止，改用 NSIS 3 品牌安装器并默认勾选登记 FL VST3 搜索路径、支持插件内自动更新；本文关于 bundle 自包含（模型、`onnxruntime.dll` 与许可在 `Contents\Resources` / `Contents\x86_64-win`）、`<InstallDir>` 直接包含 `Netmusic.vst3`、默认目录末级 `Netmusic` 与许可门禁的决定继续有效。以下为历史决策原文保留供追溯。
 
 ## 背景
 

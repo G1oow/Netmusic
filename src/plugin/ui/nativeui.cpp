@@ -6,6 +6,7 @@
 #include "http.h"
 #include "netease.h"
 #include "qrcode.h"
+#include "update.h"
 #include "runtime.h"
 #include "text.h"
 #include "projectstate.h"
@@ -72,6 +73,7 @@ constexpr UINT kMsgHookKeyTest = WM_APP + 0x78;     // test hook: invoke thread 
 constexpr UINT kMsgMainFrameTest = WM_APP + 0x79;     // test hook: render one main-window target frame (T12)
 constexpr UINT kMsgMainCoverSampleTest = WM_APP + 0x7A; // test hook: main-target cover pixel readback (T12)
 constexpr UINT kMsgRenderFailTest = WM_APP + 0x7B;     // test hook: simulate non-recreate/recreate EndDraw failure (T12)
+constexpr UINT kMsgUpdate = WM_APP + 0x80;             // updater worker -> UI wake-up (payloads live in UpdateContext)
 constexpr float kComboClosedHeightDip = 34.f;
 constexpr float kComboItemHeightDip = 26.f;
 constexpr float kComboDropExtraHeightDip = 280.f;
@@ -1503,6 +1505,140 @@ struct QrContext
     }
 };
 
+enum class UpdateState
+{
+    Idle = 0,
+    Checking = 1,
+    UpToDate = 2,
+    Ahead = 3,
+    Downloading = 4,
+    Cancelling = 5,
+    ReadyToInstall = 6,
+    Launched = 7,
+    Error = 8,
+};
+
+enum class UpdateMsgKind
+{
+    Found,    // check found a newer release; the download starts next
+    Progress, // throttled download progress
+    Done,     // terminal event of the current generation
+};
+
+enum class UpdateDoneKind
+{
+    CheckError,
+    UpToDate,
+    Ahead,
+    Downloaded,
+    Cancelled,
+    DownloadError,
+};
+
+// Message produced by the updater worker (queued in its UpdateContext, consumed on the UI thread).
+struct UpdateMsg
+{
+    UpdateMsgKind kind = UpdateMsgKind::Done;
+    UpdateDoneKind doneKind = UpdateDoneKind::CheckError;
+    uint64_t token = 0;
+    uint64_t got = 0;
+    uint64_t total = 0;
+    uint64_t bytes = 0;
+    std::wstring version;
+    std::wstring setupName;
+    std::wstring setupPath;
+    std::wstring expectedSha256;
+    std::wstring error;
+};
+
+UpdateMsg* NewUpdateMsg ()
+{
+    return new UpdateMsg ();
+}
+
+void FreeUpdateMsg (UpdateMsg* m) noexcept
+{
+    delete m;
+}
+
+struct UpdateMsgDeleter
+{
+    void operator() (UpdateMsg* m) const noexcept { FreeUpdateMsg (m); }
+};
+using UpdateMsgOwner = std::unique_ptr<UpdateMsg, UpdateMsgDeleter>;
+
+// Shared state of one update check/download attempt. The worker only touches this context (plus a
+// raw HWND for wake-up posts), never the Impl, so it may safely outlive the UI while the UI
+// closes the drawer, starts a new attempt or is destroyed. Results are queued here and drained
+// on the UI thread; every message carries the attempt generation token.
+struct UpdateContext
+{
+    HWND target = nullptr;
+    uint64_t token = 0;
+    Http::CancelToken cancel;
+    std::mutex mutex;
+    std::condition_variable doneCv;
+    std::atomic<bool> finished {false};
+    std::vector<UpdateMsg*> pending;
+    std::thread thread;
+
+    ~UpdateContext ()
+    {
+        std::vector<UpdateMsg*> leftover;
+        {
+            std::lock_guard<std::mutex> lk (mutex);
+            leftover.swap (pending);
+        }
+        for (UpdateMsg* m : leftover)
+            FreeUpdateMsg (m);
+        if (thread.joinable ())
+            thread.detach ();
+    }
+
+    void Push (UpdateMsg* m)
+    {
+        if (! m)
+            return;
+        m->token = token;
+        {
+            std::lock_guard<std::mutex> lk (mutex);
+            pending.push_back (m);
+        }
+        if (target)
+            PostMessageW (target, kMsgUpdate, 0, 0);
+    }
+
+    std::vector<UpdateMsg*> TakePending ()
+    {
+        std::vector<UpdateMsg*> out;
+        std::lock_guard<std::mutex> lk (mutex);
+        out.swap (pending);
+        return out;
+    }
+
+    void MarkFinished ()
+    {
+        finished.store (true);
+        doneCv.notify_all ();
+    }
+
+    bool WaitFinished (int timeoutMs)
+    {
+        std::unique_lock<std::mutex> lk (mutex);
+        const auto deadline = std::chrono::steady_clock::now () + std::chrono::milliseconds (timeoutMs);
+        while (! finished.load ())
+        {
+            const auto now = std::chrono::steady_clock::now ();
+            if (now >= deadline)
+                break;
+            const auto left = deadline - now;
+            const auto slice = left < std::chrono::milliseconds (50) ? left : std::chrono::milliseconds (50);
+            doneCv.wait_for (lk, slice);
+        }
+        return finished.load ();
+    }
+};
+
 } // namespace
 
 enum Widget
@@ -1529,6 +1665,7 @@ enum Widget
     WTabBeat,
     WBeatCopy,
     WBeatRetry,
+    WUpdateAction,
 };
 
 struct NativeUi::Impl
@@ -1703,6 +1840,21 @@ struct NativeUi::Impl
     int qrLoggedCode = 0;
     bool qrRiskControl = false;
     bool qrErrorLogged = false;
+    // In-plugin update state (settings drawer section 05). The worker thread only touches its
+    // shared UpdateContext; every field below is owned by the UI thread.
+    UpdateState updateState = UpdateState::Idle;
+    std::wstring updateStatus;
+    std::wstring updateStatusShown; // fitted copy actually laid out and drawn
+    std::wstring updateError;
+    std::wstring updateVersionText;
+    std::wstring updateLatestVersion;
+    std::wstring updateSetupName;
+    std::wstring updateSetupPath;
+    std::wstring updateExpectedSha256;
+    uint64_t updateGot = 0;
+    uint64_t updateTotal = 0;
+    uint64_t updateToken = 0;
+    std::shared_ptr<UpdateContext> updateCtx;
 
     std::wstring cookieHint;
     std::wstring qualityHint;
@@ -1789,6 +1941,10 @@ struct NativeUi::Impl
     D2D1_RECT_F rSaveBtn {};
     D2D1_RECT_F rClearCacheBtn {};
     D2D1_RECT_F rSaveStatus {};
+    D2D1_RECT_F rUpdateLabel {};
+    D2D1_RECT_F rUpdateVersion {};
+    D2D1_RECT_F rUpdateStatus {};
+    D2D1_RECT_F rUpdateBtn {};
 
     explicit Impl (std::function<void (const std::wstring&)> logger, std::function<void ()> destroyedCb = {},
                    std::shared_ptr<ProjectStateStore> store = nullptr)
@@ -1796,6 +1952,8 @@ struct NativeUi::Impl
     {
         cookieHint = L"用于获取无损 FLAC（需黑胶 VIP）。可粘贴完整 Cookie、MUSIC_U=... 或裸 token。以明文保存在本机 .runtime\\config.json，不会上传。";
         qualityHint = L"无 VIP 时自动降级为 320k MP3；始终保留网易云原格式，不转 WAV。";
+        updateVersionText = L"当前版本 v" + Update::CurrentVersion ();
+        updateStatus = L"尚未检查更新";
     }
     ~Impl ()
     {
@@ -2951,6 +3109,20 @@ struct NativeUi::Impl
         rDataNote = {bx, by, bx + bw, by + dataNoteH};
         by += dataNoteH + 16.f;
 
+        // 04 版本与更新 (after 03 runtime dir, before the bottom Save / Clear row)
+        rUpdateLabel = {bx, by, bx + bw, by + labelH};
+        IDWriteTextFormat* fUpdateVer = gfx.Format (10.5f, 400, 8 | 16);
+        const float verTextW = gfx.Measure (updateVersionText, fUpdateVer, bw).width + 4.f;
+        rUpdateVersion = {std::max (bx, bx + bw - verTextW), by, bx + bw, by + labelH};
+        by += labelH + 6.f;
+        IDWriteTextFormat* fUpdateStatus = gfx.Format (10.5f, 400, 1);
+        updateStatusShown = FitStatusText (updateStatus, fUpdateStatus, bw, 34.f);
+        const float updStatusH = std::max (16.f, gfx.Measure (updateStatusShown, fUpdateStatus, bw).height);
+        rUpdateStatus = {bx, by, bx + bw, by + updStatusH};
+        by += updStatusH + 8.f;
+        const float updBtnW = std::min (bw, std::max (120.f, (bw - 10.f) * 0.56f));
+        rUpdateBtn = {bx, by, bx + updBtnW, by + 34.f};
+        by += 34.f + 16.f;
         rSaveBtn = {bx, by, bx + (bw - 10.f) * 0.56f, by + 34.f};
         rClearCacheBtn = {rSaveBtn.right + 10.f, by, bx + bw, by + 34.f};
         by += 34.f + 10.f;
@@ -3353,6 +3525,8 @@ struct NativeUi::Impl
                 const D2D1_RECT_F sr = drawerRect (r);
                 return sr.right > sr.left && sr.top >= rDrawerHeader.bottom - 1e-4f && sr.bottom <= H + 1e-4f;
             };
+            if (bodyBtnVisible (rUpdateBtn) && InRect (drawerRect (rUpdateBtn), x, y) && UpdateButtonEnabled ())
+                return WUpdateAction;
             if (bodyBtnVisible (rSaveBtn) && InRect (drawerRect (rSaveBtn), x, y))
                 return WSave;
             if (bodyBtnVisible (rClearCacheBtn) && InRect (drawerRect (rClearCacheBtn), x, y))
@@ -3489,6 +3663,18 @@ struct NativeUi::Impl
     void OnQrMessage (QrMsg* msg);
     void ApplyQrConfirmed (const std::wstring& rawCookie);
     void FocusCookieFromGuide ();
+    bool UpdateButtonEnabled () const;
+    std::wstring UpdateButtonLabel () const;
+    std::wstring UpdateStatusForProgress () const;
+    std::wstring FitStatusText (const std::wstring& text, IDWriteTextFormat* fmt, float width, float maxHeight);
+    void StartUpdateCheck ();
+    void CancelUpdateDownload ();
+    void InstallUpdateAction ();
+    void UpdateButtonAction ();
+    void StopUpdateThread (bool waitForExit);
+    static void RunUpdateThread (std::shared_ptr<UpdateContext> ctx, std::wstring dataDir, std::wstring currentVersion);
+    void DrainUpdatePending ();
+    void OnUpdateMessage (UpdateMsg* msg);
     void LogLayoutMetrics ();
     void LogLayoutRects ();
     void ApplyFontTest (const std::wstring& family);
@@ -3854,6 +4040,7 @@ void NativeUi::Impl::ShutdownCore (bool destroyWindow)
     JoinThread (coverThread, L"cover");
     JoinThread (beatThread, L"beat");
     StopQrThread (true);
+    StopUpdateThread (true);
 
     // 3. Window-bound cleanup only while the window handle is still valid; a null handle must
     // never reach KillTimer / window-filtered PeekMessage (that would hit the host's queue).
@@ -5230,6 +5417,389 @@ void NativeUi::Impl::FocusCookieFromGuide ()
     InvalidateRect (hwnd, nullptr, FALSE);
 }
 
+// --- in-plugin update (settings drawer section 05) -----------------------------------------
+
+bool NativeUi::Impl::UpdateButtonEnabled () const
+{
+    return updateState != UpdateState::Checking && updateState != UpdateState::Cancelling &&
+           updateState != UpdateState::Launched;
+}
+
+std::wstring NativeUi::Impl::UpdateButtonLabel () const
+{
+    switch (updateState)
+    {
+    case UpdateState::Checking:
+        return L"正在检查…";
+    case UpdateState::Downloading:
+        return L"取消下载";
+    case UpdateState::Cancelling:
+        return L"正在取消…";
+    case UpdateState::ReadyToInstall:
+        return L"安装更新";
+    case UpdateState::Launched:
+        return L"安装器运行中";
+    case UpdateState::Error:
+        return L"重试更新";
+    case UpdateState::Idle:
+    case UpdateState::UpToDate:
+    case UpdateState::Ahead:
+    default:
+        return L"检查更新";
+    }
+}
+
+std::wstring NativeUi::Impl::UpdateStatusForProgress () const
+{
+    std::wstring s = L"发现新版本 v" + updateLatestVersion + L"，正在下载";
+    if (updateTotal > 0)
+    {
+        const uint64_t pct = std::min<uint64_t> (100, updateGot * 100 / updateTotal);
+        s += L" " + std::to_wstring (pct) + L"%（" + FormatBytes (updateGot) + L" / " +
+             FormatBytes (updateTotal) + L"）";
+    }
+    else if (updateGot > 0)
+    {
+        s += L" " + FormatBytes (updateGot);
+    }
+    else
+    {
+        s += L"…";
+    }
+    return s;
+}
+
+std::wstring NativeUi::Impl::FitStatusText (const std::wstring& text, IDWriteTextFormat* fmt, float width,
+                                            float maxHeight)
+{
+    if (text.empty () || gfx.Measure (text, fmt, width).height <= maxHeight + 0.5f)
+        return text;
+    std::wstring cut = text;
+    while (cut.size () > 4 && gfx.Measure (cut + L"…", fmt, width).height > maxHeight + 0.5f)
+        cut.resize (cut.size () - 2);
+    return cut + L"…";
+}
+
+void NativeUi::Impl::UpdateButtonAction ()
+{
+    switch (updateState)
+    {
+    case UpdateState::Idle:
+    case UpdateState::UpToDate:
+    case UpdateState::Ahead:
+    case UpdateState::Error:
+        StartUpdateCheck ();
+        break;
+    case UpdateState::Downloading:
+        CancelUpdateDownload ();
+        break;
+    case UpdateState::ReadyToInstall:
+        InstallUpdateAction ();
+        break;
+    default:
+        break; // Checking / Cancelling / Launched: disabled states
+    }
+}
+
+void NativeUi::Impl::StartUpdateCheck ()
+{
+    if (! hwnd)
+        return;
+    if (updateState == UpdateState::Checking || updateState == UpdateState::Downloading ||
+        updateState == UpdateState::Cancelling || updateState == UpdateState::Launched)
+        return;
+    StopUpdateThread (false);
+    const uint64_t token = updateToken;
+    updateState = UpdateState::Checking;
+    updateStatus = L"正在检查最新版本…";
+    updateError.clear ();
+    updateLatestVersion.clear ();
+    updateSetupName.clear ();
+    updateSetupPath.clear ();
+    updateExpectedSha256.clear ();
+    updateGot = 0;
+    updateTotal = 0;
+    layoutDirty = true;
+    EnsureLayout ();
+    UpdateChildren ();
+    if (hwnd)
+        InvalidateRect (hwnd, nullptr, FALSE);
+    auto ctx = std::make_shared<UpdateContext> ();
+    ctx->target = hwnd;
+    ctx->token = token;
+    updateCtx = ctx;
+    const std::wstring dataDir = Runtime::DataDir ().wstring ();
+    const std::wstring current = Update::CurrentVersion ();
+    ctx->thread = std::thread ([ctx, dataDir, current] () { RunUpdateThread (ctx, dataDir, current); });
+}
+
+void NativeUi::Impl::CancelUpdateDownload ()
+{
+    if (updateState != UpdateState::Downloading)
+        return;
+    if (updateCtx)
+        updateCtx->cancel.Cancel ();
+    updateState = UpdateState::Cancelling;
+    updateStatus = L"正在取消下载…";
+    layoutDirty = true;
+    EnsureLayout ();
+    UpdateChildren ();
+    if (hwnd)
+        InvalidateRect (hwnd, nullptr, FALSE);
+    Log (L"event=update-cancel");
+}
+
+void NativeUi::Impl::InstallUpdateAction ()
+{
+    if (updateState != UpdateState::ReadyToInstall)
+        return;
+    const Update::VerifyResult verify = Update::VerifyDownloadedPackage (updateSetupPath, updateExpectedSha256);
+    if (! verify.ok)
+    {
+        updateState = UpdateState::Error;
+        updateError = verify.error.empty () ? L"安装包校验失败，请重新下载" : verify.error;
+        updateStatus = updateError;
+        Log (L"event=update-launch ok=0 error=" + updateError);
+    }
+    else
+    {
+        const Update::InstallLocation loc = Update::ReadInstallLocation ();
+        const Update::LaunchResult launch =
+            Update::LaunchInstaller (updateSetupPath, loc, static_cast<unsigned long> (GetCurrentProcessId ()));
+        if (! launch.ok)
+        {
+            updateState = UpdateState::Error;
+            updateError = launch.error.empty () ? L"启动安装器失败" : launch.error;
+            updateStatus = updateError;
+            Log (L"event=update-launch ok=0 error=" + updateError);
+        }
+        else
+        {
+            updateState = UpdateState::Launched;
+            updateStatus = L"安装器已启动，请保存工程后退出 FL Studio 以自动完成更新";
+            Log (L"event=update-launch ok=1 ver=" + updateLatestVersion);
+        }
+    }
+    layoutDirty = true;
+    EnsureLayout ();
+    UpdateChildren ();
+    if (hwnd)
+        InvalidateRect (hwnd, nullptr, FALSE);
+}
+
+void NativeUi::Impl::StopUpdateThread (bool waitForExit)
+{
+    std::shared_ptr<UpdateContext> ctx = std::move (updateCtx);
+    updateCtx.reset ();
+    updateToken++;
+    if (! ctx)
+        return;
+    ctx->cancel.Cancel ();
+    if (ctx->finished.load ())
+    {
+        if (ctx->thread.joinable ())
+            ctx->thread.join ();
+        return;
+    }
+    if (waitForExit)
+        ctx->WaitFinished (3000);
+    if (ctx->finished.load ())
+    {
+        if (ctx->thread.joinable ())
+            ctx->thread.join ();
+        return;
+    }
+    // The worker only touches its shared context and a raw HWND, so it finishes on its own
+    // after the UI has moved on; detaching keeps teardown off the UI thread.
+    if (ctx->thread.joinable ())
+        ctx->thread.detach ();
+}
+
+void NativeUi::Impl::RunUpdateThread (std::shared_ptr<UpdateContext> ctx, std::wstring dataDir,
+                                      std::wstring currentVersion)
+{
+    struct FinishGuard
+    {
+        UpdateContext* ctx;
+        ~FinishGuard () { ctx->MarkFinished (); }
+    } finishGuard {ctx.get ()};
+    auto pushDone = [&ctx] (UpdateDoneKind kind, const std::wstring& error) {
+        UpdateMsgOwner m (NewUpdateMsg ());
+        m->kind = UpdateMsgKind::Done;
+        m->doneKind = kind;
+        m->error = error;
+        ctx->Push (m.release ());
+    };
+    try
+    {
+        const Update::CheckResult check = Update::CheckLatest (currentVersion, &ctx->cancel);
+        if (check.cancelled || ctx->cancel.Cancelled ())
+        {
+            pushDone (UpdateDoneKind::Cancelled, L"已取消");
+            return;
+        }
+        if (check.outcome == Update::CheckOutcome::Error)
+        {
+            pushDone (UpdateDoneKind::CheckError, check.error);
+            return;
+        }
+        if (check.outcome == Update::CheckOutcome::UpToDate || check.outcome == Update::CheckOutcome::Ahead)
+        {
+            UpdateMsgOwner m (NewUpdateMsg ());
+            m->kind = UpdateMsgKind::Done;
+            m->doneKind = check.outcome == Update::CheckOutcome::UpToDate ? UpdateDoneKind::UpToDate
+                                                                          : UpdateDoneKind::Ahead;
+            m->version = check.release.version.empty () ? check.release.tagName : check.release.version;
+            ctx->Push (m.release ());
+            return;
+        }
+        {
+            UpdateMsgOwner found (NewUpdateMsg ());
+            found->kind = UpdateMsgKind::Found;
+            found->version = check.release.version;
+            found->setupName = check.release.setupName;
+            ctx->Push (found.release ());
+        }
+        const Update::DownloadResult dl = Update::DownloadRelease (
+            check.release, dataDir, &ctx->cancel,
+            [&ctx] (uint64_t got, uint64_t total) {
+                UpdateMsgOwner p (NewUpdateMsg ());
+                p->kind = UpdateMsgKind::Progress;
+                p->got = got;
+                p->total = total;
+                ctx->Push (p.release ());
+            });
+        if (dl.cancelled || ctx->cancel.Cancelled ())
+        {
+            pushDone (UpdateDoneKind::Cancelled, L"已取消");
+            return;
+        }
+        if (! dl.ok)
+        {
+            pushDone (UpdateDoneKind::DownloadError, dl.error);
+            return;
+        }
+        UpdateMsgOwner m (NewUpdateMsg ());
+        m->kind = UpdateMsgKind::Done;
+        m->doneKind = UpdateDoneKind::Downloaded;
+        m->version = dl.version;
+        m->setupName = dl.setupName;
+        m->setupPath = dl.setupPath;
+        m->expectedSha256 = dl.expectedSha256;
+        m->bytes = dl.bytes;
+        ctx->Push (m.release ());
+    }
+    catch (const std::exception&)
+    {
+        pushDone (UpdateDoneKind::CheckError, L"检查更新时发生异常，请稍后重试");
+    }
+    catch (...)
+    {
+        pushDone (UpdateDoneKind::CheckError, L"检查更新时发生异常，请稍后重试");
+    }
+}
+
+void NativeUi::Impl::DrainUpdatePending ()
+{
+    std::shared_ptr<UpdateContext> ctx = updateCtx;
+    if (! ctx)
+        return;
+    const std::vector<UpdateMsg*> batch = ctx->TakePending ();
+    std::vector<UpdateMsgOwner> owners;
+    owners.reserve (batch.size ());
+    for (UpdateMsg* raw : batch)
+        owners.emplace_back (raw);
+    for (auto& owner : owners)
+        OnUpdateMessage (owner.get ());
+}
+
+void NativeUi::Impl::OnUpdateMessage (UpdateMsg* msg)
+{
+    if (! msg || msg->token == 0 || msg->token != updateToken)
+        return;
+    if (updateState == UpdateState::Idle || updateState == UpdateState::UpToDate ||
+        updateState == UpdateState::Ahead || updateState == UpdateState::ReadyToInstall ||
+        updateState == UpdateState::Launched || updateState == UpdateState::Error)
+        return; // terminal state of this generation: ignore late messages
+    switch (msg->kind)
+    {
+    case UpdateMsgKind::Found:
+        updateLatestVersion = msg->version;
+        updateSetupName = msg->setupName;
+        updateGot = 0;
+        updateTotal = 0;
+        updateState = UpdateState::Downloading;
+        updateStatus = UpdateStatusForProgress ();
+        Log (L"event=update-check ok=1 newer=1 current=" + Update::CurrentVersion () + L" latest=" +
+             updateLatestVersion);
+        break;
+    case UpdateMsgKind::Progress:
+        if (updateState != UpdateState::Downloading)
+            break; // keep the "正在取消下载…" text while Cancelling
+        updateGot = msg->got;
+        updateTotal = msg->total;
+        updateStatus = UpdateStatusForProgress ();
+        break;
+    case UpdateMsgKind::Done:
+        switch (msg->doneKind)
+        {
+        case UpdateDoneKind::Cancelled:
+            updateState = UpdateState::Idle;
+            updateStatus = L"已取消下载";
+            updateError.clear ();
+            updateGot = 0;
+            updateTotal = 0;
+            Log (L"event=update-download ok=0 cancelled=1");
+            break;
+        case UpdateDoneKind::CheckError:
+            updateState = UpdateState::Error;
+            updateError = msg->error.empty () ? L"检查更新失败" : msg->error;
+            updateStatus = updateError;
+            Log (L"event=update-check ok=0 error=" + updateError);
+            break;
+        case UpdateDoneKind::UpToDate:
+            updateState = UpdateState::UpToDate;
+            updateStatus = L"已是最新版本";
+            updateError.clear ();
+            Log (L"event=update-check ok=1 newer=0 reason=uptodate current=" + Update::CurrentVersion () +
+                 L" latest=" + msg->version);
+            break;
+        case UpdateDoneKind::Ahead:
+            updateState = UpdateState::Ahead;
+            updateStatus = L"当前版本高于最新发布版";
+            updateError.clear ();
+            Log (L"event=update-check ok=1 newer=0 reason=ahead current=" + Update::CurrentVersion () +
+                 L" latest=" + msg->version);
+            break;
+        case UpdateDoneKind::Downloaded:
+            updateState = UpdateState::ReadyToInstall;
+            updateLatestVersion = msg->version;
+            updateSetupName = msg->setupName;
+            updateSetupPath = msg->setupPath;
+            updateExpectedSha256 = msg->expectedSha256;
+            updateGot = msg->bytes;
+            updateTotal = msg->bytes;
+            updateStatus = L"新版本 v" + msg->version + L" 已下载并通过 SHA-256 校验，请保存工程";
+            updateError.clear ();
+            Log (L"event=update-download ok=1 ver=" + msg->version + L" bytes=" +
+                 std::to_wstring (msg->bytes) + L" sha256=" + msg->expectedSha256);
+            break;
+        case UpdateDoneKind::DownloadError:
+            updateState = UpdateState::Error;
+            updateError = msg->error.empty () ? L"下载更新失败" : msg->error;
+            updateStatus = updateError;
+            Log (L"event=update-download ok=0 error=" + updateError);
+            break;
+        }
+        break;
+    }
+    layoutDirty = true;
+    EnsureLayout ();
+    UpdateChildren ();
+    if (hwnd)
+        InvalidateRect (hwnd, nullptr, FALSE);
+}
+
 void NativeUi::Impl::OpenSettings ()
 {
     if (settingsOpen)
@@ -5543,6 +6113,7 @@ void NativeUi::Impl::LogLayoutRects ()
     add (L"cookieBox=", rCookieBox);
     add (L"cookieEdit=", rCookieEdit);
     add (L"saveBtn=", rSaveBtn);
+    add (L"updateBtn=", rUpdateBtn);
     add (L"qualityCombo=", rQualityCombo);
     add (L"linkEdit=", rLinkEdit);
     add (L"cover=", rCover);
@@ -5573,6 +6144,8 @@ void NativeUi::Impl::LogLayoutRects ()
     };
     line += L" qrStatusHex=" + (qrStatus.empty () ? std::wstring (L"-") : hexW (qrStatus));
     line += L" qrDetailHex=" + (qrDetail.empty () ? std::wstring (L"-") : hexW (qrDetail));
+    line += L" updateState=" + std::to_wstring (static_cast<int> (updateState));
+    line += L" updateStatusHex=" + (updateStatusShown.empty () ? std::wstring (L"-") : hexW (updateStatusShown));
     add (L"qrBtn=", rQrBtn);
     add (L"qrBox=", rQrBox);
     add (L"qrCookieBtn=", rQrCookieBtn);
@@ -5778,7 +6351,8 @@ void NativeUi::Impl::OnLButtonDown (float x, float y)
             FocusEditAt (editCookie, er, x, y);
             return;
         }
-        if (w == WSettingsClose || w == WSave || w == WClearCache || w == WQrLogin || w == WQrCookieGuide)
+        if (w == WSettingsClose || w == WSave || w == WClearCache || w == WQrLogin || w == WQrCookieGuide ||
+            w == WUpdateAction)
         {
             active = w;
             SetCapture (hwnd);
@@ -5879,6 +6453,9 @@ void NativeUi::Impl::OnLButtonUp (float x, float y)
         break;
     case WClearCache:
         ClearCacheAction ();
+        break;
+    case WUpdateAction:
+        UpdateButtonAction ();
         break;
     case WQrLogin:
         StartQrLogin ();
@@ -6947,6 +7524,10 @@ LRESULT CALLBACK NativeUi::Impl::WndProc (HWND hwnd, UINT msg, WPARAM wp, LPARAM
         self->OnQrMessage (owner.get ());
         return 0;
     }
+    case kMsgUpdate:
+        if (! self->coreShutdownDone_)
+            self->DrainUpdatePending ();
+        return 0;
     case kMsgLinkEnter:
         self->StartResolve ();
         return 0;
@@ -7874,6 +8455,30 @@ void NativeUi::Impl::RenderDrawer (ID2D1RenderTarget* rt)
         DrawUiText (gfx, rt, dataDirNote, shifted (rDataNote), gfx.Format (10.5f, 400, 2 | 8),
                     dataDirWarn ? Pal::Danger : Pal::TextTertiary);
 
+    DrawUiText (gfx, rt, L"04  版本与更新", shifted (rUpdateLabel), fLabel, Pal::TextPrimary);
+    DrawUiText (gfx, rt, updateVersionText, shifted (rUpdateVersion), gfx.Format (10.5f, 400, 8 | 16),
+                Pal::TextTertiary);
+    D2D1_COLOR_F updateStatusColor = Pal::TextSecondary;
+    if (updateState == UpdateState::Error)
+        updateStatusColor = Pal::Danger;
+    else if (updateState == UpdateState::ReadyToInstall || updateState == UpdateState::UpToDate)
+        updateStatusColor = Pal::Success;
+    else if (updateState == UpdateState::Downloading || updateState == UpdateState::Checking)
+        updateStatusColor = Pal::Accent;
+    DrawUiText (gfx, rt, updateStatusShown, shifted (rUpdateStatus), fHint, updateStatusColor);
+    {
+        D2D1_RECT_F ub = shifted (rUpdateBtn);
+        const bool updateEnabled = UpdateButtonEnabled ();
+        const bool updateHover = updateEnabled && hover == WUpdateAction;
+        if (updateEnabled && active == WUpdateAction)
+        {
+            ub.top += 1.f;
+            ub.bottom += 1.f;
+        }
+        FillRound (rt, ub, 2.f, ! updateEnabled ? Hex (0x2D1B1A) : (updateHover ? Pal::AccentStrong : Pal::Accent));
+        DrawUiText (gfx, rt, UpdateButtonLabel (), ub, gfx.Format (12.f, 700, 4 | 8),
+                    ! updateEnabled ? Hex (0x8F6865) : Pal::OnAccent);
+    }
     D2D1_RECT_F sr = shifted (rSaveBtn);
     const bool saveHover = hover == WSave;
     if (active == WSave)

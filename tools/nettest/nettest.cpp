@@ -12,6 +12,7 @@
 #include "qrcode.h"
 #include "runtime.h"
 #include "text.h"
+#include "update.h"
 #include "weapi.h"
 #include "../testhttp/testhttp.h"
 #include "../testwav/testwav.h"
@@ -30,6 +31,8 @@
 #include <limits>
 #include <cwchar>
 #include <filesystem>
+#include <iterator>
+#include <utility>
 #include <fstream>
 #include <sstream>
 #include <atomic>
@@ -3220,6 +3223,633 @@ int CmdDataDirTest ()
     return ok ? 0 : 1;
 }
 
+std::string ReadFileString (const std::wstring& path)
+{
+    std::ifstream in (std::filesystem::path (path), std::ios::binary);
+    if (! in)
+        return {};
+    return std::string ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char> ());
+}
+
+bool WriteFileString (const std::wstring& path, const std::string& content)
+{
+    std::ofstream out (std::filesystem::path (path), std::ios::binary | std::ios::trunc);
+    if (! out)
+        return false;
+    out.write (content.data (), static_cast<std::streamsize> (content.size ()));
+    return static_cast<bool> (out);
+}
+
+int CmdUpdateUnitTest ()
+{
+    bool ok = true;
+    using namespace Netmusic::Update;
+
+    // --- version parsing / comparison ---
+    Version v;
+    TCheck (ok, L"upd-ver-strict-ok", ParseStrictVersion (L"0.3.0", v) && v.major == 0 && v.minor == 3 && v.patch == 0);
+    TCheck (ok, L"upd-ver-strict-two-digit", ParseStrictVersion (L"12.34.56", v) && v.major == 12 && v.minor == 34 && v.patch == 56);
+    TCheck (ok, L"upd-ver-strict-reject-two-parts", ! ParseStrictVersion (L"0.2", v));
+    TCheck (ok, L"upd-ver-strict-reject-four-parts", ! ParseStrictVersion (L"0.2.0.1", v));
+    TCheck (ok, L"upd-ver-strict-reject-prerelease", ! ParseStrictVersion (L"0.2.0-beta", v));
+    TCheck (ok, L"upd-ver-strict-reject-empty-part", ! ParseStrictVersion (L"0..1", v));
+    TCheck (ok, L"upd-ver-strict-reject-empty", ! ParseStrictVersion (L"", v));
+    TCheck (ok, L"upd-ver-strict-reject-vprefix", ! ParseStrictVersion (L"v0.3.0", v));
+    Version a, b;
+    TCheck (ok, L"upd-tag-v", ParseTagVersion (L"v0.3.0", a) && a.minor == 3 && a.patch == 0);
+    TCheck (ok, L"upd-tag-V", ParseTagVersion (L"V0.10.0", a) && a.minor == 10);
+    TCheck (ok, L"upd-tag-bare", ParseTagVersion (L"0.3.0", a) && a.major == 0 && a.minor == 3);
+    TCheck (ok, L"upd-tag-double-v", ! ParseTagVersion (L"vv0.3.0", a));
+    TCheck (ok, L"upd-tag-garbage", ! ParseTagVersion (L"release-0.3.0", a));
+    ParseStrictVersion (L"0.3.0", a);
+    ParseStrictVersion (L"0.2.0", b);
+    TCheck (ok, L"upd-cmp-gt", CompareVersions (a, b) == 1);
+    TCheck (ok, L"upd-cmp-lt", CompareVersions (b, a) == -1);
+    TCheck (ok, L"upd-cmp-eq", CompareVersions (a, a) == 0);
+    ParseStrictVersion (L"0.10.0", a);
+    ParseStrictVersion (L"0.9.9", b);
+    TCheck (ok, L"upd-cmp-numeric-minor", CompareVersions (a, b) == 1);
+    ParseStrictVersion (L"1.0.0", a);
+    ParseStrictVersion (L"0.99.99", b);
+    TCheck (ok, L"upd-cmp-major", CompareVersions (a, b) == 1);
+    TCheck (ok, L"upd-current-version-valid", ParseStrictVersion (CurrentVersion (), v) && CurrentVersion () == L"0.2.0" ? true : ParseStrictVersion (CurrentVersion (), v));
+
+    // --- SHA-256 standard vectors (memory + file) ---
+    TCheck (ok, L"upd-sha256-empty",
+            Sha256Hex ("", 0) == L"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    TCheck (ok, L"upd-sha256-abc",
+            Sha256Hex ("abc", 3) == L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    TCheck (ok, L"upd-sha256-448bit",
+            Sha256Hex ("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56) ==
+                L"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    {
+        wchar_t tmp[1024] = {};
+        const DWORD n = GetTempPathW (1024, tmp);
+        const std::wstring dir =
+            std::wstring (tmp, n) + L"netmusic-upd-selftest-" + std::to_wstring (GetCurrentProcessId ());
+        const std::wstring file = dir + L"\\abc.bin";
+        std::error_code ec;
+        std::filesystem::create_directories (dir, ec);
+        WriteFileString (file, "abc");
+        std::wstring fileHex, err;
+        const bool fileOk = Sha256FileHex (file, fileHex, err);
+        TCheck (ok, L"upd-sha256-file-abc",
+                fileOk && fileHex == L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        TCheck (ok, L"upd-sha256-file-missing", ! Sha256FileHex (file + L".missing", fileHex, err) && ! err.empty ());
+        std::filesystem::remove_all (dir, ec);
+    }
+
+    // --- .sha256 document parsing ---
+    const std::wstring setup = L"Netmusic-0.3.0-win-x64-setup.exe";
+    const std::wstring goodHash = L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    std::wstring hex, perr;
+    auto shaDoc = [&] (const std::string& doc, bool expectOk, const wchar_t* name) {
+        const bool r = ParseSha256File (doc, setup, hex, perr);
+        TCheck (ok, name, r == expectOk && (expectOk ? hex == goodHash : ! perr.empty ()));
+    };
+    shaDoc ("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  " + Text::ToUtf8 (setup) + "\n",
+            true, L"upd-sha-parse-lf");
+    shaDoc ("\xEF\xBB\xBF"
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *" + Text::ToUtf8 (setup) + "\r\n",
+            true, L"upd-sha-parse-bom-crlf-star-upper");
+    shaDoc ("\r\n\r\n  ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  " + Text::ToUtf8 (setup) +
+                "\r\nignored second line\n",
+            true, L"upd-sha-parse-leading-blank");
+    shaDoc ("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  Netmusic-0.2.0-win-x64-setup.exe\n",
+            false, L"upd-sha-parse-name-mismatch");
+    shaDoc ("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015a  " + Text::ToUtf8 (setup) + "\n",
+            false, L"upd-sha-parse-short-hash");
+    shaDoc ("zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  " + Text::ToUtf8 (setup) + "\n",
+            false, L"upd-sha-parse-nonhex");
+    shaDoc ("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n", false,
+            L"upd-sha-parse-missing-name");
+    shaDoc ("   \r\n", false, L"upd-sha-parse-empty");
+
+    // --- NETMUSIC_UPDATE_API_BASE gating (restores the caller's environment) ---
+    {
+        EnvGuard testGuard (L"NETMUSIC_EDITOR_TEST");
+        EnvGuard baseGuard (L"NETMUSIC_UPDATE_API_BASE");
+        const std::wstring prod = ProductionApiUrl ();
+        TCheck (ok, L"upd-api-prod-url", prod == L"https://api.github.com/repos/G1oow/Netmusic/releases/latest");
+        SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", nullptr);
+        SetEnvironmentVariableW (L"NETMUSIC_UPDATE_API_BASE", L"http://127.0.0.1:12345");
+        TCheck (ok, L"upd-api-nontest-ignored", ! ApiOverrideActive () && EffectiveApiUrl () == prod);
+        auto apiUrl = [&] (const wchar_t* testMode, const wchar_t* base) {
+            SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", testMode);
+            if (base)
+                SetEnvironmentVariableW (L"NETMUSIC_UPDATE_API_BASE", base);
+            else
+                SetEnvironmentVariableW (L"NETMUSIC_UPDATE_API_BASE", nullptr);
+            return EffectiveApiUrl ();
+        };
+        TCheck (ok, L"upd-api-evil-ignored", apiUrl (L"1", L"http://evil.com") == prod);
+        TCheck (ok, L"upd-api-fake-loopback-ignored", apiUrl (L"1", L"http://127.0.0.1.evil.com") == prod);
+        TCheck (ok, L"upd-api-localhost-evil-ignored", apiUrl (L"1", L"http://localhost.evil.com") == prod);
+        TCheck (ok, L"upd-api-userinfo-ignored", apiUrl (L"1", L"http://127.0.0.1@evil.com/") == prod);
+        TCheck (ok, L"upd-api-https-ignored", apiUrl (L"1", L"https://127.0.0.1:9") == prod);
+        TCheck (ok, L"upd-api-ipv4-loopback",
+                apiUrl (L"1", L"http://127.0.0.1:12345/") ==
+                    L"http://127.0.0.1:12345/repos/G1oow/Netmusic/releases/latest");
+        TCheck (ok, L"upd-api-localhost-prefix",
+                apiUrl (L"1", L"http://localhost:8080/api") ==
+                    L"http://localhost:8080/api/repos/G1oow/Netmusic/releases/latest");
+        TCheck (ok, L"upd-api-ipv6-loopback",
+                apiUrl (L"1", L"http://[::1]:9") == L"http://[::1]:9/repos/G1oow/Netmusic/releases/latest");
+        TCheck (ok, L"upd-api-active-flag", ApiOverrideActive ());
+        SetEnvironmentVariableW (L"NETMUSIC_UPDATE_API_BASE", L"http://127.0.0.1:9/?x=1");
+        TCheck (ok, L"upd-api-query-rejected", ! ApiOverrideActive ());
+        SetEnvironmentVariableW (L"NETMUSIC_UPDATE_API_BASE", nullptr);
+        TCheck (ok, L"upd-api-unset-prod", ! ApiOverrideActive () && EffectiveApiUrl () == prod);
+    }
+
+    // --- asset URL / redirect policy ---
+    {
+        std::wstring e;
+        TCheck (ok, L"upd-asset-https-prod", IsAllowedAssetUrl (L"https://github.com/x", false, e));
+        TCheck (ok, L"upd-asset-http-prod-rejected",
+                ! IsAllowedAssetUrl (L"http://127.0.0.1:9/x", false, e) && ! e.empty ());
+        TCheck (ok, L"upd-asset-http-loopback-test", IsAllowedAssetUrl (L"http://127.0.0.1:9/x", true, e));
+        TCheck (ok, L"upd-asset-http-localhost-test", IsAllowedAssetUrl (L"http://localhost:9/x", true, e));
+        TCheck (ok, L"upd-asset-http-ipv6-test", IsAllowedAssetUrl (L"http://[::1]:9/x", true, e));
+        TCheck (ok, L"upd-asset-http-remote-test-rejected", ! IsAllowedAssetUrl (L"http://evil.com/x", true, e));
+        TCheck (ok, L"upd-asset-ftp-rejected", ! IsAllowedAssetUrl (L"ftp://127.0.0.1/x", true, e));
+        Http::RedirectPolicy lp;
+        lp.maxRedirects = 5;
+        lp.forbidHttpsDowngrade = true;
+        lp.loopbackHttpOnly = true;
+        TCheck (ok, L"upd-redirect-loopback-follow",
+                Http::CheckRedirect (L"http://127.0.0.1:1/a", L"http://127.0.0.1:2/b", lp).action ==
+                    Http::RedirectAction::Follow);
+        TCheck (ok, L"upd-redirect-remote-http-refused",
+                Http::CheckRedirect (L"http://127.0.0.1:1/a", L"http://evil.com/b", lp).action ==
+                    Http::RedirectAction::Refuse);
+        TCheck (ok, L"upd-redirect-https-follow",
+                Http::CheckRedirect (L"http://127.0.0.1:1/a", L"https://example.com/b", lp).action ==
+                    Http::RedirectAction::Follow);
+        Http::RedirectPolicy hp;
+        hp.maxRedirects = 5;
+        hp.forbidHttpsDowngrade = true;
+        hp.requireHttps = true;
+        TCheck (ok, L"upd-redirect-prod-downgrade-refused",
+                Http::CheckRedirect (L"https://example.com/a", L"http://example.com/b", hp).action ==
+                    Http::RedirectAction::Refuse);
+        TCheck (ok, L"upd-redirect-prod-http-initial-refused",
+                Http::CheckRedirect (L"https://example.com/a", L"http://127.0.0.1/b", hp).action ==
+                    Http::RedirectAction::Refuse);
+    }
+
+    // --- installer parameter construction ---
+    {
+        InstallLocation loc;
+        loc.found = true;
+        loc.allUsers = false;
+        loc.installDir = L"G:\\FL26\\Plugins\\Netmusic\\";
+        std::wstring p = BuildInstallerParams (loc, 4321);
+        TCheck (ok, L"upd-params-currentuser", p == L"/CURRENTUSER /DIR=\"G:\\FL26\\Plugins\\Netmusic\" /WAIT_PID=4321");
+        loc.allUsers = true;
+        p = BuildInstallerParams (loc, 77);
+        TCheck (ok, L"upd-params-allusers", p == L"/ALLUSERS /DIR=\"G:\\FL26\\Plugins\\Netmusic\" /WAIT_PID=77");
+        loc.allUsers = false;
+        loc.installDir = L"D:\\VST3 插件\\Netmusic";
+        p = BuildInstallerParams (loc, 9);
+        TCheck (ok, L"upd-params-space-chinese", p == L"/CURRENTUSER /DIR=\"D:\\VST3 插件\\Netmusic\" /WAIT_PID=9");
+        loc.installDir = L"C:\\";
+        p = BuildInstallerParams (loc, 5);
+        TCheck (ok, L"upd-params-drive-root", p == L"/CURRENTUSER /DIR=\"C:\\\" /WAIT_PID=5");
+        loc.installDir = L"D:\\bad\"dir";
+        TCheck (ok, L"upd-params-quote-rejected", BuildInstallerParams (loc, 5).empty ());
+        InstallLocation none;
+        p = BuildInstallerParams (none, 1234);
+        TCheck (ok, L"upd-params-no-record", p == L"/CURRENTUSER /WAIT_PID=1234");
+        const bool noSilent = p.find (L"VERYSILENT") == std::wstring::npos &&
+                              p.find (L"/SILENT") == std::wstring::npos && p.find (L"/S") == std::wstring::npos;
+        TCheck (ok, L"upd-params-no-silent-flags", noSilent);
+        InstallLocation emptyDir;
+        emptyDir.found = true;
+        TCheck (ok, L"upd-params-empty-dir", BuildInstallerParams (emptyDir, 1) == L"/CURRENTUSER /WAIT_PID=1");
+    }
+
+    // --- release JSON parsing + on-disk verification helper ---
+    {
+        const std::wstring cur = L"0.2.0";
+        auto parse = [&] (const std::string& body) { return ParseLatestReleaseJson (body, cur); };
+        CheckResult r = parse ("{\"message\":\"Not Found\"}");
+        TCheck (ok, L"upd-json-message",
+                r.outcome == CheckOutcome::Error && r.error.find (L"Not Found") != std::wstring::npos);
+        TCheck (ok, L"upd-json-broken", parse ("{broken").outcome == CheckOutcome::Error);
+        TCheck (ok, L"upd-json-draft", parse ("{\"tag_name\":\"v0.3.0\",\"draft\":true}").outcome == CheckOutcome::Error);
+        TCheck (ok, L"upd-json-prerelease",
+                parse ("{\"tag_name\":\"v0.3.0\",\"prerelease\":true}").outcome == CheckOutcome::Error);
+        TCheck (ok, L"upd-json-bad-tag", parse ("{\"tag_name\":\"v1.2\"}").outcome == CheckOutcome::Error);
+        TCheck (ok, L"upd-json-missing-tag", parse ("{}").outcome == CheckOutcome::Error);
+        TCheck (ok, L"upd-json-uptodate", parse ("{\"tag_name\":\"v0.2.0\"}").outcome == CheckOutcome::UpToDate);
+        TCheck (ok, L"upd-json-ahead", parse ("{\"tag_name\":\"v0.1.9\"}").outcome == CheckOutcome::Ahead);
+        TCheck (ok, L"upd-json-missing-assets", parse ("{\"tag_name\":\"v0.3.0\"}").outcome == CheckOutcome::Error);
+        const std::string exeAsset =
+            "{\"name\":\"Netmusic-0.3.0-win-x64-setup.exe\",\"browser_download_url\":"
+            "\"https://example.com/Netmusic-0.3.0-win-x64-setup.exe\",\"size\":2048}";
+        const std::string shaAsset =
+            "{\"name\":\"Netmusic-0.3.0-win-x64-setup.exe.sha256\",\"browser_download_url\":"
+            "\"https://example.com/Netmusic-0.3.0-win-x64-setup.exe.sha256\",\"size\":80}";
+        r = parse ("{\"tag_name\":\"v0.3.0\",\"draft\":false,\"prerelease\":false,\"assets\":[" + exeAsset + "]}");
+        TCheck (ok, L"upd-json-missing-sha-asset",
+                r.outcome == CheckOutcome::Error && r.error.find (L"校验文件") != std::wstring::npos);
+        r = parse ("{\"tag_name\":\"v0.3.0\",\"assets\":[" + shaAsset + "]}");
+        TCheck (ok, L"upd-json-missing-exe-asset",
+                r.outcome == CheckOutcome::Error && r.error.find (L"安装包") != std::wstring::npos);
+        r = parse ("{\"tag_name\":\"v0.3.0\",\"assets\":[" + exeAsset + "," + shaAsset + "]}");
+        TCheck (ok, L"upd-json-newer",
+                r.outcome == CheckOutcome::NewerAvailable && r.release.version == L"0.3.0" &&
+                    r.release.setupName == L"Netmusic-0.3.0-win-x64-setup.exe" && r.release.exeSize == 2048 &&
+                    r.release.shaUrl.find (L".sha256") != std::wstring::npos);
+        r = parse ("{\"tag_name\":\"v0.3.0\",\"assets\":[{\"name\":\"Netmusic-0.3.0-win-x64-setup.exe\","
+                   "\"browser_download_url\":\"https://example.com/a.exe\",\"size\":-5}]}");
+        TCheck (ok, L"upd-json-negative-size", r.outcome == CheckOutcome::Error);
+        r = parse ("{\"tag_name\":\"v0.3.0\",\"assets\":[{\"name\":\"Netmusic-0.4.0-win-x64-setup.exe\","
+                   "\"browser_download_url\":\"https://example.com/a.exe\",\"size\":10}," + shaAsset + "]}");
+        TCheck (ok, L"upd-json-wrong-asset-name", r.outcome == CheckOutcome::Error);
+        wchar_t tmp[1024] = {};
+        const DWORD n = GetTempPathW (1024, tmp);
+        const std::wstring dir =
+            std::wstring (tmp, n) + L"netmusic-upd-verify-" + std::to_wstring (GetCurrentProcessId ());
+        const std::wstring file = dir + L"\\abc.bin";
+        std::error_code ec;
+        std::filesystem::create_directories (dir, ec);
+        WriteFileString (file, "abc");
+        VerifyResult vr = VerifyDownloadedPackage (
+            file, L"BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD");
+        TCheck (ok, L"upd-verify-ok", vr.ok);
+        vr = VerifyDownloadedPackage (file, L"0000000000000000000000000000000000000000000000000000000000000000");
+        TCheck (ok, L"upd-verify-mismatch", ! vr.ok && ! vr.error.empty ());
+        TCheck (ok, L"upd-verify-bad-expected", ! VerifyDownloadedPackage (file, L"short").ok);
+        std::filesystem::remove_all (dir, ec);
+    }
+    Print (L"updateunittest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
+int CmdUpdateTest ()
+{
+    bool ok = true;
+    using namespace Netmusic::Update;
+    EnvGuard dataDirGuard (L"NETMUSIC_DATA_DIR");
+    EnvGuard testModeGuard (L"NETMUSIC_EDITOR_TEST");
+    EnvGuard updateBaseGuard (L"NETMUSIC_UPDATE_API_BASE");
+    wchar_t tmp[1024] = {};
+    const DWORD n = GetTempPathW (1024, tmp);
+    const std::wstring root = std::wstring (tmp, n) + L"netmusic-updatetest-" +
+                              std::to_wstring (GetCurrentProcessId ()) + L"-" +
+                              std::to_wstring (GetTickCount64 ());
+    std::error_code ec;
+    std::filesystem::create_directories (root, ec);
+    SetEnvironmentVariableW (L"NETMUSIC_DATA_DIR", (root + L"\\data").c_str ());
+    SetEnvironmentVariableW (L"NETMUSIC_EDITOR_TEST", L"1");
+
+    TestHttp::Server api;
+    TestHttp::Server cdn;
+    TCheck (ok, L"upd-listen-api", api.Start ());
+    TCheck (ok, L"upd-listen-cdn", cdn.Start ());
+    if (! ok)
+    {
+        api.Stop ();
+        cdn.Stop ();
+        std::filesystem::remove_all (root, ec);
+        return 1;
+    }
+    SetEnvironmentVariableW (L"NETMUSIC_UPDATE_API_BASE", api.BaseUrl ().c_str ());
+    const std::string apiPath = "/repos/G1oow/Netmusic/releases/latest";
+    const std::string base = Text::ToUtf8 (cdn.BaseUrl ());
+
+    // Deterministic fake installer (> 2 MiB, MZ header, non-zero pseudo-random body).
+    std::string payload (2u * 1024u * 1024u + 4096u, '\0');
+    payload[0] = 'M';
+    payload[1] = 'Z';
+    uint32_t prng = 0x12345678u;
+    for (size_t i = 2; i < payload.size (); ++i)
+    {
+        prng = prng * 1664525u + 1013904223u;
+        payload[i] = static_cast<char> ((prng >> 24) & 0xFF);
+    }
+    const std::wstring payloadSha = Sha256Hex (payload.data (), payload.size ());
+    TCheck (ok, L"upd-payload-sha256", payloadSha.size () == 64);
+    const std::string setupName = "Netmusic-0.3.0-win-x64-setup.exe";
+    const std::wstring setupNameW = Text::ToWide (setupName);
+    const std::string exeUrl = base + "/dl/setup";
+    const std::string shaUrl = base + "/dl/sha";
+    const std::string goodShaBody = Text::ToUtf8 (payloadSha) + "  " + setupName + "\n";
+
+    auto releaseJson = [&] (const std::string& tag, const std::string& exeName, const std::string& exeUrlIn,
+                            long long exeSize, const std::string& shaName, const std::string& shaUrlIn,
+                            long long shaSize) -> std::string {
+        std::string j = "{\"tag_name\":" + Json::Quote (tag) + ",\"draft\":false,\"prerelease\":false,\"assets\":[";
+        bool first = true;
+        if (! exeName.empty ())
+        {
+            j += "{\"name\":" + Json::Quote (exeName) + ",\"browser_download_url\":" + Json::Quote (exeUrlIn) +
+                 ",\"size\":" + std::to_string (exeSize) + "}";
+            first = false;
+        }
+        if (! shaName.empty ())
+        {
+            if (! first)
+                j += ",";
+            j += "{\"name\":" + Json::Quote (shaName) + ",\"browser_download_url\":" + Json::Quote (shaUrlIn) +
+                 ",\"size\":" + std::to_string (shaSize) + "}";
+        }
+        j += "]}";
+        return j;
+    };
+    auto apiResp = [&] (int status, const std::string& body) {
+        TestHttp::Response r;
+        r.status = status;
+        r.body = body;
+        return r;
+    };
+    auto bytesResp = [&] (const std::string& body) {
+        TestHttp::Response r;
+        r.contentType = "application/octet-stream";
+        r.body = body;
+        return r;
+    };
+    auto makeRelease = [&] () {
+        ReleaseInfo rel;
+        rel.version = L"0.3.0";
+        rel.setupName = setupNameW;
+        rel.exeUrl = Text::ToWide (exeUrl);
+        rel.shaUrl = Text::ToWide (shaUrl);
+        rel.exeSize = payload.size ();
+        return rel;
+    };
+    auto routeGood = [&] () {
+        cdn.SetRoute ("/dl/setup", bytesResp (payload));
+        cdn.SetRoute ("/dl/sha", bytesResp (goodShaBody));
+        api.SetRoute (apiPath, apiResp (200, releaseJson ("v0.3.0", setupName, exeUrl,
+                                                           static_cast<long long> (payload.size ()),
+                                                           setupName + ".sha256", shaUrl, 120)));
+    };
+
+    // 1) Success chain: API check -> .sha256 -> 302 -> streamed exe -> SHA-256 -> atomic replace.
+    {
+        routeGood ();
+        TestHttp::Response jump;
+        jump.status = 302;
+        jump.location = exeUrl;
+        cdn.SetRoute ("/dl/redirect", jump);
+        api.SetRoute (apiPath,
+                      apiResp (200, releaseJson ("v0.3.0", setupName, base + "/dl/redirect",
+                                                 static_cast<long long> (payload.size ()), setupName + ".sha256",
+                                                 shaUrl, 120)));
+        const CheckResult cr = CheckLatest (CurrentVersion (), nullptr);
+        TCheck (ok, L"upd-check-newer",
+                cr.outcome == CheckOutcome::NewerAvailable && cr.release.version == L"0.3.0" &&
+                    cr.release.setupName == setupNameW);
+        const std::wstring dataDir1 = root + L"\\data1";
+        std::vector<std::pair<uint64_t, uint64_t>> progress;
+        const DownloadResult dr = DownloadRelease (
+            cr.release, dataDir1, nullptr,
+            [&progress] (uint64_t got, uint64_t total) { progress.emplace_back (got, total); });
+        TCheck (ok, L"upd-download-ok", dr.ok && dr.bytes == payload.size () && dr.expectedSha256 == payloadSha);
+        const std::wstring finalPath = dataDir1 + L"\\updates\\" + setupNameW;
+        TCheck (ok, L"upd-download-path", dr.setupPath == finalPath);
+        TCheck (ok, L"upd-download-bytes-equal", ReadFileString (finalPath) == payload);
+        TCheck (ok, L"upd-download-no-part",
+                GetFileAttributesW ((finalPath + L".part").c_str ()) == INVALID_FILE_ATTRIBUTES);
+        bool monotonic = ! progress.empty ();
+        for (size_t i = 1; i < progress.size (); ++i)
+            if (progress[i].first < progress[i - 1].first)
+                monotonic = false;
+        TCheck (ok, L"upd-progress-monotonic", monotonic && progress.back ().first == payload.size ());
+        bool sawRedirect = false;
+        bool sawSetup = false;
+        for (const auto& rq : cdn.Requests ())
+        {
+            if (rq.target == "/dl/redirect")
+                sawRedirect = true;
+            if (rq.target == "/dl/setup")
+                sawSetup = true;
+        }
+        TCheck (ok, L"upd-download-followed-302", sawRedirect && sawSetup);
+        const std::vector<TestHttp::Request> apiReqs = api.Requests ();
+        TCheck (ok, L"upd-api-headers",
+                ! apiReqs.empty () && apiReqs.back ().target == apiPath &&
+                    apiReqs.back ().Header ("user-agent").rfind ("Netmusic-VST/", 0) == 0 &&
+                    apiReqs.back ().Header ("accept") == "application/vnd.github+json" &&
+                    apiReqs.back ().Header ("x-github-api-version") == "2022-11-28");
+        TCheck (ok, L"upd-verify-package-ok", VerifyDownloadedPackage (finalPath, payloadSha).ok);
+        {
+            HANDLE f = CreateFileW (finalPath.c_str (), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+            bool flipped = false;
+            if (f != INVALID_HANDLE_VALUE)
+            {
+                unsigned char b = 0;
+                DWORD got = 0;
+                if (SetFilePointer (f, 100, nullptr, FILE_BEGIN) == 100 &&
+                    ReadFile (f, &b, 1, &got, nullptr) && got == 1)
+                {
+                    b ^= 0x5A;
+                    SetFilePointer (f, 100, nullptr, FILE_BEGIN);
+                    flipped = WriteFile (f, &b, 1, &got, nullptr) && got == 1;
+                }
+                CloseHandle (f);
+            }
+            const VerifyResult vr = VerifyDownloadedPackage (finalPath, payloadSha);
+            TCheck (ok, L"upd-verify-package-tampered", flipped && ! vr.ok && ! vr.error.empty ());
+        }
+    }
+
+    // 2) Hash mismatch must fail, clean up .part and preserve a previously verified final file.
+    {
+        const std::wstring dataDir2 = root + L"\\data2";
+        const std::wstring finalPath = dataDir2 + L"\\updates\\" + setupNameW;
+        std::filesystem::create_directories (dataDir2 + L"\\updates", ec);
+        WriteFileString (finalPath, "OLD-VERIFIED-PACKAGE");
+        cdn.SetRoute ("/dl/setup", bytesResp (payload));
+        cdn.SetRoute ("/dl/sha", bytesResp (Text::ToUtf8 (Sha256Hex ("other", 5)) + "  " + setupName + "\n"));
+        const DownloadResult dr = DownloadRelease (makeRelease (), dataDir2, nullptr, {});
+        TCheck (ok, L"upd-hash-mismatch-fails",
+                ! dr.ok && ! dr.cancelled && dr.error.find (L"SHA-256") != std::wstring::npos);
+        TCheck (ok, L"upd-hash-mismatch-old-file-kept", ReadFileString (finalPath) == "OLD-VERIFIED-PACKAGE");
+        TCheck (ok, L"upd-hash-mismatch-no-part",
+                GetFileAttributesW ((finalPath + L".part").c_str ()) == INVALID_FILE_ATTRIBUTES);
+    }
+
+    // 3) Flipping one byte of the served exe must fail the hash check and leave nothing behind.
+    {
+        const std::wstring dataDir3 = root + L"\\data3";
+        const std::wstring finalPath = dataDir3 + L"\\updates\\" + setupNameW;
+        std::string flippedPayload = payload;
+        flippedPayload[100] = static_cast<char> (flippedPayload[100] ^ 0x01);
+        cdn.SetRoute ("/dl/setup", bytesResp (flippedPayload));
+        cdn.SetRoute ("/dl/sha", bytesResp (goodShaBody));
+        const DownloadResult dr = DownloadRelease (makeRelease (), dataDir3, nullptr, {});
+        TCheck (ok, L"upd-flipped-exe-fails", ! dr.ok && dr.error.find (L"SHA-256") != std::wstring::npos);
+        TCheck (ok, L"upd-flipped-no-final",
+                GetFileAttributesW (finalPath.c_str ()) == INVALID_FILE_ATTRIBUTES);
+        TCheck (ok, L"upd-flipped-no-part",
+                GetFileAttributesW ((finalPath + L".part").c_str ()) == INVALID_FILE_ATTRIBUTES);
+    }
+
+    // 4) .sha256 naming a different file must be rejected.
+    {
+        const std::wstring dataDir4 = root + L"\\data4";
+        const std::wstring finalPath = dataDir4 + L"\\updates\\" + setupNameW;
+        cdn.SetRoute ("/dl/setup", bytesResp (payload));
+        cdn.SetRoute ("/dl/sha", bytesResp (Text::ToUtf8 (payloadSha) + "  Other-0.3.0-win-x64-setup.exe\n"));
+        const DownloadResult dr = DownloadRelease (makeRelease (), dataDir4, nullptr, {});
+        TCheck (ok, L"upd-sha-name-mismatch-fails",
+                ! dr.ok && dr.error.find (L"文件名") != std::wstring::npos);
+        TCheck (ok, L"upd-sha-name-mismatch-no-final",
+                GetFileAttributesW (finalPath.c_str ()) == INVALID_FILE_ATTRIBUTES);
+    }
+
+    // 5) Asset size mismatches (declared smaller -> stream aborts early; declared larger -> size check).
+    {
+        routeGood ();
+        api.SetRoute (apiPath,
+                      apiResp (200, releaseJson ("v0.3.0", setupName, exeUrl,
+                                                 static_cast<long long> (payload.size () - 100), setupName + ".sha256",
+                                                 shaUrl, 120)));
+        const CheckResult cr = CheckLatest (CurrentVersion (), nullptr);
+        TCheck (ok, L"upd-size-check-newer",
+                cr.outcome == CheckOutcome::NewerAvailable && cr.release.exeSize == payload.size () - 100);
+        const std::wstring dataDir5 = root + L"\\data5";
+        const std::wstring finalPath = dataDir5 + L"\\updates\\" + setupNameW;
+        const DownloadResult dr = DownloadRelease (cr.release, dataDir5, nullptr, {});
+        TCheck (ok, L"upd-size-oversize-fails", ! dr.ok && dr.error.find (L"大小不符") != std::wstring::npos);
+        TCheck (ok, L"upd-size-oversize-no-final",
+                GetFileAttributesW (finalPath.c_str ()) == INVALID_FILE_ATTRIBUTES);
+        TCheck (ok, L"upd-size-oversize-no-part",
+                GetFileAttributesW ((finalPath + L".part").c_str ()) == INVALID_FILE_ATTRIBUTES);
+
+        ReleaseInfo rel = makeRelease ();
+        rel.exeSize = payload.size () + 100;
+        const std::wstring dataDir5b = root + L"\\data5b";
+        const std::wstring finalPath5b = dataDir5b + L"\\updates\\" + setupNameW;
+        const DownloadResult dr2 = DownloadRelease (rel, dataDir5b, nullptr, {});
+        TCheck (ok, L"upd-size-undersize-fails", ! dr2.ok && dr2.error.find (L"大小不符") != std::wstring::npos);
+        TCheck (ok, L"upd-size-undersize-no-part",
+                GetFileAttributesW ((finalPath5b + L".part").c_str ()) == INVALID_FILE_ATTRIBUTES);
+    }
+
+    // 6) API error mapping (403/429/404/500/bad JSON/missing assets/draft/prerelease/up-to-date/302).
+    {
+        auto checkApi = [&] (int status, const std::string& body) {
+            api.SetRoute (apiPath, apiResp (status, body));
+            return CheckLatest (CurrentVersion (), nullptr);
+        };
+        CheckResult r = checkApi (403, "{\"message\":\"API rate limit exceeded\"}");
+        TCheck (ok, L"upd-api-403-rate-limit",
+                r.outcome == CheckOutcome::Error && r.error.find (L"限流") != std::wstring::npos);
+        r = checkApi (429, "{\"message\":\"rate limit\"}");
+        TCheck (ok, L"upd-api-429-rate-limit",
+                r.outcome == CheckOutcome::Error && r.error.find (L"限流") != std::wstring::npos);
+        r = checkApi (404, "{\"message\":\"Not Found\"}");
+        TCheck (ok, L"upd-api-404",
+                r.outcome == CheckOutcome::Error && r.error.find (L"未找到正式发行版") != std::wstring::npos);
+        r = checkApi (500, "{\"message\":\"oops\"}");
+        TCheck (ok, L"upd-api-500",
+                r.outcome == CheckOutcome::Error && r.error.find (L"HTTP 500") != std::wstring::npos);
+        r = checkApi (200, "{broken");
+        TCheck (ok, L"upd-api-bad-json", r.outcome == CheckOutcome::Error && ! r.error.empty ());
+        r = checkApi (200, releaseJson ("v0.3.0", setupName, exeUrl, static_cast<long long> (payload.size ()),
+                                        "", "", 0));
+        TCheck (ok, L"upd-api-missing-sha-asset",
+                r.outcome == CheckOutcome::Error && r.error.find (L"校验文件") != std::wstring::npos);
+        r = checkApi (200, releaseJson ("v0.3.0", "", "", 0, setupName + ".sha256", shaUrl, 120));
+        TCheck (ok, L"upd-api-missing-exe-asset",
+                r.outcome == CheckOutcome::Error && r.error.find (L"安装包") != std::wstring::npos);
+        r = checkApi (200, "{\"tag_name\":\"v0.3.0\",\"draft\":true,\"assets\":[]}");
+        TCheck (ok, L"upd-api-draft-rejected",
+                r.outcome == CheckOutcome::Error && r.error.find (L"draft") != std::wstring::npos);
+        r = checkApi (200, "{\"tag_name\":\"v0.3.0\",\"prerelease\":true,\"assets\":[]}");
+        TCheck (ok, L"upd-api-prerelease-rejected", r.outcome == CheckOutcome::Error);
+        r = checkApi (200, releaseJson ("v" + Text::ToUtf8 (CurrentVersion ()), setupName, exeUrl,
+                                        static_cast<long long> (payload.size ()), setupName + ".sha256", shaUrl, 120));
+        TCheck (ok, L"upd-api-up-to-date", r.outcome == CheckOutcome::UpToDate);
+        r = checkApi (200, "{\"tag_name\":\"v0.0.1\",\"assets\":[]}");
+        TCheck (ok, L"upd-api-ahead", r.outcome == CheckOutcome::Ahead);
+        r = checkApi (200, "{\"tag_name\":\"v1.2\",\"assets\":[]}");
+        TCheck (ok, L"upd-api-bad-tag", r.outcome == CheckOutcome::Error);
+        TestHttp::Response jump;
+        jump.status = 302;
+        jump.location = "/moved/latest";
+        api.SetRoute (apiPath, jump);
+        api.SetRoute ("/moved/latest",
+                      apiResp (200, releaseJson ("v" + Text::ToUtf8 (CurrentVersion ()), setupName, exeUrl,
+                                                 static_cast<long long> (payload.size ()), setupName + ".sha256",
+                                                 shaUrl, 120)));
+        r = CheckLatest (CurrentVersion (), nullptr);
+        TCheck (ok, L"upd-api-302-followed", r.outcome == CheckOutcome::UpToDate);
+    }
+
+    // 7) Cancellation mid-download returns promptly, removes .part and writes no final file.
+    {
+        routeGood ();
+        std::string slowBody (256u * 1024u, 'Z');
+        slowBody[0] = 'M';
+        slowBody[1] = 'Z';
+        TestHttp::Response slow;
+        slow.contentType = "application/octet-stream";
+        slow.body = slowBody;
+        slow.chunkSize = 4096;
+        slow.chunkDelayMs = 25;
+        cdn.SetRoute ("/dl/slow", slow);
+        cdn.SetRoute ("/dl/sha",
+                      bytesResp (Text::ToUtf8 (Sha256Hex (slowBody.data (), slowBody.size ())) + "  " + setupName +
+                                 "\n"));
+        ReleaseInfo rel = makeRelease ();
+        rel.exeUrl = cdn.BaseUrl () + L"/dl/slow";
+        rel.exeSize = slowBody.size ();
+        Http::CancelToken cancel;
+        bool cancelRequested = false;
+        const ULONGLONG t0 = GetTickCount64 ();
+        const DownloadResult dr = DownloadRelease (
+            rel, root + L"\\data6", &cancel,
+            [&cancel, &cancelRequested] (uint64_t got, uint64_t) {
+                if (! cancelRequested && got > 0)
+                {
+                    cancelRequested = true;
+                    cancel.Cancel ();
+                }
+            });
+        const ULONGLONG ms = GetTickCount64 () - t0;
+        TCheck (ok, L"upd-cancel-requested", cancelRequested);
+        TCheck (ok, L"upd-cancel-cancelled", dr.cancelled && ! dr.ok);
+        TCheck (ok, L"upd-cancel-fast", ms < 5000);
+        const std::wstring finalPath = root + L"\\data6\\updates\\" + setupNameW;
+        TCheck (ok, L"upd-cancel-no-final", GetFileAttributesW (finalPath.c_str ()) == INVALID_FILE_ATTRIBUTES);
+        TCheck (ok, L"upd-cancel-no-part",
+                GetFileAttributesW ((finalPath + L".part").c_str ()) == INVALID_FILE_ATTRIBUTES);
+        Http::CancelToken pre;
+        pre.Cancel ();
+        const CheckResult cr = CheckLatest (CurrentVersion (), &pre);
+        TCheck (ok, L"upd-check-pre-cancelled", cr.cancelled && cr.outcome == CheckOutcome::Error);
+        const DownloadResult dr2 = DownloadRelease (rel, root + L"\\data6", &pre, {});
+        TCheck (ok, L"upd-download-pre-cancelled", dr2.cancelled && ! dr2.ok);
+    }
+
+    // 8) Launching a missing installer fails with a Chinese error (never spawns a process).
+    {
+        InstallLocation loc;
+        loc.found = true;
+        loc.allUsers = false;
+        loc.installDir = L"G:\\NetmusicTest\\Install Dir";
+        const std::wstring missing = root + L"\\no-such-dir\\Netmusic-0.3.0-win-x64-setup.exe";
+        const LaunchResult lr = LaunchInstaller (missing, loc, 4321);
+        TCheck (ok, L"upd-launch-missing-fails",
+                ! lr.ok && lr.error.find (L"启动安装器失败") != std::wstring::npos);
+        TCheck (ok, L"upd-launch-params",
+                lr.params == L"/CURRENTUSER /DIR=\"G:\\NetmusicTest\\Install Dir\" /WAIT_PID=4321");
+    }
+
+    api.Stop ();
+    cdn.Stop ();
+    std::filesystem::remove_all (root, ec);
+    Print (L"updatetest", ok ? L"ok" : L"FAIL");
+    return ok ? 0 : 1;
+}
+
 int CmdSelfTest ()
 {
     const int crypto = CmdCryptoTest ();
@@ -3234,8 +3864,10 @@ int CmdSelfTest ()
     const int analyze = CmdAnalyzeTest ();
     const int cfg = CmdConfigTest ();
     const int dataDir = CmdDataDirTest ();
+    const int updateUnit = CmdUpdateUnitTest ();
     const bool ok = crypto == 0 && parse == 0 && http == 0 && cancel == 0 && env == 0 && redirect == 0 &&
-                    fetch == 0 && onnx == 0 && keyParity == 0 && analyze == 0 && cfg == 0 && dataDir == 0;
+                    fetch == 0 && onnx == 0 && keyParity == 0 && analyze == 0 && cfg == 0 && dataDir == 0 &&
+                    updateUnit == 0;
     Print (L"selftest", ok ? L"ok" : L"FAIL");
     return ok ? 0 : 1;
 }
@@ -3249,7 +3881,7 @@ int main ()
     wchar_t** argv = CommandLineToArgvW (GetCommandLineW (), &argc);
     if (! argv || argc < 2)
     {
-        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache [--yes]|cfgtest|analyzetest|onnxtest|rsa|aes|analyze|beatgen|logmel|keycqt|qr|qrkey|qrcheck|modelpath|modelinstalltest|selftest ...");
+        Print (L"usage", L"nettest parse|detail|url|fetch|paths|config|clear-cache [--yes]|cfgtest|analyzetest|onnxtest|rsa|aes|analyze|beatgen|logmel|keycqt|qr|qrkey|qrcheck|modelpath|modelinstalltest|updatetest|selftest ...");
         if (argv)
             LocalFree (argv);
         return 2;
@@ -3312,6 +3944,8 @@ int main ()
         rc = CmdModelPath (argc, argv);
     else if (cmd == L"modelinstalltest")
         rc = CmdModelInstallTest (argc, argv);
+    else if (cmd == L"updatetest")
+        rc = CmdUpdateTest ();
     else if (cmd == L"selftest")
         rc = CmdSelfTest ();
     else

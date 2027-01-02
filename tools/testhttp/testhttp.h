@@ -61,6 +61,8 @@ struct Response
     std::string location;                // Location header (302 etc.)
     bool hang = false;                   // accept the request and never respond until stopped
     int delayMs = 0;                     // delay before answering
+    int chunkSize = 0;                   // > 0 with chunkDelayMs > 0: send the body in paced chunks
+    int chunkDelayMs = 0;                // delay between paced body chunks (lets a client cancel mid-stream)
 };
 
 class Server
@@ -376,6 +378,50 @@ private:
         for (const auto& cookie : resp.setCookies)
             out += "Set-Cookie: " + cookie + "\r\n";
         out += "\r\n";
+        if (resp.chunkSize > 0 && resp.chunkDelayMs > 0 && ! resp.body.empty ())
+        {
+            // Headers first, then the body in paced chunks so a client can abort mid-download.
+            size_t sentHead = 0;
+            while (sentHead < out.size ())
+            {
+                const int n = send (c, out.data () + sentHead, static_cast<int> (out.size () - sentHead), 0);
+                if (n <= 0)
+                    break;
+                sentHead += static_cast<size_t> (n);
+            }
+            size_t sentBody = 0;
+            while (sentBody < resp.body.size () && ! stop_.load ())
+            {
+                const size_t take = static_cast<size_t> (resp.chunkSize) < resp.body.size () - sentBody
+                                        ? static_cast<size_t> (resp.chunkSize)
+                                        : resp.body.size () - sentBody;
+                size_t chunkSent = 0;
+                bool sendOk = true;
+                while (chunkSent < take)
+                {
+                    const int n = send (c, resp.body.data () + sentBody + chunkSent,
+                                        static_cast<int> (take - chunkSent), 0);
+                    if (n <= 0)
+                    {
+                        sendOk = false;
+                        break;
+                    }
+                    chunkSent += static_cast<size_t> (n);
+                }
+                if (! sendOk)
+                    break;
+                sentBody += take;
+                int left = resp.chunkDelayMs;
+                while (left > 0 && ! stop_.load ())
+                {
+                    const int step = left > 10 ? 10 : left;
+                    Sleep (static_cast<DWORD> (step));
+                    left -= step;
+                }
+            }
+            Finish (c);
+            return;
+        }
         out += resp.body;
         size_t sent = 0;
         while (sent < out.size ())
