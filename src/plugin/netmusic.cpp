@@ -1,12 +1,10 @@
 #include "netmusic.h"
 
+#include "projectstate.h"
 #include "ui/editor.h"
 
-#include "base/source/fstreamer.h"
 #include "pluginterfaces/vst/vstspeaker.h"
-#include "public.sdk/source/vst/vstaudioprocessoralgo.h"
 
-#include <algorithm>
 #include <cstring>
 
 using namespace Steinberg;
@@ -14,12 +12,8 @@ using namespace Steinberg::Vst;
 
 namespace Netmusic {
 
-namespace {
-constexpr int32 kStateVersion = 1;
-}
-
-Plugin::Plugin () {}
-Plugin::~Plugin () {}
+Plugin::Plugin () : projectState_ (std::make_shared<ProjectStateStore> ()) {}
+Plugin::~Plugin () = default;
 
 FUnknown* Plugin::createInstance (void* /*context*/)
 {
@@ -36,6 +30,7 @@ tresult PLUGIN_API Plugin::initialize (FUnknown* context)
     // 2-in / 2-out pass-through. The host treats this as a VST3 effect.
     addAudioInput (STR16 ("Stereo In"), SpeakerArr::kStereo);
     addAudioOutput (STR16 ("Stereo Out"), SpeakerArr::kStereo);
+    inputBusActive_.store (true, std::memory_order_relaxed);
     return result;
 }
 
@@ -50,36 +45,80 @@ tresult PLUGIN_API Plugin::canProcessSampleSize (int32 symbolicSampleSize)
                                                                                : kResultFalse;
 }
 
+tresult PLUGIN_API Plugin::activateBus (MediaType type, BusDirection dir, int32 index, TBool state)
+{
+    const tresult r = SingleComponentEffect::activateBus (type, dir, index, state);
+    if (r == kResultOk && type == kAudio && dir == kInput && index == 0)
+        inputBusActive_.store (state != 0, std::memory_order_relaxed);
+    return r;
+}
+
+tresult PLUGIN_API Plugin::setBusArrangements (SpeakerArrangement* inputs, int32 numIns,
+                                               SpeakerArrangement* outputs, int32 numOuts)
+{
+    // Only a single stereo input + single stereo output arrangement is supported. Reject any
+    // mismatch (0-bus, null pointer array, mono/multichannel or extra channels) without touching
+    // the existing AudioBus configurations.
+    if (! inputs || ! outputs || numIns != 1 || numOuts != 1 || inputs[0] != SpeakerArr::kStereo ||
+        outputs[0] != SpeakerArr::kStereo)
+        return kResultFalse;
+    return SingleComponentEffect::setBusArrangements (inputs, numIns, outputs, numOuts);
+}
+
 tresult PLUGIN_API Plugin::process (ProcessData& data)
 {
-    if (data.numInputs == 0 || data.numOutputs == 0)
+    // Audio thread contract: no heap allocation, no locks, no touching project/UI state.
+    if (data.numSamples < 0)
+        return kResultFalse;
+    if (data.numOutputs <= 0 || ! data.outputs)
         return kResultOk;
+    if (data.symbolicSampleSize != kSample32 && data.symbolicSampleSize != kSample64)
+        return kResultFalse;
 
-    const int32 numChannels = std::min (data.inputs[0].numChannels, data.outputs[0].numChannels);
-    const size_t bytesPerSample =
-        processSetup.symbolicSampleSize == kSample64 ? sizeof (double) : sizeof (float);
+    const bool is64 = data.symbolicSampleSize == kSample64;
+    const size_t bytesPerSample = is64 ? sizeof (double) : sizeof (float);
     const size_t bytes = static_cast<size_t> (data.numSamples) * bytesPerSample;
+    const bool inputBusUsable = data.numInputs > 0 && data.inputs != nullptr &&
+                                inputBusActive_.load (std::memory_order_relaxed);
 
-    void** in = getChannelBuffersPointer (processSetup, data.inputs[0]);
-    void** out = getChannelBuffersPointer (processSetup, data.outputs[0]);
-
-    // Silent input: zero the outputs and forward the silence flags.
-    if (data.inputs[0].silenceFlags == getChannelMask (data.inputs[0].numChannels))
+    for (int32 ob = 0; ob < data.numOutputs; ++ob)
     {
-        data.outputs[0].silenceFlags = data.inputs[0].silenceFlags;
-        for (int32 i = 0; i < data.outputs[0].numChannels; ++i)
-            if (out[i])
-                std::memset (out[i], 0, bytes);
-        return kResultOk;
-    }
+        AudioBusBuffers& outBus = data.outputs[ob];
+        void** out = is64 ? reinterpret_cast<void**> (outBus.channelBuffers64)
+                          : reinterpret_cast<void**> (outBus.channelBuffers32);
+        AudioBusBuffers* inBus = (inputBusUsable && ob < data.numInputs) ? &data.inputs[ob] : nullptr;
+        void** in = inBus ? (is64 ? reinterpret_cast<void**> (inBus->channelBuffers64)
+                                  : reinterpret_cast<void**> (inBus->channelBuffers32))
+                          : nullptr;
 
-    data.outputs[0].silenceFlags = 0;
-    for (int32 i = 0; i < numChannels; ++i)
-        if (in[i] && out[i] && in[i] != out[i])
-            std::memmove (out[i], in[i], bytes);
-    for (int32 i = numChannels; i < data.outputs[0].numChannels; ++i)
-        if (out[i])
-            std::memset (out[i], 0, bytes);
+        uint64 outSilenceFlags = 0;
+        for (int32 ch = 0; ch < outBus.numChannels; ++ch)
+        {
+            void* dst = out ? out[ch] : nullptr;
+            const bool bitRep = ch < 64;
+            const uint64 bit = bitRep ? (uint64 (1) << ch) : 0;
+            bool copied = false;
+            if (dst && inBus && in && ch < inBus->numChannels)
+            {
+                const bool inputSilent = bitRep && (inBus->silenceFlags & bit) != 0;
+                void* src = in[ch];
+                if (src && ! inputSilent)
+                {
+                    if (dst != src && bytes > 0)
+                        std::memmove (dst, src, bytes);
+                    copied = true;
+                }
+            }
+            if (! copied)
+            {
+                if (dst && bytes > 0)
+                    std::memset (dst, 0, bytes);
+                if (bitRep)
+                    outSilenceFlags |= bit; // channel written as silence (or has no writable buffer)
+            }
+        }
+        outBus.silenceFlags = outSilenceFlags;
+    }
     return kResultOk;
 }
 
@@ -89,27 +128,51 @@ IPlugView* PLUGIN_API Plugin::createView (FIDString name)
     // own "view" name; accept all of them so FL Studio's Fruity Wrapper can embed the UI.
     if (name && *name && std::strcmp (name, "view") != 0 && std::strcmp (name, "editor") != 0)
         return nullptr;
-    return new EditorView ();
+    return new EditorView (projectState_);
 }
 
 tresult PLUGIN_API Plugin::getState (IBStream* state)
 {
-    if (!state)
-        return kInvalidArgument;
-    IBStreamer streamer (state, kLittleEndian);
-    if (!streamer.writeInt32 (kStateVersion))
-        return kResultFalse;
-    return kResultOk;
+    try
+    {
+        return WriteProjectState (state, projectState_->Snapshot ());
+    }
+    catch (...)
+    {
+        return kResultFalse; // never let a C++ exception cross the COM boundary
+    }
 }
 
 tresult PLUGIN_API Plugin::setState (IBStream* state)
 {
-    if (!state)
-        return kInvalidArgument;
-    IBStreamer streamer (state, kLittleEndian);
-    int32 version = 0;
-    streamer.readInt32 (version);
-    return kResultOk;
+    try
+    {
+        ProjectState parsed;
+        const tresult r = ReadProjectState (state, parsed);
+        if (r != kResultOk)
+            return r;
+        projectState_->ReplaceFromHost (parsed);
+        return kResultOk;
+    }
+    catch (...)
+    {
+        return kResultFalse;
+    }
+}
+
+tresult PLUGIN_API Plugin::setComponentState (IBStream* state)
+{
+    return setState (state);
+}
+
+tresult PLUGIN_API Plugin::setEditorState (IBStream* state)
+{
+    return setState (state);
+}
+
+tresult PLUGIN_API Plugin::getEditorState (IBStream* state)
+{
+    return getState (state);
 }
 
 } // namespace Netmusic

@@ -25,7 +25,7 @@ std::wstring Hex (unsigned long value)
 
 } // namespace
 
-EditorView::EditorView ()
+EditorView::EditorView (std::shared_ptr<ProjectStateStore> projectState) : projectState_ (std::move (projectState))
 {
     wchar_t buf[4096];
     const DWORD n = GetEnvironmentVariableW (L"NETMUSIC_BRIDGE_LOG", buf, static_cast<DWORD> (sizeof buf / sizeof buf[0]));
@@ -99,7 +99,8 @@ Steinberg::tresult PLUGIN_API EditorView::attached (void* parent, Steinberg::FID
     height = (std::max) (height, static_cast<int> (kMinHeight));
     rect = {0, 0, width, height};
 
-    ui_.reset (new NativeUi ([this] (const std::wstring& line) { Log (line); }));
+    ui_.reset (new NativeUi ([this] (const std::wstring& line) { Log (line); },
+                             [this] () { OnNativeDestroyed (); }, projectState_));
     if (! ui_->Create (parentHwnd, width, height))
     {
         Log (L"event=native-error attached-failed");
@@ -118,11 +119,24 @@ Steinberg::tresult PLUGIN_API EditorView::attached (void* parent, Steinberg::FID
 
 Steinberg::tresult PLUGIN_API EditorView::removed ()
 {
-    if (ui_)
+    if (deferredRemoved_)
+        return Steinberg::kResultOk;
+    if (ui_ && ! ui_->Destroy ())
     {
-        ui_->Destroy ();
-        ui_.reset ();
+        // The host re-entered removed() while an OLE drag modal loop was still on the stack.
+        // Keep the UI alive until DoDragDrop returns and writes its state back; the callback
+        // below then performs the single teardown and CoUninitialize. Hold a self reference so
+        // a following host release() cannot destroy this view while the drag frame is active.
+        deferredRemoved_ = true;
+        if (! selfRefHeld_)
+        {
+            addRef ();
+            selfRefHeld_ = true;
+        }
+        return Steinberg::kResultOk;
     }
+    if (ui_)
+        ui_.reset ();
     systemWindow = nullptr;
     Log (L"event=detached");
     if (comInitialized_)
@@ -131,6 +145,26 @@ Steinberg::tresult PLUGIN_API EditorView::removed ()
         comInitialized_ = false;
     }
     return Steinberg::kResultOk;
+}
+
+void EditorView::OnNativeDestroyed ()
+{
+    if (! deferredRemoved_)
+        return;
+    deferredRemoved_ = false;
+    ui_.reset ();
+    systemWindow = nullptr;
+    Log (L"event=detached");
+    if (comInitialized_)
+    {
+        CoUninitialize ();
+        comInitialized_ = false;
+    }
+    if (selfRefHeld_)
+    {
+        selfRefHeld_ = false;
+        release (); // may delete this; no member access after
+    }
 }
 
 Steinberg::tresult PLUGIN_API EditorView::getSize (Steinberg::ViewRect* size)

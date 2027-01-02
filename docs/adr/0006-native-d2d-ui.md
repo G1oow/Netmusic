@@ -1,6 +1,8 @@
 # 前端从 WebView2 改为原生 Direct2D/DirectWrite 自绘
 
-<!-- status: accepted -->
+<!-- status: accepted (partially amended by 0008 and 0010) -->
+
+> 状态：部分修订（ADR 0008 / 0010）。界面与交互决策仍有效（原生 Direct2D/DirectWrite/WIC，不依赖 WebView2 Runtime）；但下文「bundle 只含 `Netmusic.vst3` 一个二进制」已不再成立——bundle 现附带 `Contents/x86_64-win/onnxruntime.dll`、`Contents/Resources/{beat_this_small0.onnx,keynet.onnx}` 与 `Contents/Resources/licenses/` 许可证目录（见 ADR 0010）。
 
 WebView2 版本在独立宿主（`editortest`）里运行正常，但在 FL Studio（Fruity Wrapper）宿主里暴露出宿主耦合问题：FL 以 VST3 标准的 `"editor"` 名称请求编辑器（原 `createView` 只接受 `"view"`）、不调用 `IPlugView::onSize` 导致 WebView2 控制器 bounds 未同步（表现为纯黑窗口），且依赖系统 WebView2 Runtime 与 `WebView2Loader.dll`。用户决定把前端整体替换为原生 UI（方案 A）。
 

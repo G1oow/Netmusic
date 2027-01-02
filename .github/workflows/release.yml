@@ -1,0 +1,166 @@
+name: Release
+
+# 发布流水线（结构由 scripts/check-release-workflow.mjs 校验，切勿手动降级 action pin）。
+# 触发器只有两个：推送 v* tag，或手动 workflow_dispatch（可选打包模式）。
+# tag 发布一律打包 public；手动触发可选 non-commercial-research（不产出 GitHub Release）。
+# 所有第三方 action 都以精确 commit SHA 固定（注释里是等价 tag），避免 tag 被移动带来的供应链风险。
+# 缓存策略：只缓存 bootstrap 的「下载归档缓存目录」，不缓存 .toolchain（解压后 3–4 GB，超出
+# GitHub Actions 缓存上限）也不缓存 build/、dist/ 产物目录。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '打包模式：public（tag 发布固定 public）或 non-commercial-research（仅手动产出非商业研究包，不创建 Release）'
+        required: false
+        default: public
+        type: choice
+        options:
+          - public
+          - non-commercial-research
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      # scripts/bootstrap-toolchain.mjs 的 bootstrap() 里 cache = resolve(NETMUSIC_TOOLCHAIN_CACHE_DIR)，
+      # 它只存放下载下来的归档（llvm .tar.xz、xwin .tar.gz、vst3 .tar.gz、onnxruntime .nupkg、模型与许可文件），
+      # 解压后的工具链落在 .toolchain（NETMUSIC_TOOLCHAIN_DIR），两者互不相干：缓存归档即可全量复用下载，
+      # 而缓存 .toolchain 会占用 3–4 GB，远超 GitHub Actions 单仓 10 GB / 单条缓存上限，所以只缓存下载目录。
+      NETMUSIC_TOOLCHAIN_CACHE_DIR: ${{ github.workspace }}\.toolchain-dl-cache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      # 放在 bootstrap / build 之前：tag 与 VERSION 不一致时立刻失败，不浪费几分钟装工具链。
+      - name: Check release tag matches VERSION
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/check-release-tag.mjs "${{ github.ref_name }}"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+
+      # 只缓存下载归档目录（NETMUSIC_TOOLCHAIN_CACHE_DIR 指向的 .toolchain-dl-cache），
+      # 绝不缓存 .toolchain 整体或 build/、dist/。
+      - name: Cache toolchain download archives
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: .toolchain-dl-cache
+          key: netmusic-dl-${{ runner.os }}-${{ hashFiles('scripts/bootstrap-toolchain.mjs', 'scripts/bundle-assets.mjs') }}
+          restore-keys: |
+            netmusic-dl-${{ runner.os }}-
+
+      # 每次都跑：脚本幂等，已完成组件只做完整性校验（归档命中缓存则不再下载）。
+      - name: Bootstrap toolchain
+        shell: pwsh
+        run: node scripts/bootstrap-toolchain.mjs
+
+      - name: Build and test
+        shell: pwsh
+        run: node scripts/build.mjs --test
+
+      # tag 发布固定 public；仅手动 workflow_dispatch 允许选 non-commercial-research。
+      # 用 pwsh 显式分支判断，避免在 YAML 里写 GitHub 表达式的 && / || 三元。
+      - name: Package release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $eventName = '${{ github.event_name }}'
+          $gitRef = '${{ github.ref }}'
+          $mode = 'public'
+          if ($eventName -ne 'push' -and -not $gitRef.StartsWith('refs/tags/')) {
+            $mode = '${{ inputs.mode }}'
+            if ([string]::IsNullOrWhiteSpace($mode)) { $mode = 'public' }
+          }
+          Write-Host "[release] packaging mode=$mode"
+          node scripts/package-release.mjs --skip-build --mode $mode
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: netmusic-release
+          path: |
+            dist/release/*-setup.exe
+            dist/release/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+
+      - name: Download release artifact
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: netmusic-release
+          path: dist/release
+
+      - name: Verify tag, artifacts and sha256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/check-release-tag.mjs "${{ github.ref_name }}"
+          $dir = 'dist/release'
+          $all = @(Get-ChildItem -LiteralPath $dir -File)
+          $exes = @(Get-ChildItem -LiteralPath $dir -Filter *-setup.exe -File)
+          $shas = @(Get-ChildItem -LiteralPath $dir -Filter *.sha256 -File)
+          if ($exes.Count -ne 1) { throw "预期 $dir 中恰好 1 个 *-setup.exe 安装器，实际 $($exes.Count) 个" }
+          if ($shas.Count -ne 1) { throw "预期 $dir 中恰好 1 个 .sha256，实际 $($shas.Count) 个" }
+          if ($all.Count -ne 2) { throw "预期 $dir 中恰好 1 个 *-setup.exe 与 1 个 .sha256（共 2 个文件），多余文件：$((($all | ForEach-Object { $_.Name }) -join ', '))" }
+          $exe = $exes[0]
+          $sha = $shas[0]
+          if (-not $exe.Name.EndsWith('-setup.exe')) { throw "发行产物必须是 *-setup.exe 安装器，实际：$($exe.Name)" }
+          if ($sha.Name -ne ($exe.Name + '.sha256')) { throw "sha256 文件名与安装器不匹配：$($sha.Name) / $($exe.Name)" }
+          $recorded = ((Get-Content -LiteralPath $sha.FullName -Raw).Trim() -split '\s+')[0].Trim().ToLowerInvariant()
+          if ($recorded.Length -ne 64) { throw ".sha256 中记录的哈希长度异常：$($recorded.Length)" }
+          $actual = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.Trim().ToLowerInvariant()
+          if ($actual.Length -ne 64) { throw "下载到的安装器计算出的 sha256 长度异常：$($actual.Length)" }
+          if ($recorded -ne $actual) { throw "安装器与 .sha256 不一致：记录 $recorded，实际 $actual" }
+          Write-Host "[release] verified $($exe.Name) sha256=$actual"
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          New-Item -ItemType Directory -Force build | Out-Null
+          node scripts/package-release.mjs --mode public --release-notes | Out-File -FilePath build/release-notes.md -Encoding utf8NoBom
+          $notes = Get-Item -LiteralPath build/release-notes.md
+          if ($notes.Length -le 100) { throw "Release Notes 过短（$($notes.Length) 字节），疑似生成失败" }
+          Write-Host "[release] release-notes.md bytes=$($notes.Length)"
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -LiteralPath VERSION -Raw).Trim()
+          $exes = @(Get-ChildItem -LiteralPath dist/release -Filter *-setup.exe -File)
+          $shas = @(Get-ChildItem -LiteralPath dist/release -Filter *.sha256 -File)
+          if ($exes.Count -ne 1 -or $shas.Count -ne 1) { throw '预期 dist/release 下恰好 1 个 *-setup.exe 与 1 个 .sha256' }
+          $exePath = $exes[0].FullName
+          $shaPath = $shas[0].FullName
+          if (-not (Test-Path -LiteralPath build/release-notes.md)) { throw '缺少 build/release-notes.md' }
+          # --verify-tag：tag 不存在时直接失败，不让 gh 从默认分支新建提交引用。
+          # 不加 --clobber、不删除已存在的 Release（同名 Release 已存在时让它失败，人工处理）。
+          gh release create "${{ github.ref_name }}" --verify-tag --title "Netmusic $version" --notes-file build/release-notes.md $exePath $shaPath
