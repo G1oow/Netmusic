@@ -251,9 +251,17 @@ double RefineBeatPeriod (const std::vector<float>& beatLogits, const std::vector
     constexpr double kTolerance = 2.2;
     constexpr int kIterations = 4;
 
+    if (peaks.size () < 4 || beatLogits.empty ())
+        return 0.0;
     std::vector<double> act (beatLogits.size ());
+    double actEnergy = 0.0;
     for (size_t i = 0; i < beatLogits.size (); ++i)
+    {
         act[i] = std::max (static_cast<double> (beatLogits[i]) - kActivationThreshold, 0.0);
+        actEnergy += act[i];
+    }
+    if (! (actEnergy > 0.0) || ! std::isfinite (actEnergy))
+        return 0.0;
 
     double center = kCoarseMin;
     double bestScore = -1e300;
@@ -270,6 +278,9 @@ double RefineBeatPeriod (const std::vector<float>& beatLogits, const std::vector
             center = lag;
         }
     }
+
+    if (! (bestScore > 0.0) || ! std::isfinite (bestScore))
+        return 0.0;
 
     double p0 = center;
     bestScore = -1e300;
@@ -564,10 +575,7 @@ bool EstimateBpm (const std::vector<float>& mono, int sampleRate, double& bpm, s
     const double olsSlope =
         denom > 0.0 ? (static_cast<double> (count) * sumXY - sumX * sumY) / denom : 0.0;
 
-    // Robust period: autocorrelation of the beat activation + inner-point least squares over the
-    // on-grid peaks. A global OLS counts every picked peak as the next beat, so passages where
-    // the model emits extra half-beat peaks (dense hi-hats, syncopation) corrupt the beat index
-    // and shrink the fitted period (92 BPM music was reported as 105.4 BPM).
+    // Robust period refinement (see RefineBeatPeriod), falling back to the global OLS if 0.
     const double refined = RefineBeatPeriod (beatLogits, beatFrames, cancel);
     if (cancel && cancel->load ())
     {

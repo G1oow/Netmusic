@@ -149,9 +149,10 @@ std::vector<float> HannWindow (int size)
 // Beat This! and the DSP fallback run at 22050 Hz while the decoder produces 44100 Hz PCM. Taking
 // every second sample directly aliases content above the new 11.025 kHz Nyquist back into the
 // band (hi-hats/cymbals fold into the beat range and create spurious onsets), so a 65-tap
-// linear-phase Blackman-windowed sinc low-pass (cutoff 0.235 of the 44.1 kHz rate, ~10.36 kHz,
-// leaving the 10-11 kHz mel bins intact) is applied before decimating 2:1. The kernel is a
-// read-only table and all state stays local, so concurrent analyses stay deterministic.
+// linear-phase Blackman-windowed sinc low-pass (cutoff 0.235 of the 44.1 kHz rate, ~10.36 kHz;
+// its transition band rolls off through ~10-11 kHz rather than leaving it flat) is applied before
+// decimating 2:1. The kernel is a read-only table and all state stays local, so concurrent analyses
+// stay deterministic.
 struct DecimationKernel
 {
     static constexpr int kTaps = 65;

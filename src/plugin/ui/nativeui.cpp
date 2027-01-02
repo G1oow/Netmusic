@@ -461,16 +461,6 @@ struct TextLayoutKey
 
 thread_local std::map<TextLayoutKey, IDWriteTextLayout*> gTextLayouts;
 
-// Full-cache release helper retained for reference; steady-state overflow goes through
-// EvictSomeTextLayouts so a full cache never triggers a whole-screen re-layout spike.
-[[maybe_unused]] void ClearTextLayoutCache ()
-{
-    for (auto& kv : gTextLayouts)
-        if (kv.second)
-            kv.second->Release ();
-    gTextLayouts.clear ();
-}
-
 // Drops the cached layouts built from one instance's formats. Runs before those formats are
 // released: a later instance can be handed the same address for a new format, and a stale layout
 // under that key would measure/draw with the wrong font.
@@ -2978,9 +2968,17 @@ struct NativeUi::Impl
             RECT cur {};
             if (GetWindowRect (ctl, &cur))
             {
+                int expectedOuterH = h;
+                if ((ctl == comboQuality || ctl == comboFont) &&
+                    SendMessageW (ctl, CB_GETDROPPEDSTATE, 0, 0) == 0)
+                {
+                    // A closed ComboBox ignores SetWindowPos height and keeps its current outer
+                    // height (itemH(-1) + frame, e.g. 40px for 34px itemH at 96 dpi).
+                    expectedOuterH = cur.bottom - cur.top;
+                }
                 POINT origin {0, 0};
                 if (ClientToScreen (hwnd, &origin) && cur.left - origin.x == x && cur.top - origin.y == y &&
-                    cur.right - cur.left == w && cur.bottom - cur.top == h)
+                    cur.right - cur.left == w && cur.bottom - cur.top == expectedOuterH)
                     return;
             }
         }
