@@ -30,11 +30,11 @@ node scripts/package-release.mjs                   # 用 NSIS 3.13 编译 Releas
 node scripts/package-release.mjs --skip-build      # 直接用已有 dist/ 插件产物编译安装器（跳过 node scripts/build.mjs；工作流内用法）
 node scripts/package-release.mjs --self-test       # 纯离线自测（144 条断言，不联网、不调 makensis、不做真实安装）
 node scripts/package-release.mjs --mode non-commercial-research   # 仅当清单含仅限非商业研究的资产时可用的模式（不适用于当前清单）
-node scripts/check-release-tag.mjs v0.2.0          # 校验发版 tag 与版本一致（tag 必须等于 v<VERSION>）
+node scripts/check-release-tag.mjs v0.3.0          # 校验发版 tag 与版本一致（tag 必须等于 v<VERSION>）
 node scripts/check-release-workflow.mjs            # 离线静态校验 .github/workflows/release.yml
 node scripts/check-release-workflow.mjs --self-test  # 校验器自检（真实文件 + 变异坏例 + 解析器边界）
 
-- 版本与产物：版本号唯一来源是仓库根纯文本 `VERSION`（当前 `0.2.0`，格式 `major.minor.patch`，改版本只改它并打同名 tag `v<版本>`）。每次构建由 `scripts/build.mjs` 生成 `build/generated/netmusic_version.h` 与 `build/generated/netmusic-version.obj`（`scripts/version-resource.mjs` 用纯 Node 生成的 COFF `.rsrc` 对象，插件二进制用默认 `VFT_DLL`；安装器自身的 VERSIONINFO 由 NSIS `VI*` 指令写入）。开发产物：`dist/Netmusic.vst3/Contents/x86_64-win/{Netmusic.vst3,onnxruntime.dll}`、`Contents/Resources/{beat_this_small0.onnx,drone-v2.onnx}`、`Contents/Resources/licenses/*`，`Netmusic.vst3` 内嵌 MiSans Bold 字体资源（RT_RCDATA id 101），测试宿主 `build/{probe,nettest,editortest}.exe`；Release 打包产物为 **`dist/release/Netmusic-0.2.0-win-x64-setup.exe`**（research 模式名追加 `-non-commercial-research`）与同名 `.sha256`（不再把 zip 作为发行产物，也没有 `build/setup-stub.exe`）。`dist/`、`build/`、`.toolchain/`、`.runtime/` 均不入库。
+- 版本与产物：版本号唯一来源是仓库根纯文本 `VERSION`（当前 `0.3.0`，格式 `major.minor.patch`，改版本只改它并打同名 tag `v<版本>`）。每次构建由 `scripts/build.mjs` 生成 `build/generated/netmusic_version.h` 与 `build/generated/netmusic-version.obj`（`scripts/version-resource.mjs` 用纯 Node 生成的 COFF `.rsrc` 对象，插件二进制用默认 `VFT_DLL`；安装器自身的 VERSIONINFO 由 NSIS `VI*` 指令写入）。开发产物：`dist/Netmusic.vst3/Contents/x86_64-win/{Netmusic.vst3,onnxruntime.dll}`、`Contents/Resources/{beat_this_small0.onnx,drone-v2.onnx}`、`Contents/Resources/licenses/*`，`Netmusic.vst3` 内嵌 MiSans Bold 字体资源（RT_RCDATA id 101），测试宿主 `build/{probe,nettest,editortest}.exe`；Release 打包产物为 **`dist/release/Netmusic-0.3.0-win-x64-setup.exe`**（research 模式名追加 `-non-commercial-research`）与同名 `.sha256`（不再把 zip 作为发行产物，也没有 `build/setup-stub.exe`）。`dist/`、`build/`、`.toolchain/`、`.runtime/` 均不入库。
 - 增量构建用 `clang-cl /showIncludes` 记录每个目标依赖的全部头文件，并把编译参数哈希写进 `build/obj/*.obj.deps.json`：源文件、任一所含头（含 `tools/testwav/testwav.h` 与 VST3 SDK 头）或参数变化才重新编译；编译先写 `*.obj.tmp`，成功后原子改名，单个编译失败会终止其余编译子进程并清理全部临时目标，不留半截 `.obj`。
 - 运行时 DLL/模型按「大小 + sha256」比较后再复制（内容相同则跳过），复制在编译链接之后；覆盖目标被宿主占用（例如 FL Studio 仍加载着旧插件）时会打印中文处理指引并以非零退出（不打印裸异常堆栈）。许可文件每次强制复制到 `Contents/Resources/licenses/`，缺任一源文件直接报错退出。
 - 商业构建（`--commercial` 或环境变量 `NETMUSIC_COMMERCIAL_BUILD=1`）：按 `scripts/bundle-assets.mjs` 清单的 `redistribution` / `nonCommercialOnly` 标记过滤资产与许可文件，并删除 dist 与 `build/models/` 中残留的被排除/已淘汰资产（旧 S-KEY 模型与 `skey-weights-NOTICE.txt` 无论是否 `--commercial` 都会清除）。当前随包的两个模型（Beat This! small0、MusicalKeyCNN）与 ONNX Runtime 均允许商业再分发，因此 `--commercial` 目前不排除任何资产，保留为通用许可门禁。
@@ -48,8 +48,8 @@ node scripts/check-release-workflow.mjs --self-test  # 校验器自检（真实�
 2. 校验下载包（PowerShell，两个哈希应完全一致，不区分大小写）：
 
    ```powershell
-   Get-FileHash .\Netmusic-0.2.0-win-x64-setup.exe -Algorithm SHA256
-   Get-Content .\Netmusic-0.2.0-win-x64-setup.exe.sha256   # 形如 <sha256>  <文件名>
+   Get-FileHash .\Netmusic-0.3.0-win-x64-setup.exe -Algorithm SHA256
+   Get-Content .\Netmusic-0.3.0-win-x64-setup.exe.sha256   # 形如 <sha256>  <文件名>
    ```
 
 3. **图形安装**：双击运行 `setup.exe`（未签名，SmartScreen 提示未知发布者时请核对上一步 SHA256 并确认来自官方发布页）。安装器界面 1:1 对齐 Preview A 原稿：深炭黑胶 + 信号朱红暗色四步分步面板，**无边框固定窗口（客户区 820×499 DIP）+ 自绘顶栏**（顶栏拖动移动窗口，右上 `×` 关闭；01/02 页取消退出码 1223，安装写文件页忽略关闭），左侧导轨展示黑胶标识与当前步骤（导轨不跳页），简体中文：
@@ -61,9 +61,9 @@ node scripts/check-release-workflow.mjs --self-test  # 校验器自检（真实�
 
    ```powershell
    # 同时兼容 Inno 风格参数与 NSIS 原生 /S（建议脚本调用同时带 /S 以确保任何早期完整性检查也不弹框）
-   .\Netmusic-0.2.0-win-x64-setup.exe /S /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART                     # 当前用户默认目录（免 UAC）
-   .\Netmusic-0.2.0-win-x64-setup.exe /S /ALLUSERS /VERYSILENT /SUPPRESSMSGBOXES /NORESTART                       # 为所有用户默认目录（未提权会请求 UAC）
-   .\Netmusic-0.2.0-win-x64-setup.exe /S /CURRENTUSER /VERYSILENT /DIR="D:\VST3 自定义"                            # 自定义目录
+   .\Netmusic-0.3.0-win-x64-setup.exe /S /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART                     # 当前用户默认目录（免 UAC）
+   .\Netmusic-0.3.0-win-x64-setup.exe /S /ALLUSERS /VERYSILENT /SUPPRESSMSGBOXES /NORESTART                       # 为所有用户默认目录（未提权会请求 UAC）
+   .\Netmusic-0.3.0-win-x64-setup.exe /S /CURRENTUSER /VERYSILENT /DIR="D:\VST3 自定义"                            # 自定义目录
    # 也支持 NSIS 原生 /D=（不能加引号且必须是最后一个参数）：.\setup.exe /S /CURRENTUSER /D=D:\VST3
    # /NOFLPATH=1 关闭 FL 搜索路径自动登记；/LOG="C:\install.log" 写 UTF-16LE 安装日志；/WAIT_PID=<pid> 等宿主退出后再装
    # 静默卸载（三种入口任选：Windows「设置 → 应用 → 安装的应用」/ 控制面板「应用和功能」的 Netmusic VST3 插件、
@@ -216,6 +216,6 @@ scripts/              bootstrap-toolchain.mjs（工具链引导，含 NSIS 便�
 src/plugin/           插件 C++ 源码（netmusic、projectstate、ui/*、net/*）
 tools/{probe,nettest,editortest,testwav,testhttp}/  冒烟与测试宿主、合成测试音频与回环 HTTP 测试服务
 .toolchain/ .runtime/ dist/ build/  [gitignored] 工具链（含 nsis/）、运行时数据（.runtime 仅开发构建，含 config/cache/logs/updates；安装版用 %LOCALAPPDATA%\NetmusicVST）、产物与中间文件
-VERSION               单一版本源（纯文本，当前 0.2.0；发版 tag v<VERSION>）
+VERSION               单一版本源（纯文本，当前 0.3.0；发版 tag v<VERSION>）
 1.js                  网易云接口参考实现（只读）
 ```
